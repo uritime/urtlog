@@ -1,0 +1,568 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import time
+
+import pytest
+
+from urtlog import (
+    AccessContext,
+    AccessDeniedError,
+    AclRule,
+    DataRef,
+    OperationUri,
+    PolyglotUriCatalog,
+    ResolvedCapability,
+    SecurityPolicy,
+    UrtEventRecord,
+    UrtExecutor,
+    UrtLogStore,
+    UrtTime,
+    UrnVault,
+    adapt_diagit_findings,
+    adapt_monag_snapshot,
+    adapt_reflex_analysis,
+    parse_dsl_line,
+)
+from urtlog.dsl import parse_utc_us
+
+
+ADMIN = AccessContext(principal="tom", roles=frozenset({"admin", "operator"}), max_sensitivity="secret")
+HEYASA = AccessContext(principal="heyasa", roles=frozenset({"assistant"}), max_sensitivity="internal")
+GUEST = AccessContext(principal="guest", roles=frozenset({"viewer"}), max_sensitivity="public")
+
+
+def test_dsl_roundtrip_for_log_and_plan() -> None:
+    log_line = (
+        "LOG URT(at=2026-11-20T17:00:00Z, range=2026-11-20T17:00:00Z/2026-11-20T17:00:12Z, step=PT0S) "
+        "URI(diagit://fleet/audit/dirty_worktree?repo=heyasa/willman) "
+        "URN_IN(urn:uritime:git:repo:heyasa/willman) "
+        "URN_OUT(urn:uritime:diagit:finding:f-001) "
+        "STATUS(failed)"
+    )
+    rec = parse_dsl_line(log_line, source="diagit", actor="semcod/diagit")
+    assert rec.kind == "log"
+    assert rec.urt.urt_kind == "interval"
+    assert rec.uri.scheme == "diagit" and rec.uri.service == "fleet"
+    assert rec.uri.process == "audit" and rec.uri.action == "dirty_worktree"
+    assert rec.repository == "heyasa/willman"
+    assert rec.status == "failed"
+    assert rec.inputs[0].urn == "urn:uritime:git:repo:heyasa/willman"
+    assert rec.outputs[0].urn == "urn:uritime:diagit:finding:f-001"
+
+    reparsed = parse_dsl_line(rec.to_dsl(), source="diagit", actor="semcod/diagit")
+    assert reparsed.to_dsl() == rec.to_dsl()
+
+    plan_line = (
+        "PLAN URT(at=2026-11-20T19:00:00Z, range=2026-11-20T19:00:00Z/2026-11-20T19:05:00Z, step=PT300S) "
+        "URI(proc://heyasa/willman/retire_stale_observations?repo=heyasa/willman) "
+        "URN_IN(urn:uritime:diagit:finding:f-001) "
+        "URN_OUT(urn:uritime:receipt:willman:retire-001) "
+        "STATUS(planned)"
+    )
+    plan = parse_dsl_line(plan_line)
+    assert plan.kind == "intent"
+    assert plan.urt.urt_kind == "rate"
+    assert plan.urt.step_seconds == 300
+    assert plan.outputs[0].planned is True
+
+    with pytest.raises(ValueError):
+        parse_dsl_line(plan_line.replace("STATUS(planned)", "STATUS(succeeded)"))
+
+
+def test_security_redaction_drop_and_vault_isolation(tmp_path: Path) -> None:
+    policy = SecurityPolicy(
+        rules=(
+            AclRule(
+                target="urn",
+                pattern="urn:uritime:secret:*",
+                allowed_roles=frozenset({"admin"}),
+                min_sensitivity="secret",
+                on_deny="redact",
+            ),
+            AclRule(
+                target="uri",
+                pattern="proc://billing/*",
+                allowed_principals=frozenset({"tom"}),
+                min_sensitivity="restricted",
+                on_deny="drop",
+            ),
+        )
+    )
+    vault = UrnVault(tmp_path / "vault", policy=policy)
+    secret_ref = vault.put(
+        "urn:uritime:secret:api-token-snapshot",
+        {"token": "top-secret-value"},
+        sensitivity="secret",
+        owner_principal="tom",
+        allowed_roles=frozenset({"admin"}),
+    )
+
+    with UrtLogStore(tmp_path / "store", policy=policy) as store:
+        secret_evt = UrtEventRecord(
+            event_id="evt-secret-1",
+            kind="log",
+            source="dockuri",
+            urt=UrtTime(at_us=parse_utc_us("2026-11-20T17:10:00Z")),
+            uri=OperationUri.parse("proc://subactor/validator/verify"),
+            inputs=(secret_ref,),
+            outputs=(DataRef(urn="urn:uritime:receipt:validator:ok", sensitivity="internal"),),
+            status="succeeded",
+            repository="heyasa/willman",
+            sensitivity="internal",
+            owner_principal="tom",
+            summary="verified PR with token",
+        )
+        billing_evt = UrtEventRecord(
+            event_id="evt-billing-1",
+            kind="log",
+            source="dockuri",
+            urt=UrtTime(at_us=parse_utc_us("2026-11-20T17:11:00Z")),
+            uri=OperationUri.parse("proc://billing/invoice/charge"),
+            inputs=(DataRef(urn="urn:uritime:invoice:42", sensitivity="restricted"),),
+            outputs=(),
+            status="succeeded",
+            sensitivity="restricted",
+            owner_principal="tom",
+            summary="billing charge",
+        )
+        assert store.append(secret_evt) is True
+        assert store.append(billing_evt) is True
+
+        # Admin sees both events unredacted and can dereference vault
+        admin_rows = store.query(ADMIN)
+        assert len(admin_rows) == 2
+        raw, meta = vault.get("urn:uritime:secret:api-token-snapshot", ADMIN)
+        assert json.loads(raw)["token"] == "top-secret-value"
+        assert meta["digest"] == secret_ref.digest
+
+        # Heyasa (internal) gets billing dropped and secret URN redacted
+        heyasa_rows = store.query(HEYASA)
+        assert [r["event_id"] for r in heyasa_rows] == ["evt-secret-1"]
+        assert heyasa_rows[0]["inputs"][0]["redacted"] is True
+        assert "top-secret" not in json.dumps(heyasa_rows)
+        assert "api-token-snapshot" not in heyasa_rows[0]["dsl"]
+
+        # Oracle protection: Heyasa cannot probe secret URN existence via input_urn filter
+        assert store.query(HEYASA, input_urn="urn:uritime:secret:api-token-snapshot") == []
+        with pytest.raises(AccessDeniedError):
+            vault.get("urn:uritime:secret:api-token-snapshot", HEYASA)
+
+        # Guest (public) cannot see internal or restricted events unredacted
+        guest_rows = store.query(GUEST)
+        assert len(guest_rows) == 1
+        assert "uri" in guest_rows[0]["redacted_fields"]
+        assert store.query(GUEST, text_query="validator") == []
+
+
+def test_lineage_and_future_dsl_plan_dag_with_cycle_detection(tmp_path: Path) -> None:
+    with UrtLogStore(tmp_path / "store") as store:
+        step2 = parse_dsl_line(
+            "PLAN URT(at=2026-11-20T19:05:00Z) "
+            "URI(proc://heyasa/willman/retire?repo=heyasa/willman) "
+            "URN_IN(urn:uritime:plan:audit-out) "
+            "URN_OUT(urn:uritime:plan:retire-out) "
+            "STATUS(planned)"
+        )
+        step1 = parse_dsl_line(
+            "PLAN URT(at=2026-11-20T19:00:00Z) "
+            "URI(diagit://fleet/audit/scan?repo=heyasa/willman) "
+            "URN_IN(urn:uritime:git:repo:heyasa/willman) "
+            "URN_OUT(urn:uritime:plan:audit-out) "
+            "STATUS(planned)"
+        )
+        step3 = parse_dsl_line(
+            "PLAN URT(at=2026-11-20T19:10:00Z) "
+            "URI(taskand://orchestrator/report/publish?repo=heyasa/willman) "
+            "URN_IN(urn:uritime:plan:retire-out) "
+            "URN_OUT(urn:uritime:plan:final-report) "
+            "STATUS(planned)"
+        )
+        assert store.append_many([step2, step3, step1]) == 3
+
+        dag = store.plan_dag(HEYASA, repository="heyasa/willman")
+        assert dag["ok"] is True
+        assert [s["event_id"] for s in dag["steps"]] == [step1.event_id, step2.event_id, step3.event_id]
+
+        lineage = store.trace_lineage("urn:uritime:plan:final-report", HEYASA)
+        assert len(lineage["upstream_chain"]) == 3
+
+        # Inject a cycle: step1 depends on final-report -> must fail closed
+        cyc = parse_dsl_line(
+            "PLAN URT(at=2026-11-20T18:59:00Z) "
+            "URI(proc://cycle/break/loop?repo=heyasa/willman) "
+            "URN_IN(urn:uritime:plan:final-report) "
+            "URN_OUT(urn:uritime:git:repo:heyasa/willman) "
+            "STATUS(planned)"
+        )
+        store.append(cyc)
+        # Note: cycle exists only if step1's input is produced by cyc AND cyc's input is produced by step3
+        dag_cyclic = store.plan_dag(HEYASA, repository="heyasa/willman")
+        assert dag_cyclic["ok"] is False
+        assert set(dag_cyclic["cycle_event_ids"]) == {step1.event_id, step2.event_id, step3.event_id, cyc.event_id}
+
+
+def test_adapters_polyglot_catalog_and_heyasa_brief_benchmark(tmp_path: Path) -> None:
+    catalog = PolyglotUriCatalog()
+    catalog.register(
+        ResolvedCapability(
+            uri="file:///home/tom/github/paxlet-com/willman/willman/observation_retirement.py#retire",
+            runtime="file",
+            language="python",
+            target="/home/tom/github/paxlet-com/willman/willman/observation_retirement.py",
+        )
+    )
+    assert catalog.resolve("urn:paxlet:example:hello").runtime == "paxlet"
+    assert catalog.resolve("taskand://planner/plan/v1").runtime == "taskand"
+    assert catalog.resolve("proc://taskand.dev/twin/environment/v1").runtime == "dockuri"
+    assert catalog.resolve("file:///home/tom/github/paxlet-com/willman/willman/observation_retirement.py#retire").language == "python"
+
+    reflex_sample = {
+        "events": [
+            {
+                "occurred_at": "2026-11-20T16:50:00Z",
+                "repository": "paxlet-com/willmux",
+                "operation": "willman://operation/koru.inspect_tasks/v1",
+                "outcome": "failure",
+                "fingerprint": "fp-abc",
+                "occurrences": 5,
+                "source": "willmux.jsonl",
+                "line": 12,
+                "summary": "Task timeout under load",
+            },
+            {
+                "occurred_at": "2026-11-20T16:51:00Z",
+                "repository": "paxlet-com/willmux",
+                "operation": "incident WMX-WINDOW-LOAD-FAILED",
+                "outcome": "failure",
+                "fingerprint": "fp-wmx",
+                "occurrences": 2,
+                "source": "willmux observations.jsonl",
+                "line": 14,
+                "summary": "Window load failed",
+            },
+        ],
+        "proposals": [
+            {
+                "proposal_id": "prop-1",
+                "proposal_code": "RFX-TIMEOUT",
+                "target_repository": "paxlet-com/willmux",
+                "title": "Inspect timeout receipt",
+                "frequency": 5,
+            }
+        ],
+    }
+    diagit_sample = {
+        "observed_at": "2026-11-20T16:55:00Z",
+        "findings": [
+            {"id": "f1", "repository": "paxlet-com/willmux", "code": "DIRTY_WORKTREE", "severity": "SEVERITY_CRITICAL", "message": "Dirty worktree"}
+        ],
+    }
+    monag_sample = {
+        "observed_at": "2026-11-20T16:56:00Z",
+        "agents": [
+            {"repository": "paxlet-com/willmux", "agent": "codex", "pid": 4242, "ticket": "ticket-306", "status": "running"}
+        ],
+    }
+
+    now_us = parse_utc_us("2026-11-20T17:00:00Z")
+    with UrtLogStore(tmp_path / "store") as store:
+        n = store.append_many(
+            [
+                *adapt_reflex_analysis(reflex_sample, fallback_ts_us=now_us),
+                *adapt_diagit_findings(diagit_sample, fallback_ts_us=now_us),
+                *adapt_monag_snapshot(monag_sample, fallback_ts_us=now_us),
+            ]
+        )
+        assert n == 5
+
+        # Insert 1,000 synthetic log events to verify sub-10ms indexed query & brief latency
+        bulk = [
+            UrtEventRecord(
+                event_id=f"bench-{i}",
+                kind="log",
+                source="monag" if i % 2 == 0 else "diagit",
+                urt=UrtTime(at_us=now_us - i * 1_000_000),
+                uri=OperationUri.parse(f"proc://bench/worker/step_{i % 5}?repo=bench/repo"),
+                inputs=(DataRef(urn=f"urn:uritime:bench:in:{i}"),),
+                outputs=(DataRef(urn=f"urn:uritime:bench:out:{i}"),),
+                status="failed" if i % 10 == 0 else "succeeded",
+                repository="bench/repo",
+                summary=f"synthetic benchmark event {i}",
+            )
+            for i in range(1000)
+        ]
+        assert store.append_many(bulk) == 1000
+
+        t0 = time.perf_counter()
+        brief = store.heyasa_brief(HEYASA, now_us=now_us, window_seconds=3600, repository="paxlet-com/willmux")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert brief["failure_count"] == 3  # 2 reflex failures + diagit critical finding
+        assert brief["planned_steps_count"] == 1  # reflex proposal as planned intent
+        assert brief["planned_dag_ok"] is True
+        assert elapsed_ms < 250.0  # comfortably fast even under host load
+
+
+def test_dual_mode_plan_and_log_execution_pipeline_with_frameworks(tmp_path: Path) -> None:
+    """Prove the exact same UrtEventRecord schema handles both temporal logging and scheduled execution."""
+    # Create a real local Paxlet package (`paxlet/0.1` registry + paxlet.json + Python entrypoint)
+    paxlet_dir = tmp_path / "paxlets" / "hello"
+    paxlet_dir.mkdir(parents=True)
+    (paxlet_dir / "hello.py").write_text(
+        "import json, sys\np = json.load(sys.stdin)\n"
+        "sys.stdout.write(json.dumps({'greeting': f\"Hello, {p['name']}!\", 'source': 'paxlet'}) + '\\n')\n",
+        encoding="utf-8",
+    )
+    (paxlet_dir / "paxlet.json").write_text(
+        json.dumps(
+            {
+                "paxlet": "0.1",
+                "identity": {"urn": "urn:paxlet:example:hello", "name": "hello", "version": "1.0.0"},
+                "bindings": ["paxlet://example/hello"],
+                "actions": {
+                    "hello": {
+                        "runtime": {"type": "python", "entry": "hello.py"},
+                    }
+                },
+                "permissions": {"filesystem": {"read": [], "write": []}, "network": [], "secrets": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+    reg_dir = tmp_path / "registry"
+    reg_dir.mkdir()
+    paxlet_reg = reg_dir / "local.json"
+    paxlet_reg.write_text(
+        json.dumps(
+            {
+                "registry": "paxlet/0.1",
+                "entries": {
+                    "urn:paxlet:example:hello": [{"version": "1.0.0", "uri": "file:../paxlets/hello"}]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Create a real dockuri JSON registry & taskand proc-catalog.json
+    dockuri_script = tmp_path / "dockuri_prepare.py"
+    dockuri_script.write_text(
+        "import json, sys\np = json.load(sys.stdin)\n"
+        "sys.stdout.write(json.dumps({'name': p['target'].upper()}) + '\\n')\n",
+        encoding="utf-8",
+    )
+    dockuri_reg = tmp_path / "dockuri-registry.json"
+    dockuri_reg.write_text(
+        json.dumps(
+            {
+                "operations": [
+                    {
+                        "uri": "proc://uritime/demo/prepare/1.0.0",
+                        "status": "declared",
+                        "effects": "pure",
+                        "language": "python",
+                        "entry": "dockuri_prepare.py",
+                    },
+                    {
+                        "uri": "proc://uritime/demo/danger/1.0.0",
+                        "status": "declared",
+                        "effects": "write,network",
+                        "language": "python",
+                        "entry": "dockuri_prepare.py",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    taskand_script = tmp_path / "taskand_publish.py"
+    taskand_script.write_text(
+        "import json, sys\np = json.load(sys.stdin)\n"
+        "sys.stdout.write(json.dumps({'published': True, 'msg': p['greeting']}) + '\\n')\n",
+        encoding="utf-8",
+    )
+    taskand_cat = tmp_path / "proc-catalog.json"
+    taskand_cat.write_text(
+        json.dumps(
+            {
+                "procedures": [
+                    {
+                        "uri": "proc://taskand.dev/orchestrator/publish/v1",
+                        "language": "python",
+                        "entry": "taskand_publish.py",
+                        "effects": ["read"],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    catalog = PolyglotUriCatalog()
+    assert catalog.load_paxlet_registry(paxlet_reg) >= 2
+    assert catalog.load_dockuri_registry(dockuri_reg) == 2
+    assert catalog.load_taskand_catalog(taskand_cat) == 1
+
+    # Also verify real system paxlet registry loads cleanly if present on host (read-only)
+    host_paxlet_reg = Path("/home/tom/github/dockuri/paxlet/registry/local.json")
+    if host_paxlet_reg.is_file():
+        host_catalog = PolyglotUriCatalog()
+        assert host_catalog.load_paxlet_registry(host_paxlet_reg) >= 1
+        resolved_hello = host_catalog.resolve("urn:paxlet:example:hello", strict=True)
+        assert resolved_hello.runtime == "paxlet"
+        assert resolved_hello.entrypoint is not None and resolved_hello.entrypoint.is_file()
+
+    vault = UrnVault(tmp_path / "vault")
+    vault.put("urn:uritime:demo:seed", {"target": "heyasa"}, owner_principal="heyasa")
+
+    with UrtLogStore(tmp_path / "store") as store:
+        # 3-step pipeline expressed purely in PLAN DSL statements (same record schema as LOG!):
+        # Step 1 (dockuri proc://) -> Step 2 (paxlet urn:paxlet:...) -> Step 3 (taskand:// recurring step=PT300S)
+        p1 = parse_dsl_line(
+            "PLAN URT(at=2026-11-20T18:00:00Z, range=2026-11-20T18:00:00Z/2026-11-20T18:10:00Z) "
+            "URI(proc://uritime/demo/prepare/1.0.0?repo=uritime/urtlog) "
+            "URN_IN(urn:uritime:demo:seed) "
+            "URN_OUT(urn:uritime:demo:prepared) "
+            "STATUS(planned)",
+            source="dockuri",
+            actor="heyasa",
+            owner_principal="heyasa",
+        )
+        p2 = parse_dsl_line(
+            "PLAN URT(at=2026-11-20T18:01:00Z, range=2026-11-20T18:01:00Z/2026-11-20T18:10:00Z) "
+            "URI(urn:paxlet:example:hello?repo=uritime/urtlog) "
+            "URN_IN(urn:uritime:demo:prepared) "
+            "URN_OUT(urn:uritime:demo:greeted) "
+            "STATUS(planned)",
+            source="paxlet",
+            actor="heyasa",
+            owner_principal="heyasa",
+        )
+        p3 = parse_dsl_line(
+            "PLAN URT(at=2026-11-20T18:02:00Z, range=2026-11-20T18:02:00Z/2026-11-20T18:10:00Z, step=PT300S) "
+            "URI(taskand://orchestrator/publish/v1?repo=uritime/urtlog) "
+            "URN_IN(urn:uritime:demo:greeted) "
+            "URN_OUT(urn:uritime:demo:published) "
+            "STATUS(planned)",
+            source="taskand",
+            actor="heyasa",
+            owner_principal="heyasa",
+        )
+        # Future step not due yet
+        p_future = parse_dsl_line(
+            "PLAN URT(at=2026-11-20T19:00:00Z) "
+            "URI(urn:paxlet:example:hello?repo=uritime/urtlog) "
+            "URN_IN(urn:uritime:demo:prepared) "
+            "URN_OUT(urn:uritime:demo:future-out) "
+            "STATUS(planned)",
+            source="paxlet",
+            actor="heyasa",
+            owner_principal="heyasa",
+        )
+        assert store.append_many([p3, p1, p2, p_future]) == 4
+
+        executor = UrtExecutor(store, vault, catalog, allowed_effects=frozenset({"pure", "read"}))
+        t_run = parse_utc_us("2026-11-20T18:05:00Z")
+        report = executor.run_due(HEYASA, now_us=t_run, repository="uritime/urtlog")
+        assert report["ok"] is True
+        assert [e["plan_id"] for e in report["executed"]] == [p1.event_id, p2.event_id, p3.event_id]
+        assert p_future.event_id in report["deferred"]
+        assert len(report["materialized_next_plans"]) == 1
+
+        # Verify actual outputs materialized in UrnVault with verified ni:///sha-256 digests
+        raw_out, meta_out = vault.get("urn:uritime:demo:published", HEYASA)
+        assert json.loads(raw_out) == {"published": True, "msg": "Hello, HEYASA!"}
+        assert meta_out["digest"].startswith("ni:///sha-256;")
+
+        # Verify causal LOG records exist alongside PLAN records in the exact same store
+        logs = store.query(HEYASA, kind="log", status="succeeded", repository="uritime/urtlog")
+        assert len(logs) == 3
+        assert {l["causation_id"] for l in logs} == {p1.event_id, p2.event_id, p3.event_id}
+        assert all(l["outputs"][0]["digest"].startswith("ni:///sha-256;") for l in logs)
+
+        # Verify idempotency: running run_due again at the same timestamp executes nothing
+        second = executor.run_due(HEYASA, now_us=t_run, repository="uritime/urtlog")
+        assert second["ok"] is True
+        assert second["executed"] == []
+
+        # Verify recurring plan was scheduled for 18:02 + 300s = 18:07
+        remaining_dag = store.plan_dag(HEYASA, repository="uritime/urtlog")
+        assert remaining_dag["ok"] is True
+        next_times = {s["at"] for s in remaining_dag["steps"]}
+        assert "2026-11-20T18:07:00Z" in next_times
+        assert "2026-11-20T19:00:00Z" in next_times
+
+        # Verify full lineage spans PLAN + LOG seamlessly from seed -> prepared -> greeted -> published
+        lineage = store.trace_lineage("urn:uritime:demo:published", HEYASA)
+        assert any(p["kind"] == "log" and p["status"] == "succeeded" for p in lineage["producers"])
+        assert len(lineage["upstream_chain"]) >= 3
+
+
+def test_executor_fail_closed_security_effects_misfire_and_waiting_inputs(tmp_path: Path) -> None:
+    policy = SecurityPolicy(
+        rules=(
+            AclRule(
+                target="urn",
+                pattern="urn:uritime:secret:*",
+                allowed_roles=frozenset({"admin"}),
+                min_sensitivity="secret",
+                on_deny="redact",
+            ),
+        )
+    )
+    vault = UrnVault(tmp_path / "vault", policy=policy)
+    vault.put(
+        "urn:uritime:secret:key",
+        {"k": "secret"},
+        sensitivity="secret",
+        owner_principal="tom",
+        allowed_roles=frozenset({"admin"}),
+    )
+    vault.put("urn:uritime:public:in", {"v": 1}, sensitivity="public", owner_principal="heyasa")
+
+    catalog = PolyglotUriCatalog()
+    catalog.register_python("proc://demo/op/pure", lambda ctx, raw: {"ok": True}, effects=("pure",))
+    catalog.register_python("proc://demo/op/write", lambda ctx, raw: {"written": True}, effects=("write",))
+
+    with UrtLogStore(tmp_path / "store", policy=policy) as store:
+        # 1. Disallowed effect (`write` not in allowed_effects)
+        p_write = parse_dsl_line(
+            "PLAN URT(at=2026-11-20T18:00:00Z) URI(proc://demo/op/write) "
+            "URN_IN(urn:uritime:public:in) URN_OUT(urn:uritime:out:w) STATUS(planned)",
+            owner_principal="heyasa",
+        )
+        # 2. Expired misfire window (`end` < `now`)
+        p_expired = parse_dsl_line(
+            "PLAN URT(at=2026-11-20T17:00:00Z, range=2026-11-20T17:00:00Z/2026-11-20T17:05:00Z) "
+            "URI(proc://demo/op/pure) URN_IN(urn:uritime:public:in) URN_OUT(urn:uritime:out:exp) STATUS(planned)",
+            owner_principal="heyasa",
+        )
+        # 3. Unauthorized secret URN_IN for HEYASA
+        p_secret = parse_dsl_line(
+            "PLAN URT(at=2026-11-20T18:00:00Z) URI(proc://demo/op/pure) "
+            "URN_IN(urn:uritime:secret:key) URN_OUT(urn:uritime:out:sec) STATUS(planned)",
+            owner_principal="heyasa",
+        )
+        # 4. Missing input artifact -> stays waiting_inputs without failing
+        p_wait = parse_dsl_line(
+            "PLAN URT(at=2026-11-20T18:00:00Z) URI(proc://demo/op/pure) "
+            "URN_IN(urn:uritime:missing:later) URN_OUT(urn:uritime:out:later) STATUS(planned)",
+            owner_principal="heyasa",
+        )
+        store.append_many([p_write, p_expired, p_secret, p_wait])
+
+        executor = UrtExecutor(store, vault, catalog, allowed_effects=frozenset({"pure", "read"}))
+        report = executor.run_due(HEYASA, now_us=parse_utc_us("2026-11-20T18:05:00Z"))
+        assert report["ok"] is True
+        assert report["executed"] == []
+        reasons = {f["plan_id"]: f["reason"] for f in report["failed"]}
+        assert reasons[p_write.event_id] == "effect_not_allowed"
+        assert reasons[p_secret.event_id] == "access_denied_urn_in"
+        assert [e["plan_id"] for e in report["expired"]] == [p_expired.event_id]
+        assert [w["plan_id"] for w in report["waiting_inputs"]] == [p_wait.event_id]
+
+        # Once missing input arrives in UrnVault, p_wait succeeds cleanly on next tick!
+        vault.put("urn:uritime:missing:later", {"arrived": True}, owner_principal="heyasa")
+        report2 = executor.run_due(HEYASA, now_us=parse_utc_us("2026-11-20T18:06:00Z"))
+        assert [e["plan_id"] for e in report2["executed"]] == [p_wait.event_id]

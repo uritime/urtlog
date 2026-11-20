@@ -7,7 +7,14 @@ import json
 from pathlib import Path
 import sys
 
-from .adapters import PolyglotUriCatalog, adapt_diagit_findings, adapt_monag_snapshot, adapt_reflex_analysis
+from .adapters import (
+    PolyglotUriCatalog,
+    adapt_diagit_findings,
+    adapt_heyasa_urievents_sqlite,
+    adapt_monag_snapshot,
+    adapt_reflex_analysis,
+    adapt_willman_events_sqlite,
+)
 from .dsl import parse_dsl_line, parse_utc_us
 from .executor import UrtExecutor
 from .security import AccessContext, UrnVault
@@ -16,7 +23,8 @@ from .store import UrtLogStore
 
 def _ctx_from_args(args: argparse.Namespace) -> AccessContext:
     roles = frozenset(r.strip() for r in (args.role or []) if r.strip())
-    return AccessContext(principal=args.principal, roles=roles, max_sensitivity=args.clearance)
+    groups = frozenset(g.strip() for g in (args.group or []) if g.strip())
+    return AccessContext(principal=args.principal, roles=roles, groups=groups, max_sensitivity=args.clearance)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -24,20 +32,28 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state", type=Path, default=Path(".urtlog"))
     parser.add_argument("--principal", default="heyasa")
     parser.add_argument("--role", action="append", default=[])
+    parser.add_argument("--group", action="append", default=[])
     parser.add_argument("--clearance", default="internal", choices=("public", "internal", "restricted", "secret"))
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_parse = sub.add_parser("append-dsl", help="Parse and append one LOG/PLAN DSL line")
     p_parse.add_argument("line")
 
-    p_ing = sub.add_parser("ingest", help="Ingest native JSON from reflex, diagit, or monag")
-    p_ing.add_argument("--source", required=True, choices=("reflex", "diagit", "monag"))
+    p_ing = sub.add_parser("ingest", help="Ingest native JSON/SQLite from reflex, diagit, monag, heyasa, or willman")
+    p_ing.add_argument("--source", required=True, choices=("reflex", "diagit", "monag", "heyasa", "willman"))
     p_ing.add_argument("--file", type=Path, required=True)
+    p_ing.add_argument("--limit", type=int, default=1000)
 
-    p_q = sub.add_parser("query", help="Query events with multi-parameter filtering")
+    p_q = sub.add_parser("query", help="Query events with multi-parameter and prefix-family filtering")
     p_q.add_argument("--kind", choices=("log", "intent"))
     p_q.add_argument("--source")
     p_q.add_argument("--repo")
+    p_q.add_argument("--op-prefix")
+    p_q.add_argument("--res-prefix")
+    p_q.add_argument("--time-prefix")
+    p_q.add_argument("--call-prefix")
+    p_q.add_argument("--stage")
+    p_q.add_argument("--log-type")
     p_q.add_argument("--status")
     p_q.add_argument("--input-urn")
     p_q.add_argument("--output-urn")
@@ -45,6 +61,21 @@ def main(argv: list[str] | None = None) -> int:
     p_q.add_argument("--until")
     p_q.add_argument("--text")
     p_q.add_argument("--limit", type=int, default=50)
+
+    p_tree = sub.add_parser("logic-tree", help="Render chronological Logic Tree in Time over prefix families")
+    p_tree.add_argument("--call-prefix")
+    p_tree.add_argument("--op-prefix")
+    p_tree.add_argument("--res-prefix")
+    p_tree.add_argument("--time-prefix")
+    p_tree.add_argument("--repo")
+    p_tree.add_argument("--ascii", action="store_true")
+    p_tree.add_argument("--limit", type=int, default=200)
+
+    p_cust = sub.add_parser("custody", help="Inspect full SOA/POA/URN chain of custody and access audit for a URN")
+    p_cust.add_argument("urn")
+
+    p_ins = sub.add_parser("insights", help="Summarize SOA/POA/URN access audit and group DENY hotspots")
+    p_ins.add_argument("--deny-threshold", type=int, default=2)
 
     p_lin = sub.add_parser("lineage", help="Trace backward/forward lineage of a data URN")
     p_lin.add_argument("urn")
@@ -79,9 +110,14 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"inserted": inserted, "event_id": rec.event_id, "dsl": rec.to_dsl()}, indent=2))
             return 0
         if args.cmd == "ingest":
-            payload = json.loads(args.file.read_text(encoding="utf-8"))
-            adapter = {"reflex": adapt_reflex_analysis, "diagit": adapt_diagit_findings, "monag": adapt_monag_snapshot}[args.source]
-            count = store.append_many(adapter(payload))
+            if args.source == "heyasa":
+                count = store.append_many(adapt_heyasa_urievents_sqlite(args.file, limit=args.limit))
+            elif args.source == "willman":
+                count = store.append_many(adapt_willman_events_sqlite(args.file, limit=args.limit))
+            else:
+                payload = json.loads(args.file.read_text(encoding="utf-8"))
+                adapter = {"reflex": adapt_reflex_analysis, "diagit": adapt_diagit_findings, "monag": adapt_monag_snapshot}[args.source]
+                count = store.append_many(adapter(payload))
             print(json.dumps({"source": args.source, "inserted": count}, indent=2))
             return 0
         if args.cmd == "query":
@@ -90,6 +126,12 @@ def main(argv: list[str] | None = None) -> int:
                 kind=args.kind,
                 source=args.source,
                 repository=args.repo,
+                op_prefix=args.op_prefix,
+                res_prefix=args.res_prefix,
+                time_prefix=args.time_prefix,
+                call_prefix=args.call_prefix,
+                stage=args.stage,
+                log_type=args.log_type,
                 status=args.status,
                 input_urn=args.input_urn,
                 output_urn=args.output_urn,
@@ -99,6 +141,27 @@ def main(argv: list[str] | None = None) -> int:
                 limit=args.limit,
             )
             print(json.dumps(rows, indent=2, ensure_ascii=False))
+            return 0
+        if args.cmd == "logic-tree":
+            tree = store.logic_tree(
+                ctx,
+                call_prefix=args.call_prefix,
+                op_prefix=args.op_prefix,
+                res_prefix=args.res_prefix,
+                time_prefix=args.time_prefix,
+                repository=args.repo,
+                limit=args.limit,
+            )
+            if args.ascii:
+                print(tree["ascii"])
+            else:
+                print(json.dumps(tree, indent=2, ensure_ascii=False))
+            return 0
+        if args.cmd == "custody":
+            print(json.dumps(store.custody_chain(args.urn, ctx), indent=2, ensure_ascii=False))
+            return 0
+        if args.cmd == "insights":
+            print(json.dumps(store.access_insights(ctx, deny_threshold=args.deny_threshold), indent=2, ensure_ascii=False))
             return 0
         if args.cmd == "lineage":
             print(json.dumps(store.trace_lineage(args.urn, ctx), indent=2, ensure_ascii=False))

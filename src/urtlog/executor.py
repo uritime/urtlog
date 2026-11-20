@@ -1,14 +1,4 @@
-"""Fail-closed dual-mode executor: runs due `PLAN` UrtEventRecords and emits causal `LOG` UrtEventRecords.
-
-Proves and enforces that the exact same `UrtEventRecord` (`URT x URI x URN_IN x URN_OUT`) schema works
-simultaneously for:
-1. Temporal planning (`kind="intent"`, `status="planned"`), with DAG ordering via `URN_OUT -> URN_IN`,
-   temporal readiness (`at_us <= now_us`), deadline/misfire expiration (`end_us < now_us`), and recurring
-   `step_seconds > 0` materialization.
-2. Temporal execution logging (`kind="log"`, `status="started"|"succeeded"|"failed"|"canceled"`), with
-   content-addressed `UrnVault` I/O (`ni:///sha-256;...`), strict ACLs, explicit effect boundaries
-   (dockuri/paxlet/taskand style — zero ambient authority), and idempotent replay protection.
-"""
+"""Fail-closed dual-mode executor with 6-stage lifecycle, in-flight typed logs, custody propagation, and audit."""
 from __future__ import annotations
 
 import hashlib
@@ -19,7 +9,7 @@ import time
 from typing import Any
 
 from .adapters import PolyglotUriCatalog, ResolvedCapability
-from .dsl import DataRef, UrtEventRecord, UrtTime, format_utc_us
+from .dsl import Custody, DataRef, UrtEventRecord, UrtTime, format_utc_us
 from .security import AccessContext, AccessDeniedError, UrnVault
 from .store import UrtLogStore
 
@@ -30,7 +20,7 @@ def _derived_event_id(prefix: str, parts: dict[str, Any]) -> str:
 
 
 class UrtExecutor:
-    """Execute due `PLAN` records from `UrtLogStore` through `PolyglotUriCatalog` & `UrnVault`."""
+    """Execute due `PLAN` records using the exact same `UrtEventRecord` schema, emitting full lifecycle & in-flight logs."""
 
     def __init__(
         self,
@@ -52,23 +42,44 @@ class UrtExecutor:
         plan: UrtEventRecord,
         ctx: AccessContext,
         *,
+        run_id: str,
+        stage: str,
         status: str,
         start_us: int,
         end_us: int | None = None,
+        log_type: str = "lifecycle",
+        log_urn: str | None = None,
+        sensitivity: str | None = None,
         inputs: tuple[DataRef, ...] | None = None,
         outputs: tuple[DataRef, ...] | None = None,
         summary: str = "",
         metadata: dict[str, Any] | None = None,
+        seq_hint: int = 0,
     ) -> UrtEventRecord:
         urt = (
             UrtTime(at_us=start_us, start_us=start_us, end_us=end_us, tzid=plan.urt.tzid)
             if end_us is not None and end_us > start_us
             else UrtTime(at_us=start_us, tzid=plan.urt.tzid)
         )
+        plan_custody = plan.effective_custody
+        delegation = (
+            plan_custody.delegation_chain
+            if ctx.principal in plan_custody.delegation_chain
+            else (*plan_custody.delegation_chain, plan_custody.commissioned_by, ctx.principal)
+        )
+        # Deduplicate preserving order
+        delegation = tuple(dict.fromkeys(delegation))
+        custody = Custody(
+            commissioned_by=plan_custody.commissioned_by,
+            delegation_chain=delegation,
+            executed_by=ctx.principal,
+            recipients=plan_custody.recipients,
+        )
+        call_path = f"/{plan.event_id}/{run_id}/{stage}" + (f"/{seq_hint:03d}_{log_type}" if stage == "in_flight" else "")
         rec = UrtEventRecord(
             event_id=_derived_event_id(
                 "exec",
-                {"plan": plan.event_id, "status": status, "at": start_us, "summary": summary},
+                {"plan": plan.event_id, "run": run_id, "stage": stage, "seq": seq_hint, "status": status, "at": start_us, "summary": summary},
             ),
             kind="log",
             source=plan.source,
@@ -85,11 +96,18 @@ class UrtExecutor:
             status=status,
             repository=plan.repository,
             actor=ctx.principal,
-            sensitivity=plan.sensitivity,
+            sensitivity=sensitivity or plan.sensitivity,
             owner_principal=plan.owner_principal or ctx.principal,
             causation_id=plan.event_id,
             summary=summary or plan.summary,
             metadata={**plan.metadata, **(metadata or {})},
+            run_id=run_id,
+            parent_run_id=plan.run_id or plan.event_id,
+            call_path=call_path,
+            stage=stage,
+            log_type=log_type,
+            log_urn=log_urn,
+            custody=custody,
         )
         self.store.append(rec)
         return rec
@@ -98,29 +116,73 @@ class UrtExecutor:
         self,
         cap: ResolvedCapability,
         plan: UrtEventRecord,
+        run_id: str,
+        ctx: AccessContext,
+        now_us: int,
         decoded_inputs: dict[str, Any],
         raw_inputs: dict[str, bytes],
-    ) -> Any:
+        resolved_in_refs: tuple[DataRef, ...],
+    ) -> tuple[Any, list[str]]:
+        in_flight_ids: list[str] = []
+        seq_counter = 0
+
+        def emit_log(
+            log_type: str,
+            payload: dict[str, Any] | str,
+            *,
+            sensitivity: str = "internal",
+            summary: str = "",
+        ) -> str:
+            nonlocal seq_counter
+            seq_counter += 1
+            log_urn = f"urn:uritime:log:{run_id}:{seq_counter:03d}:{log_type}"
+            log_ref = self.vault.put(
+                log_urn,
+                payload,
+                sensitivity=sensitivity,
+                owner_principal=plan.owner_principal or ctx.principal,
+                commissioned_by=plan.effective_custody.commissioned_by,
+                recipients=plan.effective_custody.recipients if sensitivity != "secret" else (),
+            )
+            rec = self._emit_log(
+                plan,
+                ctx,
+                run_id=run_id,
+                stage="in_flight",
+                status="started",
+                start_us=now_us + seq_counter,
+                log_type=log_type,
+                log_urn=log_urn,
+                sensitivity=sensitivity,
+                inputs=resolved_in_refs,
+                outputs=(DataRef(urn=log_urn, role=log_type, digest=log_ref.digest, sensitivity=sensitivity, planned=False),),
+                summary=summary or f"in-flight {log_type} from {plan.uri.raw}",
+                seq_hint=seq_counter,
+            )
+            in_flight_ids.append(rec.event_id)
+            return log_urn
+
         payload_ctx: dict[str, Any] = {
             "uri": plan.uri.raw,
+            "op_path": plan.op_path,
+            "run_id": run_id,
             "params": dict(plan.uri.params),
             "inputs": decoded_inputs,
             "outputs": [r.urn for r in plan.outputs],
             "repository": plan.repository,
+            "emit_log": emit_log,
         }
         if cap.handler is not None:
-            return cap.handler(payload_ctx, raw_inputs)
+            return cap.handler(payload_ctx, raw_inputs), in_flight_ids
 
         if cap.entrypoint is None or not cap.entrypoint.is_file():
             raise RuntimeError(f"capability '{cap.uri}' has neither in-process handler nor existing entrypoint")
 
-        # Prepare JSON stdin payload: for single-input Paxlet/dockuri actions, pass the primary JSON object directly
-        # when it is a dict (matching `paxlet/0.1` examples like `hello.py`), merging URI params without clobbering.
         if len(decoded_inputs) == 1:
             only_val = next(iter(decoded_inputs.values()))
             stdin_obj = {**plan.uri.params, **only_val} if isinstance(only_val, dict) else {"value": only_val, **plan.uri.params}
         elif decoded_inputs:
-            stdin_obj = payload_ctx
+            stdin_obj = {k: v for k, v in payload_ctx.items() if k != "emit_log"}
         else:
             stdin_obj = dict(plan.uri.params)
 
@@ -140,16 +202,31 @@ class UrtExecutor:
             timeout=self.subprocess_timeout_s,
             check=False,
         )
+        # Parse optional structured in-flight logs emitted on stderr (`URTLOG_EVENT:{...}`)
+        stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
+        if stderr_text:
+            for line in stderr_text.splitlines():
+                if line.startswith("URTLOG_EVENT:"):
+                    try:
+                        ev = json.loads(line[len("URTLOG_EVENT:") :])
+                        emit_log(
+                            str(ev.get("log_type") or "trace"),
+                            ev.get("payload") if "payload" in ev else ev,
+                            sensitivity=str(ev.get("sensitivity") or "internal"),
+                            summary=str(ev.get("summary") or ""),
+                        )
+                    except json.JSONDecodeError:
+                        pass
         if proc.returncode != 0:
-            err = proc.stderr.decode("utf-8", errors="replace").strip() or f"exit code {proc.returncode}"
+            err = stderr_text or f"exit code {proc.returncode}"
             raise RuntimeError(f"capability '{cap.uri}' failed: {err}")
         out_text = proc.stdout.decode("utf-8", errors="replace").strip()
         if not out_text:
-            return {}
+            return {}, in_flight_ids
         try:
-            return json.loads(out_text)
+            return json.loads(out_text), in_flight_ids
         except json.JSONDecodeError:
-            return {"stdout": out_text}
+            return {"stdout": out_text}, in_flight_ids
 
     def _materialize_next_occurrence(self, plan: UrtEventRecord, succeeded_log: UrtEventRecord) -> UrtEventRecord:
         step_us = int(plan.urt.step_seconds) * 1_000_000
@@ -194,6 +271,8 @@ class UrtExecutor:
             causation_id=succeeded_log.event_id,
             summary=plan.summary,
             metadata={**plan.metadata, "recurring_from": plan.event_id},
+            stage="commissioned",
+            custody=plan.effective_custody,
         )
         self.store.append(next_plan)
         return next_plan
@@ -206,7 +285,7 @@ class UrtExecutor:
         repository: str | None = None,
         max_steps: int = 50,
     ) -> dict[str, Any]:
-        """Run all due, authorized, dependency-satisfied `PLAN` records once (idempotent, fail-closed)."""
+        """Run all due, authorized, dependency-satisfied `PLAN` records once with full 6-stage lifecycle & audit."""
         dag = self.store.plan_dag(ctx, repository=repository, include_settled=False)
         if not dag["ok"]:
             return {
@@ -239,8 +318,9 @@ class UrtExecutor:
             plan = self.store.get_record(plan_id)
             if plan is None:
                 continue
+            run_id = _derived_event_id("run", {"plan": plan_id, "at": now_us, "actor": ctx.principal})
 
-            # 1. Temporal check: future vs expired window
+            # 1. Temporal readiness & misfire protection
             if plan.urt.at_us > now_us:
                 deferred.append(plan_id)
                 continue
@@ -248,6 +328,8 @@ class UrtExecutor:
                 log_rec = self._emit_log(
                     plan,
                     ctx,
+                    run_id=run_id,
+                    stage="completed",
                     status="canceled",
                     start_us=now_us,
                     summary=f"execution window expired (end={format_utc_us(plan.urt.end_us)})",
@@ -257,12 +339,14 @@ class UrtExecutor:
                 expired.append({"plan_id": plan_id, "log_id": log_rec.event_id})
                 continue
 
-            # 2. Upstream DAG dependency status check
+            # 2. Upstream DAG dependency status
             upstream_failed = [dep for dep in step["depends_on"] if settled.get(dep) in {"failed", "canceled"}]
             if upstream_failed:
                 log_rec = self._emit_log(
                     plan,
                     ctx,
+                    run_id=run_id,
+                    stage="completed",
                     status="canceled",
                     start_us=now_us,
                     summary=f"blocked by failed upstream plans: {','.join(upstream_failed)}",
@@ -275,16 +359,27 @@ class UrtExecutor:
                 waiting_inputs.append({"plan_id": plan_id, "reason": "waiting_dependencies"})
                 continue
 
-            # 3. Fail-closed URI & URN ACL authorization
-            ok_uri, _ = self.store.policy.can_view_uri(
-                plan.uri.raw, plan.sensitivity, ctx, owner_principal=plan.owner_principal
+            # 3. Audited fail-closed SOA/POA operation authorization
+            ok_uri, _ = self.store.policy.audit_operation_access(
+                plan.uri.raw,
+                plan.sensitivity,
+                ctx,
+                owner_principal=plan.owner_principal,
+                action="execute",
+                target_kind="poa" if plan.uri.scheme in {"proc", "taskand"} else "soa",
+                commissioned_by=plan.effective_custody.commissioned_by,
+                run_id=run_id,
+                at_us=now_us,
             )
             if not ok_uri:
                 log_rec = self._emit_log(
                     plan,
                     ctx,
+                    run_id=run_id,
+                    stage="completed",
                     status="failed",
                     start_us=now_us,
+                    log_type="security",
                     summary="access_denied: caller not authorized for operation URI",
                     metadata={"reason": "access_denied_uri"},
                 )
@@ -292,15 +387,18 @@ class UrtExecutor:
                 failed.append({"plan_id": plan_id, "log_id": log_rec.event_id, "reason": "access_denied_uri"})
                 continue
 
-            # 4. Strict polyglot capability resolution & effect boundary check
+            # 4. Strict capability resolution & effect boundary
             try:
                 cap = self.catalog.resolve(plan.uri.raw, strict=True)
             except KeyError as exc:
                 log_rec = self._emit_log(
                     plan,
                     ctx,
+                    run_id=run_id,
+                    stage="completed",
                     status="failed",
                     start_us=now_us,
+                    log_type="error",
                     summary=str(exc),
                     metadata={"reason": "unregistered_capability"},
                 )
@@ -313,8 +411,11 @@ class UrtExecutor:
                 log_rec = self._emit_log(
                     plan,
                     ctx,
+                    run_id=run_id,
+                    stage="completed",
                     status="failed",
                     start_us=now_us,
+                    log_type="security",
                     summary=f"effect_not_allowed: {','.join(disallowed)}",
                     metadata={"reason": "effect_not_allowed", "disallowed_effects": disallowed},
                 )
@@ -322,7 +423,7 @@ class UrtExecutor:
                 failed.append({"plan_id": plan_id, "log_id": log_rec.event_id, "reason": "effect_not_allowed"})
                 continue
 
-            # 5. Dereference every URN_IN from content-addressed UrnVault under caller ACL
+            # 5. Stage `input_bound`: audited URN_IN dereference with content integrity verification
             raw_inputs: dict[str, bytes] = {}
             decoded_inputs: dict[str, Any] = {}
             resolved_in_refs: list[DataRef] = []
@@ -330,7 +431,7 @@ class UrtExecutor:
             denied_urn: str | None = None
             for ref in plan.inputs:
                 try:
-                    raw_bytes, meta = self.vault.get(ref.urn, ctx)
+                    raw_bytes, meta = self.vault.get(ref.urn, ctx, run_id=run_id, at_us=now_us)
                 except KeyError:
                     missing_urns.append(ref.urn)
                     continue
@@ -356,8 +457,11 @@ class UrtExecutor:
                 log_rec = self._emit_log(
                     plan,
                     ctx,
+                    run_id=run_id,
+                    stage="completed",
                     status="failed",
                     start_us=now_us,
+                    log_type="security",
                     summary=f"access_denied: caller cannot dereference input URN '{denied_urn}'",
                     metadata={"reason": "access_denied_urn_in", "urn": denied_urn},
                 )
@@ -369,28 +473,49 @@ class UrtExecutor:
                 waiting_inputs.append({"plan_id": plan_id, "missing_urns": missing_urns})
                 continue
 
-            # 6. Execute capability and record causal LOG(started) -> LOG(succeeded|failed)
+            in_refs_tuple = tuple(resolved_in_refs)
+            if in_refs_tuple:
+                self._emit_log(
+                    plan,
+                    ctx,
+                    run_id=run_id,
+                    stage="input_bound",
+                    status="started",
+                    start_us=now_us,
+                    inputs=in_refs_tuple,
+                    outputs=(),
+                    summary=f"bound {len(in_refs_tuple)} verified input URN(s)",
+                )
+
+            # 6. Stage `started` -> `in_flight` -> `output_committed` -> `completed`
             t0 = time.monotonic()
             started_log = self._emit_log(
                 plan,
                 ctx,
+                run_id=run_id,
+                stage="started",
                 status="started",
                 start_us=now_us,
-                inputs=tuple(resolved_in_refs),
+                inputs=in_refs_tuple,
                 summary=f"executing {cap.runtime} capability {plan.uri.raw}",
                 metadata={"runtime": cap.runtime, "language": cap.language, "effects": list(cap.effects)},
             )
             try:
-                result = self._invoke_capability(cap, plan, decoded_inputs, raw_inputs)
+                result, in_flight_ids = self._invoke_capability(
+                    cap, plan, run_id, ctx, now_us, decoded_inputs, raw_inputs, in_refs_tuple
+                )
             except Exception as exc:
                 elapsed_us = max(1, int((time.monotonic() - t0) * 1_000_000))
                 fail_log = self._emit_log(
                     plan,
                     ctx,
+                    run_id=run_id,
+                    stage="completed",
                     status="failed",
                     start_us=now_us,
                     end_us=now_us + elapsed_us,
-                    inputs=tuple(resolved_in_refs),
+                    log_type="error",
+                    inputs=in_refs_tuple,
                     summary=f"execution_failed: {exc}",
                     metadata={"runtime": cap.runtime, "started_log_id": started_log.event_id},
                 )
@@ -399,7 +524,6 @@ class UrtExecutor:
                 steps_run += 1
                 continue
 
-            # Store output payload(s) in UrnVault under declared URN_OUT with verified ni:///sha-256 digests
             resolved_out_refs: list[DataRef] = []
             for idx, out_ref in enumerate(plan.outputs):
                 if isinstance(result, dict) and out_ref.urn in result:
@@ -413,6 +537,8 @@ class UrtExecutor:
                     out_payload if isinstance(out_payload, (bytes, str, dict)) else {"value": out_payload},
                     sensitivity=out_ref.sensitivity,
                     owner_principal=plan.owner_principal or ctx.principal,
+                    commissioned_by=plan.effective_custody.commissioned_by,
+                    recipients=plan.effective_custody.recipients,
                 )
                 resolved_out_refs.append(
                     DataRef(
@@ -425,22 +551,46 @@ class UrtExecutor:
                 )
 
             elapsed_us = max(1, int((time.monotonic() - t0) * 1_000_000))
+            out_refs_tuple = tuple(resolved_out_refs)
+            if out_refs_tuple:
+                self._emit_log(
+                    plan,
+                    ctx,
+                    run_id=run_id,
+                    stage="output_committed",
+                    status="started",
+                    start_us=now_us + elapsed_us,
+                    inputs=in_refs_tuple,
+                    outputs=out_refs_tuple,
+                    summary=f"committed {len(out_refs_tuple)} output URN(s) to vault",
+                )
+
             ok_log = self._emit_log(
                 plan,
                 ctx,
+                run_id=run_id,
+                stage="completed",
                 status="succeeded",
                 start_us=now_us,
-                end_us=now_us + elapsed_us,
-                inputs=tuple(resolved_in_refs),
-                outputs=tuple(resolved_out_refs),
+                end_us=now_us + elapsed_us + 1,
+                log_type="summary",
+                inputs=in_refs_tuple,
+                outputs=out_refs_tuple,
                 summary=f"executed {cap.runtime} capability {plan.uri.raw}",
-                metadata={"runtime": cap.runtime, "language": cap.language, "started_log_id": started_log.event_id},
+                metadata={
+                    "runtime": cap.runtime,
+                    "language": cap.language,
+                    "started_log_id": started_log.event_id,
+                    "in_flight_log_count": len(in_flight_ids),
+                },
             )
             settled[plan_id] = "succeeded"
             executed.append(
                 {
                     "plan_id": plan_id,
+                    "run_id": run_id,
                     "started_log_id": started_log.event_id,
+                    "in_flight_log_ids": in_flight_ids,
                     "succeeded_log_id": ok_log.event_id,
                     "runtime": cap.runtime,
                     "outputs": [r.to_dict() for r in resolved_out_refs],
@@ -448,7 +598,6 @@ class UrtExecutor:
             )
             steps_run += 1
 
-            # 7. Recurring schedule (`step > 0`): materialize next PLAN occurrence automatically
             if plan.urt.step_seconds > 0:
                 next_plan = self._materialize_next_occurrence(plan, ok_log)
                 materialized_next.append(next_plan.event_id)

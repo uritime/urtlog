@@ -10,7 +10,7 @@ import re
 import sqlite3
 from typing import Any, Callable
 
-from .dsl import DataRef, OperationUri, UrtEventRecord, UrtTime, parse_utc_us
+from .dsl import Custody, DataRef, OperationUri, UrtEventRecord, UrtTime, parse_utc_us
 
 _SAFE_SEG_RE = re.compile(r"[^A-Za-z0-9_./:-]+")
 
@@ -178,6 +178,168 @@ def adapt_monag_snapshot(
                 sensitivity=sensitivity,
                 summary=str(item.get("summary") or f"{agent_kind} pid={pid} task={task_ref} ({state})"),
                 metadata={"pid": pid, "cwd": item.get("cwd")},
+            )
+        )
+    return records
+
+
+def adapt_heyasa_urievents_sqlite(
+    db_path: Path | str,
+    *,
+    limit: int = 1000,
+    sensitivity: str = "internal",
+) -> list[UrtEventRecord]:
+    """Read-only adapter importing live `heyasa` `urievents.sqlite3` rows into hierarchical UrtEventRecords."""
+    path = Path(db_path).resolve()
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    records: list[UrtEventRecord] = []
+    try:
+        rows = conn.execute(
+            "SELECT seq, event_urn, kind, uri, ticket_id, timestamp, status, cause_urn, receipt_urn, payload "
+            "FROM uri_events ORDER BY seq DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    for row in rows:
+        ts_val = float(row["timestamp"] or 0.0)
+        at_us = int(ts_val * 1_000_000) if ts_val > 0 else int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+        payload = {}
+        if row["payload"]:
+            try:
+                payload = json.loads(row["payload"])
+            except json.JSONDecodeError:
+                payload = {}
+        start_ts = payload.get("planned_timestamp")
+        end_ts = payload.get("planned_end_timestamp")
+        start_us = int(float(start_ts) * 1_000_000) if isinstance(start_ts, (int, float)) and start_ts > 0 else None
+        end_us = int(float(end_ts) * 1_000_000) if isinstance(end_ts, (int, float)) and end_ts > 0 else None
+        if start_us is not None and end_us is not None and start_us >= end_us:
+            start_us = end_us = None
+
+        raw_uri = str(row["uri"] or "heyasa://plan/unknown").strip()
+        if "://" not in raw_uri or any(ch.isspace() for ch in raw_uri):
+            raw_uri = f"heyasa://plan/{_slug(raw_uri, 'unknown')}"
+        op_uri = OperationUri.parse(raw_uri)
+
+        raw_status = str(row["status"] or "unknown").lower()
+        status = {
+            "completed": "succeeded",
+            "succeeded": "succeeded",
+            "ok": "succeeded",
+            "failed": "failed",
+            "in_progress": "started",
+            "running": "started",
+            "canceled": "canceled",
+        }.get(raw_status, "unknown")
+        stage = "started" if status == "started" else "completed"
+        ticket_id = _slug(row["ticket_id"] or op_uri.params.get("id") or f"seq-{row['seq']}", "ticket")
+        event_urn = str(row["event_urn"] or f"urn:urievents:event:{ticket_id}:{row['seq']}")
+        receipt_urn = row["receipt_urn"]
+        cause_urn = row["cause_urn"]
+        inputs = (
+            (DataRef(urn=str(cause_urn), role="cause", sensitivity=sensitivity),)
+            if isinstance(cause_urn, str) and cause_urn.startswith(("urn:", "ni:"))
+            else (DataRef(urn=f"urn:uritime:heyasa:ticket:{ticket_id}", role="ticket", sensitivity=sensitivity),)
+        )
+        outputs = (
+            (DataRef(urn=str(receipt_urn), role="receipt", sensitivity=sensitivity),)
+            if isinstance(receipt_urn, str) and receipt_urn.startswith(("urn:", "ni:"))
+            else (DataRef(urn=event_urn, role="event", sensitivity=sensitivity),)
+        )
+        records.append(
+            UrtEventRecord(
+                event_id=f"heyasa-seq-{row['seq']}",
+                kind="log",
+                source="heyasa",
+                urt=UrtTime(at_us=at_us, start_us=start_us, end_us=end_us),
+                uri=op_uri,
+                inputs=inputs,
+                outputs=outputs,
+                status=status,
+                repository="heyasa/heyasa",
+                actor="heyasa",
+                sensitivity=sensitivity,
+                owner_principal="heyasa",
+                run_id=f"heyasa-{ticket_id}",
+                call_path=f"/heyasa/{ticket_id}/{stage}",
+                stage=stage,
+                log_type="error" if status == "failed" else "lifecycle",
+                summary=str(payload.get("delay_reason") or payload.get("error") or f"{row['kind']} {ticket_id}"),
+                metadata={"heyasa_kind": row["kind"], "ticket_id": ticket_id},
+                custody=Custody(commissioned_by="heyasa:scheduler", executed_by="heyasa", recipients=("group:ops", "agent:heyasa")),
+            )
+        )
+    return records
+
+
+def adapt_willman_events_sqlite(
+    db_path: Path | str,
+    *,
+    limit: int = 1000,
+    sensitivity: str = "internal",
+) -> list[UrtEventRecord]:
+    """Read-only adapter importing live `willman` `.willman.sqlite3` events into hierarchical UrtEventRecords."""
+    path = Path(db_path).resolve()
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    records: list[UrtEventRecord] = []
+    try:
+        rows = conn.execute(
+            "SELECT seq, at, action, uri, details, node_id, source_node FROM events ORDER BY seq DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    fallback_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+    for row in rows:
+        at_us = _ts_to_us(row["at"], fallback_us=fallback_us)
+        action_name = _slug(row["action"] or "event", "event")
+        raw_uri = str(row["uri"] or f"willman://hub/{action_name}").strip()
+        if "://" not in raw_uri or any(ch.isspace() for ch in raw_uri):
+            raw_uri = f"willman://hub/{_slug(raw_uri, action_name)}"
+        op_uri = OperationUri.parse(raw_uri)
+        details = {}
+        if row["details"]:
+            try:
+                details = json.loads(row["details"])
+            except json.JSONDecodeError:
+                details = {"raw": str(row["details"])[:200]}
+        act_upper = str(row["action"] or "").upper()
+        if any(tok in act_upper for tok in ("FAIL", "ERROR", "DENIED", "TIMEOUT")):
+            status = "failed"
+            log_type = "error"
+        elif any(tok in act_upper for tok in ("DEFERRED", "SKIP", "WARN", "STALL", "BLOCK")):
+            status = "unknown"
+            log_type = "warning"
+        else:
+            status = "succeeded"
+            log_type = "lifecycle"
+        node = _slug(row["source_node"] or row["node_id"] or "willman-hub", "willman-hub")
+        records.append(
+            UrtEventRecord(
+                event_id=f"willman-seq-{row['seq']}",
+                kind="log",
+                source="willman",
+                urt=UrtTime(at_us=at_us),
+                uri=op_uri,
+                inputs=(DataRef(urn=f"urn:uritime:willman:node:{node}", role="node", sensitivity=sensitivity),),
+                outputs=(DataRef(urn=f"urn:uritime:willman:event:{row['seq']}:{action_name.lower()}", role="event", sensitivity=sensitivity),),
+                status=status,
+                repository="heyasa/willman",
+                actor=f"willman:{node}",
+                sensitivity=sensitivity,
+                owner_principal="willman",
+                run_id=f"willman-{_slug(row['node_id'] or 'hub', 'hub')}",
+                call_path=f"/willman/{_slug(row['node_id'] or 'hub', 'hub')}/{action_name.lower()}",
+                stage="in_flight" if log_type == "warning" else "completed",
+                log_type=log_type,
+                summary=str(details.get("code") or details.get("reason") or details.get("status") or row["action"]),
+                metadata={"action": row["action"], "node_id": row["node_id"], "source_node": row["source_node"]},
+                custody=Custody(commissioned_by="willman:watchdog", executed_by=f"willman:{node}", recipients=("group:ops", "agent:heyasa")),
             )
         )
     return records

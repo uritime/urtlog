@@ -42,13 +42,22 @@ Obsługiwane schematy adresacji `URI(...)`:
 
 Pełna analiza badawcza, porównanie baz (JSONL + SQLite WAL/FTS5 vs DuckDB/Parquet vs PostgreSQL/ClickHouse), model ACL dla URI/URN oraz integracja z Heyasa: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
+## v0.2: Rodziny prefiksowe B-tree, Drzewo Logiki w Czasie, *Chain of Custody* i audyt SOA/POA/URN
+
+- **Cztery indeksowane rodziny prefiksów (`O(log N)` bez skanowania tabeli):**
+  - Czas: `time_path = t/YYYY/MM/DD/HH/MM/SS.uuuuuu`
+  - Operacje (stały `URI` funkcji/usługi): `op_path = op/<scheme>/<service>/<process>/<action>`
+  - Zasoby: `res_path = res/<namespace>/<family>/...`
+  - Ścieżka logiki: `call_path = /<plan_id>/<run_id>/<stage>`
+- **6 faz cyklu życia pod stałym `URI` (`stage`):** `commissioned` (`PLAN`) → `input_bound` → `started` → `in_flight` (z własnym `log_type` i `log_urn` oraz osobnym ACL!) → `output_committed` → `completed`.
+- **Pełny *Chain of Custody* i monitoring dostępu (`access_audit`):** `Custody(commissioned_by, delegation_chain, executed_by, recipients)` + nierekurencyjny zapis każdego `ALLOW`/`DENY` (priorytet `DENY > ALLOW` dla grup) w osobnej tabeli `access_audit` + `audit.jsonl`, metody `logic_tree()`, `custody_chain(urn)` i `access_insights()`.
+- **Adaptery ekosystemu Heyasa (read-only):** `adapt_heyasa_urievents_sqlite`, `adapt_willman_events_sqlite`, `adapt_reflex_analysis`, `adapt_diagit_findings`, `adapt_monag_snapshot`.
+
 ## Szybki start i testy (Python 3.11+, zero zależności runtime)
 
 ```bash
 PYTHONPATH=src pytest -v
-PYTHONPATH=src python3 -m urtlog.cli --state /tmp/urtlog-demo vault-put urn:uritime:demo:in --json '{"name":"Heyasa"}'
-PYTHONPATH=src python3 -m urtlog.cli --state /tmp/urtlog-demo append-dsl \
-  "PLAN URT(at=2026-11-20T18:00:00Z, step=PT300S) URI(urn:paxlet:example:hello) URN_IN(urn:uritime:demo:in) URN_OUT(urn:uritime:demo:out) STATUS(planned)"
-PYTHONPATH=src python3 -m urtlog.cli --state /tmp/urtlog-demo run-due --now 2026-11-20T18:01:00Z --paxlet-registry /path/to/paxlet/registry/local.json
+PYTHONPATH=src python3 -m urtlog.cli --state /tmp/urtlog-demo ingest --source heyasa --file ~/.local/share/heyasa/urievents.sqlite3 --limit 500
+PYTHONPATH=src python3 -m urtlog.cli --state /tmp/urtlog-demo logic-tree --op-prefix op/heyasa/ --ascii
 PYTHONPATH=src python3 -m urtlog.cli --state /tmp/urtlog-demo brief
 ```

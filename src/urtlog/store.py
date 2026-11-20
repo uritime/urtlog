@@ -1,4 +1,4 @@
-"""Dual-layer canonical JSONL + SQLite WAL/FTS5 temporal event store, lineage graph, and Heyasa context builder."""
+"""Dual-layer canonical JSONL + SQLite WAL/FTS5 temporal event store, prefix-tree logic index, and access audit."""
 from __future__ import annotations
 
 from collections import defaultdict, deque
@@ -7,8 +7,18 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Iterable
 
-from .dsl import DataRef, OperationUri, UrtEventRecord, UrtTime, format_utc_us, parse_utc_us
-from .security import AccessContext, SecurityPolicy
+from .dsl import (
+    Custody,
+    DataRef,
+    OperationUri,
+    UrtEventRecord,
+    UrtTime,
+    format_utc_us,
+    parse_utc_us,
+    prefix_upper_bound,
+    res_prefix_path,
+)
+from .security import AccessAuditEntry, AccessContext, SecurityPolicy
 
 _SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -27,12 +37,22 @@ CREATE TABLE IF NOT EXISTS events (
     step_seconds INTEGER NOT NULL DEFAULT 0,
     anchor TEXT,
     tzid TEXT NOT NULL DEFAULT 'UTC',
+    time_path TEXT NOT NULL DEFAULT '',
     uri_raw TEXT NOT NULL,
+    op_path TEXT NOT NULL DEFAULT '',
     uri_scheme TEXT NOT NULL,
     uri_service TEXT NOT NULL,
     uri_process TEXT NOT NULL,
     uri_action TEXT NOT NULL,
     status TEXT NOT NULL,
+    stage TEXT NOT NULL DEFAULT 'completed',
+    log_type TEXT NOT NULL DEFAULT 'lifecycle',
+    log_urn TEXT,
+    run_id TEXT,
+    parent_run_id TEXT,
+    call_path TEXT NOT NULL DEFAULT '',
+    commissioned_by TEXT NOT NULL DEFAULT 'system',
+    executed_by TEXT NOT NULL DEFAULT 'system',
     repository TEXT,
     actor TEXT NOT NULL,
     sensitivity TEXT NOT NULL,
@@ -43,15 +63,21 @@ CREATE TABLE IF NOT EXISTS events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_time ON events(range_start_us, range_end_us, at_us);
+CREATE INDEX IF NOT EXISTS idx_events_time_path ON events(time_path, at_us);
+CREATE INDEX IF NOT EXISTS idx_events_logic_tree ON events(call_path, at_us, seq);
+CREATE INDEX IF NOT EXISTS idx_events_op_family_time ON events(op_path, at_us, stage);
+CREATE INDEX IF NOT EXISTS idx_events_custody_time ON events(commissioned_by, at_us);
 CREATE INDEX IF NOT EXISTS idx_events_kind_status ON events(kind, status, at_us);
 CREATE INDEX IF NOT EXISTS idx_events_source_repo ON events(source, repository, at_us);
 CREATE INDEX IF NOT EXISTS idx_events_uri_parts ON events(uri_scheme, uri_service, uri_process, uri_action);
 CREATE INDEX IF NOT EXISTS idx_events_causation ON events(causation_id);
+CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id, at_us);
 
 CREATE TABLE IF NOT EXISTS event_urns (
     event_id TEXT NOT NULL REFERENCES events(event_id) ON DELETE CASCADE,
     direction TEXT NOT NULL CHECK(direction IN ('in', 'out')),
     urn TEXT NOT NULL,
+    res_path TEXT NOT NULL DEFAULT '',
     role TEXT NOT NULL,
     digest TEXT,
     sensitivity TEXT NOT NULL,
@@ -60,6 +86,7 @@ CREATE TABLE IF NOT EXISTS event_urns (
 );
 
 CREATE INDEX IF NOT EXISTS idx_event_urns_lookup ON event_urns(urn, direction, event_id);
+CREATE INDEX IF NOT EXISTS idx_event_urns_res_family ON event_urns(res_path, direction, event_id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
     event_id UNINDEXED,
@@ -69,6 +96,30 @@ CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
     source,
     urns
 );
+
+CREATE TABLE IF NOT EXISTS access_audit (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    audit_id TEXT NOT NULL UNIQUE,
+    at_us INTEGER NOT NULL,
+    time_path TEXT NOT NULL,
+    accessor TEXT NOT NULL,
+    accessor_groups TEXT NOT NULL,
+    accessor_roles TEXT NOT NULL,
+    target_kind TEXT NOT NULL,
+    target_ref TEXT NOT NULL,
+    target_path TEXT NOT NULL,
+    action TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    matched_rule TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    commissioned_by TEXT,
+    run_id TEXT,
+    entry_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_decision_target ON access_audit(decision, target_path, at_us);
+CREATE INDEX IF NOT EXISTS idx_audit_accessor_time ON access_audit(accessor, at_us);
+CREATE INDEX IF NOT EXISTS idx_audit_target_time ON access_audit(target_path, at_us);
 """
 
 
@@ -104,6 +155,17 @@ def _record_from_json(raw: str) -> UrtEventRecord:
         )
         for item in d.get("outputs") or ()
     )
+    c_raw = d.get("custody")
+    custody = (
+        Custody(
+            commissioned_by=str(c_raw.get("commissioned_by") or d.get("owner_principal") or d.get("actor") or "system"),
+            delegation_chain=tuple(str(x) for x in (c_raw.get("delegation_chain") or ())),
+            executed_by=str(c_raw.get("executed_by") or d.get("actor") or "system"),
+            recipients=tuple(str(x) for x in (c_raw.get("recipients") or ())),
+        )
+        if isinstance(c_raw, dict)
+        else None
+    )
     return UrtEventRecord(
         event_id=d["event_id"],
         kind=d["kind"],
@@ -120,21 +182,31 @@ def _record_from_json(raw: str) -> UrtEventRecord:
         causation_id=d.get("causation_id"),
         summary=d.get("summary", ""),
         metadata=dict(d.get("metadata") or {}),
+        run_id=d.get("run_id"),
+        parent_run_id=d.get("parent_run_id"),
+        call_path=d.get("call_path"),
+        stage=d.get("stage"),
+        log_type=d.get("log_type", "lifecycle"),
+        log_urn=d.get("log_urn"),
+        custody=custody,
     )
 
 
 class UrtLogStore:
-    """Append-only JSONL log + disposable SQLite WAL/FTS5 CQRS query projection."""
+    """Append-only JSONL log + disposable SQLite WAL/FTS5 prefix-tree projection + non-recursive access audit."""
 
-    def __init__(self, state_dir: Path | str, policy: SecurityPolicy | None = None) -> None:
+    def __init__(self, state_dir: Path | str, policy: SecurityPolicy | None = None, *, wire_audit_sink: bool = True) -> None:
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.jsonl_path = self.state_dir / "events.jsonl"
+        self.audit_jsonl_path = self.state_dir / "audit.jsonl"
         self.db_path = self.state_dir / "urilog.sqlite3"
         self.policy = policy or SecurityPolicy()
         self.conn = sqlite3.connect(self.db_path, timeout=10.0)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA_SQL)
+        if wire_audit_sink and self.policy.audit_sink is None:
+            self.policy.audit_sink = self.record_audit
 
     def close(self) -> None:
         self.conn.close()
@@ -146,17 +218,19 @@ class UrtLogStore:
         self.close()
 
     def append(self, record: UrtEventRecord) -> bool:
-        """Append one record idempotently to JSONL + SQLite projection. Returns True if newly inserted."""
+        """Append one record idempotently to JSONL + SQLite prefix-tree projection."""
         serialized = json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        cust = record.effective_custody
         with self.conn:
             cur = self.conn.execute(
                 """
                 INSERT OR IGNORE INTO events(
                     event_id, kind, source, urt_kind, at_us, range_start_us, range_end_us,
-                    step_seconds, anchor, tzid, uri_raw, uri_scheme, uri_service, uri_process,
-                    uri_action, status, repository, actor, sensitivity, owner_principal,
-                    causation_id, summary, record_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    step_seconds, anchor, tzid, time_path, uri_raw, op_path, uri_scheme,
+                    uri_service, uri_process, uri_action, status, stage, log_type, log_urn,
+                    run_id, parent_run_id, call_path, commissioned_by, executed_by,
+                    repository, actor, sensitivity, owner_principal, causation_id, summary, record_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.event_id,
@@ -169,12 +243,22 @@ class UrtLogStore:
                     record.urt.step_seconds,
                     record.urt.anchor,
                     record.urt.tzid,
+                    record.time_path,
                     record.uri.raw,
+                    record.op_path,
                     record.uri.scheme,
                     record.uri.service,
                     record.uri.process,
                     record.uri.action,
                     record.status,
+                    record.stage,
+                    record.log_type,
+                    record.log_urn,
+                    record.run_id,
+                    record.parent_run_id,
+                    record.effective_call_path,
+                    cust.commissioned_by,
+                    cust.executed_by,
                     record.repository,
                     record.actor,
                     record.sensitivity,
@@ -187,16 +271,16 @@ class UrtLogStore:
             if cur.rowcount == 0:
                 return False
             urn_rows = [
-                (record.event_id, "in", ref.urn, ref.role, ref.digest, ref.sensitivity, int(ref.planned))
+                (record.event_id, "in", ref.urn, ref.res_path, ref.role, ref.digest, ref.sensitivity, int(ref.planned))
                 for ref in record.inputs
             ] + [
-                (record.event_id, "out", ref.urn, ref.role, ref.digest, ref.sensitivity, int(ref.planned))
+                (record.event_id, "out", ref.urn, ref.res_path, ref.role, ref.digest, ref.sensitivity, int(ref.planned))
                 for ref in record.outputs
             ]
             if urn_rows:
                 self.conn.executemany(
-                    "INSERT OR IGNORE INTO event_urns(event_id, direction, urn, role, digest, sensitivity, planned) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT OR IGNORE INTO event_urns(event_id, direction, urn, res_path, role, digest, sensitivity, planned) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     urn_rows,
                 )
             all_urns = " ".join([*(r.urn for r in record.inputs), *(r.urn for r in record.outputs)])
@@ -211,6 +295,83 @@ class UrtLogStore:
     def append_many(self, records: Iterable[UrtEventRecord]) -> int:
         return sum(1 for rec in records if self.append(rec))
 
+    def record_audit(self, entry: AccessAuditEntry) -> bool:
+        """Append a non-recursive SOA/POA/URN access audit record to `access_audit` + `audit.jsonl`."""
+        serialized = json.dumps(entry.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                INSERT OR IGNORE INTO access_audit(
+                    audit_id, at_us, time_path, accessor, accessor_groups, accessor_roles,
+                    target_kind, target_ref, target_path, action, decision, matched_rule,
+                    reason, commissioned_by, run_id, entry_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry.audit_id,
+                    entry.at_us,
+                    entry.time_path,
+                    entry.accessor,
+                    json.dumps(list(entry.accessor_groups)),
+                    json.dumps(list(entry.accessor_roles)),
+                    entry.target_kind,
+                    entry.target_ref,
+                    entry.target_path,
+                    entry.action,
+                    entry.decision,
+                    entry.matched_rule,
+                    entry.reason,
+                    entry.commissioned_by,
+                    entry.run_id,
+                    serialized,
+                ),
+            )
+            if cur.rowcount == 0:
+                return False
+        with self.audit_jsonl_path.open("a", encoding="utf-8") as fh:
+            fh.write(serialized + "\n")
+        return True
+
+    def query_audit(
+        self,
+        ctx: AccessContext,
+        *,
+        accessor: str | None = None,
+        target_prefix: str | None = None,
+        decision: str | None = None,
+        since_us: int | None = None,
+        until_us: int | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Query recorded SOA/POA/URN access audit entries (non-admins only see their own or commissioned entries)."""
+        is_privileged = "admin" in ctx.roles or "security" in ctx.roles or "auditor" in ctx.roles
+        clauses: list[str] = []
+        params: list[Any] = []
+        if not is_privileged:
+            clauses.append("(accessor = ? OR commissioned_by = ?)")
+            params.extend([ctx.principal, ctx.principal])
+        if accessor:
+            clauses.append("accessor = ?")
+            params.append(accessor)
+        if target_prefix:
+            clauses.append("target_path >= ? AND target_path < ?")
+            params.extend([target_prefix, prefix_upper_bound(target_prefix)])
+        if decision:
+            clauses.append("decision = ?")
+            params.append(decision.upper())
+        if since_us is not None:
+            clauses.append("at_us >= ?")
+            params.append(int(since_us))
+        if until_us is not None:
+            clauses.append("at_us <= ?")
+            params.append(int(until_us))
+        sql = "SELECT entry_json FROM access_audit"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY at_us DESC, seq DESC LIMIT ?"
+        params.append(max(1, min(1000, int(limit))))
+        return [json.loads(row["entry_json"]) for row in self.conn.execute(sql, params).fetchall()]
+
     def query(
         self,
         ctx: AccessContext,
@@ -222,6 +383,14 @@ class UrtLogStore:
         uri_service: str | None = None,
         uri_process: str | None = None,
         uri_action: str | None = None,
+        op_prefix: str | None = None,
+        res_prefix: str | None = None,
+        time_prefix: str | None = None,
+        call_prefix: str | None = None,
+        stage: str | None = None,
+        log_type: str | None = None,
+        run_id: str | None = None,
+        commissioned_by: str | None = None,
         status: str | None = None,
         input_urn: str | None = None,
         output_urn: str | None = None,
@@ -229,8 +398,9 @@ class UrtLogStore:
         until_us: int | None = None,
         text_query: str | None = None,
         limit: int = 100,
+        order_asc: bool = False,
     ) -> list[dict[str, Any]]:
-        """Query events with multi-dimensional filters, enforcing principal ACLs fail-closed."""
+        """Query events using O(log N) B-tree prefix ranges and multi-dimensional filters under caller ACLs."""
         clauses: list[str] = []
         params: list[Any] = []
         joins: list[str] = []
@@ -256,6 +426,27 @@ class UrtLogStore:
         if uri_action:
             clauses.append("e.uri_action = ?")
             params.append(uri_action)
+        if op_prefix:
+            clauses.append("e.op_path >= ? AND e.op_path < ?")
+            params.extend([op_prefix, prefix_upper_bound(op_prefix)])
+        if time_prefix:
+            clauses.append("e.time_path >= ? AND e.time_path < ?")
+            params.extend([time_prefix, prefix_upper_bound(time_prefix)])
+        if call_prefix:
+            clauses.append("e.call_path >= ? AND e.call_path < ?")
+            params.extend([call_prefix, prefix_upper_bound(call_prefix)])
+        if stage:
+            clauses.append("e.stage = ?")
+            params.append(stage)
+        if log_type:
+            clauses.append("e.log_type = ?")
+            params.append(log_type)
+        if run_id:
+            clauses.append("e.run_id = ?")
+            params.append(run_id)
+        if commissioned_by:
+            clauses.append("e.commissioned_by = ?")
+            params.append(commissioned_by)
         if status:
             clauses.append("e.status = ?")
             params.append(status)
@@ -265,6 +456,10 @@ class UrtLogStore:
         if until_us is not None:
             clauses.append("e.range_start_us <= ?")
             params.append(int(until_us))
+        if res_prefix:
+            joins.append("JOIN event_urns u_res ON u_res.event_id = e.event_id")
+            clauses.append("u_res.res_path >= ? AND u_res.res_path < ?")
+            params.extend([res_prefix, prefix_upper_bound(res_prefix)])
         if input_urn:
             joins.append("JOIN event_urns u_in ON u_in.event_id = e.event_id AND u_in.direction = 'in'")
             clauses.append("u_in.urn = ?")
@@ -278,29 +473,54 @@ class UrtLogStore:
             clauses.append("events_fts MATCH ?")
             params.append(text_query)
 
+        order_dir = "ASC" if order_asc else "DESC"
         sql = "SELECT DISTINCT e.record_json, e.at_us, e.seq FROM events e " + " ".join(joins)
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
-        sql += " ORDER BY e.at_us DESC, e.seq DESC LIMIT ?"
-        params.append(max(1, min(1000, int(limit))))
+        sql += f" ORDER BY e.at_us {order_dir}, e.seq {order_dir} LIMIT ?"
+        params.append(max(1, min(2000, int(limit))))
 
         results: list[dict[str, Any]] = []
         for row in self.conn.execute(sql, params).fetchall():
             rec = _record_from_json(row["record_json"])
             projected = self.policy.project_record(rec, ctx)
             if projected is not None:
-                # Never allow an unauthorized caller to confirm existence of a redacted secret via FTS/URN filter.
                 if text_query and "uri" in (projected.get("redacted_fields") or ()):
+                    continue
+                if op_prefix and "uri" in (projected.get("redacted_fields") or ()):
                     continue
                 if input_urn and not any(r.get("urn") == input_urn for r in projected["inputs"]):
                     continue
                 if output_urn and not any(r.get("urn") == output_urn for r in projected["outputs"]):
                     continue
+                if res_prefix and not any(
+                    (r.get("res_path") or "").startswith(res_prefix)
+                    for r in (*projected["inputs"], *projected["outputs"])
+                ):
+                    continue
                 results.append(projected)
         return results
 
+    def get_record(self, event_id: str) -> UrtEventRecord | None:
+        row = self.conn.execute("SELECT record_json FROM events WHERE event_id = ?", (event_id,)).fetchone()
+        if row is None:
+            return None
+        return _record_from_json(row["record_json"])
+
+    def settled_plan_statuses(self) -> dict[str, str]:
+        rows = self.conn.execute(
+            """
+            SELECT causation_id, status
+            FROM events
+            WHERE kind = 'log'
+              AND causation_id IS NOT NULL
+              AND status IN ('succeeded', 'failed', 'canceled')
+            ORDER BY seq ASC
+            """
+        ).fetchall()
+        return {str(row["causation_id"]): str(row["status"]) for row in rows}
+
     def trace_lineage(self, urn: str, ctx: AccessContext, *, max_depth: int = 8) -> dict[str, Any]:
-        """Trace backward producers and forward consumers of a data URN under caller ACLs."""
         producers = self.query(ctx, output_urn=urn, limit=100)
         consumers = self.query(ctx, input_urn=urn, limit=100)
         upstream_chain: list[dict[str, Any]] = []
@@ -320,34 +540,179 @@ class UrtLogStore:
                     frontier.append((parent, depth + 1))
         return {
             "urn": urn,
+            "res_path": res_prefix_path(urn),
             "producers": producers,
             "consumers": consumers,
             "upstream_chain": upstream_chain,
         }
 
-    def get_record(self, event_id: str) -> UrtEventRecord | None:
-        """Fetch raw UrtEventRecord by event_id (internal/executor use; enforce ACLs before exposing)."""
-        row = self.conn.execute("SELECT record_json FROM events WHERE event_id = ?", (event_id,)).fetchone()
-        if row is None:
-            return None
-        return _record_from_json(row["record_json"])
+    def custody_chain(self, urn: str, ctx: AccessContext) -> dict[str, Any]:
+        """Full SOA/POA/URN chain of custody: who commissioned, produced, emitted in-flight logs, and read/was denied."""
+        rpath = res_prefix_path(urn)
+        lineage = self.trace_lineage(urn, ctx)
+        run_ids = sorted({p["run_id"] for p in lineage["producers"] if p.get("run_id")})
+        in_flight_logs: list[dict[str, Any]] = []
+        for rid in run_ids:
+            in_flight_logs.extend(self.query(ctx, run_id=rid, stage="in_flight", order_asc=True, limit=100))
+        audits = self.query_audit(ctx, target_prefix=rpath, limit=200)
+        commissioned_by = sorted({p["custody"]["commissioned_by"] for p in lineage["producers"] if p.get("custody")})
+        recipients = sorted(
+            {r for p in lineage["producers"] for r in (p.get("custody", {}).get("recipients") or ())}
+        )
+        return {
+            "schema": "uritime.urtlog.custody-chain/v1",
+            "urn": urn,
+            "res_path": rpath,
+            "commissioned_by": commissioned_by,
+            "intended_recipients": recipients,
+            "producers": lineage["producers"],
+            "consumers": lineage["consumers"],
+            "in_flight_logs": in_flight_logs,
+            "access_audit": audits,
+            "readers_allowed": sorted({a["accessor"] for a in audits if a["decision"] == "ALLOW"}),
+            "readers_denied": sorted({a["accessor"] for a in audits if a["decision"] == "DENY"}),
+        }
 
-    def settled_plan_statuses(self) -> dict[str, str]:
-        """Return map of plan event_id -> latest terminal execution LOG status."""
-        rows = self.conn.execute(
-            """
-            SELECT causation_id, status
-            FROM events
-            WHERE kind = 'log'
-              AND causation_id IS NOT NULL
-              AND status IN ('succeeded', 'failed', 'canceled')
-            ORDER BY seq ASC
-            """
-        ).fetchall()
-        settled: dict[str, str] = {}
+    def logic_tree(
+        self,
+        ctx: AccessContext,
+        *,
+        call_prefix: str | None = None,
+        op_prefix: str | None = None,
+        res_prefix: str | None = None,
+        time_prefix: str | None = None,
+        repository: str | None = None,
+        since_us: int | None = None,
+        until_us: int | None = None,
+        op_rollup_depth: int = 3,
+        limit: int = 400,
+    ) -> dict[str, Any]:
+        """Build a chronological Logic Tree in Time using O(log N) prefix-family scans under caller ACLs."""
+        rows = self.query(
+            ctx,
+            call_prefix=call_prefix,
+            op_prefix=op_prefix,
+            res_prefix=res_prefix,
+            time_prefix=time_prefix,
+            repository=repository,
+            since_us=since_us,
+            until_us=until_us,
+            limit=limit,
+            order_asc=True,
+        )
+        # Group into hierarchical roots by first segment of call_path (root plan/run)
+        branches: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        op_families: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "failed": 0, "planned": 0, "in_flight": 0})
+        time_buckets: dict[str, int] = defaultdict(int)
+
         for row in rows:
-            settled[str(row["causation_id"])] = str(row["status"])
-        return settled
+            cpath = row.get("call_path") or f"/{row['event_id']}"
+            root_key = "/" + cpath.strip("/").split("/", 1)[0]
+            branches[root_key].append(row)
+
+            opath = row["uri"].get("op_path") or "op/unknown"
+            op_parts = opath.split("/")
+            family_key = "/".join(op_parts[: max(2, min(len(op_parts), op_rollup_depth + 1))])
+            bucket = op_families[family_key]
+            bucket["total"] += 1
+            if row["status"] in {"failed", "unknown"}:
+                bucket["failed"] += 1
+            if row["kind"] == "intent":
+                bucket["planned"] += 1
+            if row.get("stage") == "in_flight":
+                bucket["in_flight"] += 1
+
+            tpath = row["urt"].get("time_path") or ""
+            # Minute-level bucket `t/YYYY/MM/DD/HH/MM`
+            tbucket = "/".join(tpath.split("/")[:6]) if tpath else "t/unknown"
+            time_buckets[tbucket] += 1
+
+        # Render compact ASCII logic tree for human inspection / Heyasa prompt context
+        ascii_lines: list[str] = []
+        for root_key, items in branches.items():
+            first = items[0]
+            ascii_lines.append(
+                f"[{first['urt']['at']}] {root_key} ({len(items)} events, commissioned_by={first['custody']['commissioned_by']})"
+            )
+            for idx, item in enumerate(items):
+                connector = "└─" if idx == len(items) - 1 else "├─"
+                stage_tag = f"{item['stage']}:{item['log_type']}" if item["stage"] == "in_flight" else item["stage"]
+                ascii_lines.append(
+                    f"  {connector} [{item['urt']['at']}] {item['kind'].upper():4s} {stage_tag:20s} "
+                    f"{item['uri']['op_path']} STATUS({item['status']})"
+                )
+
+        return {
+            "schema": "uritime.urtlog.logic-tree/v1",
+            "principal": ctx.principal,
+            "total_events": len(rows),
+            "branch_count": len(branches),
+            "op_families": [
+                {"op_family": k, **v}
+                for k, v in sorted(op_families.items(), key=lambda kv: (-kv[1]["failed"], -kv[1]["total"], kv[0]))
+            ],
+            "time_buckets": [{"bucket": k, "count": v} for k, v in sorted(time_buckets.items())],
+            "branches": {k: items for k, items in branches.items()},
+            "ascii": "\n".join(ascii_lines),
+        }
+
+    def access_insights(
+        self,
+        ctx: AccessContext,
+        *,
+        since_us: int | None = None,
+        until_us: int | None = None,
+        deny_threshold: int = 2,
+    ) -> dict[str, Any]:
+        """Analyze SOA/POA/URN access_audit entries to detect group deny hotspots and propose advisory ACL actions."""
+        audits = self.query_audit(ctx, since_us=since_us, until_us=until_us, limit=1000)
+        deny_by_group_target: dict[tuple[str, str], int] = defaultdict(int)
+        allow_by_group_target: dict[tuple[str, str], int] = defaultdict(int)
+        by_decision: dict[str, int] = defaultdict(int)
+
+        for entry in audits:
+            dec = entry["decision"]
+            by_decision[dec] += 1
+            groups = entry.get("accessor_groups") or [f"principal:{entry['accessor']}"]
+            # Roll up target_path to family prefix (first 4 segments)
+            tparts = (entry.get("target_path") or "").split("/")
+            tfamily = "/".join(tparts[:4])
+            for g in groups:
+                if dec == "DENY":
+                    deny_by_group_target[(g, tfamily)] += 1
+                elif dec == "ALLOW":
+                    allow_by_group_target[(g, tfamily)] += 1
+
+        recommendations: list[dict[str, Any]] = []
+        for (group, tfamily), count in sorted(deny_by_group_target.items(), key=lambda kv: (-kv[1], kv[0])):
+            if count >= deny_threshold:
+                recommendations.append(
+                    {
+                        "advisory_only": True,
+                        "group": group,
+                        "resource_family": tfamily,
+                        "deny_count": count,
+                        "suggested_action": (
+                            f"Review access for group '{group}' on '{tfamily}': {count} DENY events observed; "
+                            "either grant explicit read-only rule on summary logs or confirm permanent block."
+                        ),
+                    }
+                )
+
+        return {
+            "schema": "uritime.urtlog.access-insights/v1",
+            "total_audit_events": len(audits),
+            "by_decision": dict(by_decision),
+            "deny_hotspots": [
+                {"group": g, "resource_family": f, "denies": c}
+                for (g, f), c in sorted(deny_by_group_target.items(), key=lambda kv: (-kv[1], kv[0]))[:15]
+            ],
+            "active_readers": [
+                {"group": g, "resource_family": f, "allows": c}
+                for (g, f), c in sorted(allow_by_group_target.items(), key=lambda kv: (-kv[1], kv[0]))[:15]
+            ],
+            "advisory_recommendations": recommendations,
+        }
 
     def plan_dag(
         self,
@@ -356,7 +721,6 @@ class UrtLogStore:
         repository: str | None = None,
         include_settled: bool = False,
     ) -> dict[str, Any]:
-        """Build a topologically ordered execution DAG from planned `intent` DSL statements."""
         intents = self.query(ctx, kind="intent", status="planned", repository=repository, limit=500)
         settled = {} if include_settled else self.settled_plan_statuses()
         if not include_settled and settled:
@@ -378,7 +742,6 @@ class UrtLogStore:
                     deps[eid].add(producer_id)
                     adj[producer_id].add(eid)
 
-        # Kahn's topological sort ordered by earliest planned timestamp (EDF)
         ready = sorted([eid for eid, d in deps.items() if not d], key=lambda eid: by_id[eid]["urt"]["at_us"])
         ordered: list[dict[str, Any]] = []
         indegree = {eid: len(d) for eid, d in deps.items()}
@@ -390,6 +753,7 @@ class UrtLogStore:
                     "event_id": eid,
                     "at": evt["urt"]["at"],
                     "uri": evt["uri"]["raw"],
+                    "op_path": evt["uri"]["op_path"],
                     "depends_on": sorted(deps[eid]),
                     "dsl": evt["dsl"],
                 }
@@ -415,13 +779,16 @@ class UrtLogStore:
         window_seconds: int = 7200,
         repository: str | None = None,
     ) -> dict[str, Any]:
-        """Compact, high-signal temporal context brief so Heyasa knows what failed, what is planned, and what to run next."""
+        """Compact, high-signal temporal + logic-tree + access brief so Heyasa never loses context."""
         since_us = now_us - int(window_seconds) * 1_000_000
-        recent_logs = self.query(ctx, kind="log", repository=repository, since_us=since_us, until_us=now_us, limit=200)
+        recent_logs = self.query(ctx, kind="log", repository=repository, since_us=since_us, until_us=now_us, limit=250)
         failures = [e for e in recent_logs if e["status"] in {"failed", "unknown"}]
         by_uri: dict[str, int] = defaultdict(int)
+        by_op_family: dict[str, int] = defaultdict(int)
         for evt in failures:
             by_uri[evt["uri"]["raw"]] += 1
+            parts = (evt["uri"].get("op_path") or "").split("/")
+            by_op_family["/".join(parts[:4])] += 1
         top_hotspots = [
             {"uri": uri, "failures": count}
             for uri, count in sorted(by_uri.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
@@ -431,15 +798,22 @@ class UrtLogStore:
             step for step in dag["steps"]
             if not step["depends_on"] and parse_utc_us(step["at"]) <= now_us
         ]
+        insights = self.access_insights(ctx, since_us=since_us, until_us=now_us)
         return {
-            "schema": "uritime.urtlog.heyasa-brief/v1",
+            "schema": "uritime.urtlog.heyasa-brief/v2",
             "principal": ctx.principal,
             "window": {"since": format_utc_us(since_us), "until": format_utc_us(now_us)},
             "recent_log_count": len(recent_logs),
             "failure_count": len(failures),
             "top_failure_hotspots": top_hotspots,
+            "failure_op_families": [
+                {"op_family": fam, "failures": cnt}
+                for fam, cnt in sorted(by_op_family.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+            ],
             "planned_dag_ok": dag["ok"],
             "planned_steps_count": len(dag["steps"]),
             "ready_to_execute_now": due_now[:10],
             "next_scheduled": dag["steps"][:10],
+            "access_audit_summary": insights["by_decision"],
+            "access_deny_hotspots": insights["deny_hotspots"][:5],
         }

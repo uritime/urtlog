@@ -10,6 +10,7 @@ from urtlog import (
     AccessContext,
     AccessDeniedError,
     AclRule,
+    Custody,
     DataRef,
     OperationUri,
     PolyglotUriCatalog,
@@ -21,8 +22,10 @@ from urtlog import (
     UrtTime,
     UrnVault,
     adapt_diagit_findings,
+    adapt_heyasa_urievents_sqlite,
     adapt_monag_snapshot,
     adapt_reflex_analysis,
+    adapt_willman_events_sqlite,
     parse_dsl_line,
 )
 from urtlog.dsl import parse_utc_us
@@ -566,3 +569,121 @@ def test_executor_fail_closed_security_effects_misfire_and_waiting_inputs(tmp_pa
         vault.put("urn:uritime:missing:later", {"arrived": True}, owner_principal="heyasa")
         report2 = executor.run_due(HEYASA, now_us=parse_utc_us("2026-11-20T18:06:00Z"))
         assert [e["plan_id"] for e in report2["executed"]] == [p_wait.event_id]
+
+
+def test_v2_prefix_trees_in_flight_logs_custody_and_group_access_audit(tmp_path: Path) -> None:
+    """Verify O(log N) prefix families, 6-stage lifecycle under constant URI, custody chain, and DENY>ALLOW audit."""
+    policy = SecurityPolicy(
+        rules=(
+            AclRule(
+                rule_id="acl:ops-reports",
+                target="urn",
+                path_prefix="res/uritime/report/",
+                allowed_groups=frozenset({"ops", "admin"}),
+                denied_groups=frozenset({"external"}),
+                min_sensitivity="internal",
+                on_deny="drop",
+            ),
+            AclRule(
+                rule_id="acl:trace-admin-only",
+                target="urn",
+                path_prefix="res/uritime/log/",
+                allowed_roles=frozenset({"admin"}),
+                allowed_log_types=frozenset({"metric", "checkpoint", "summary", "lifecycle"}),
+                min_sensitivity="internal",
+                on_deny="redact",
+            ),
+        )
+    )
+    ops_user = AccessContext(principal="anna", roles=frozenset({"operator"}), groups=frozenset({"ops"}), max_sensitivity="internal")
+    ext_user = AccessContext(principal="mallory", roles=frozenset({"operator"}), groups=frozenset({"ops", "external"}), max_sensitivity="secret")
+    sec_admin = AccessContext(principal="tom", roles=frozenset({"admin", "security"}), groups=frozenset({"ops", "admin"}), max_sensitivity="secret")
+
+    with UrtLogStore(tmp_path / "store", policy=policy) as store:
+        vault = UrnVault(tmp_path / "vault", policy=policy)
+        vault.put(
+            "urn:uritime:input:fleet-state",
+            {"repos": 31},
+            sensitivity="internal",
+            owner_principal="tom",
+            commissioned_by="user:tom",
+            recipients=("group:ops", "heyasa"),
+        )
+
+        def analyze_fleet(ctx_payload: dict, raw_in: dict) -> dict:
+            # Emit typed in-flight logs under the SAME operation URI, with independent sensitivities!
+            ctx_payload["emit_log"]("metric", {"repos_scanned": 31, "elapsed_ms": 14}, sensitivity="internal", summary="scan metric")
+            ctx_payload["emit_log"]("trace", {"internal_token": "trace-only"}, sensitivity="secret", summary="debug trace")
+            return {"status": "healthy", "repos": 31}
+
+        catalog = PolyglotUriCatalog()
+        catalog.register_python("proc://heyasa/fleet/audit/v1", analyze_fleet, effects=("pure",))
+
+        plan = parse_dsl_line(
+            "PLAN URT(at=2026-11-20T19:00:00Z) "
+            "URI(proc://heyasa/fleet/audit/v1?repo=heyasa/heyasa) "
+            "URN_IN(urn:uritime:input:fleet-state) "
+            "URN_OUT(urn:uritime:report:fleet-summary) "
+            "CUSTODY(commissioned_by=user:tom, recipients=group:ops|heyasa) "
+            "STATUS(planned)",
+            source="heyasa",
+            actor="heyasa",
+            owner_principal="tom",
+        )
+        assert store.append(plan) is True
+
+        executor = UrtExecutor(store, vault, catalog, allowed_effects=frozenset({"pure", "read"}))
+        res = executor.run_due(sec_admin, now_us=parse_utc_us("2026-11-20T19:01:00Z"))
+        assert res["ok"] is True
+        assert len(res["executed"]) == 1
+        assert len(res["executed"][0]["in_flight_log_ids"]) == 2
+
+        # 1. Authorized ops group member reads report -> ALLOW audited
+        raw, _ = vault.get("urn:uritime:report:fleet-summary", ops_user)
+        assert json.loads(raw)["repos"] == 31
+
+        # 2. User in BOTH `ops` and `external` (even with secret clearance!) -> explicit DENY > ALLOW!
+        for _ in range(2):
+            with pytest.raises(AccessDeniedError):
+                vault.get("urn:uritime:report:fleet-summary", ext_user)
+
+        # 3. Verify SQLite uses B-tree index on `op_path` prefix range scan (no full table scan)
+        plan_rows = store.conn.execute(
+            "EXPLAIN QUERY PLAN SELECT event_id FROM events WHERE op_path >= ? AND op_path < ?",
+            ("op/proc/heyasa/", "op/proc/heyasa0"),
+        ).fetchall()
+        plan_text = " ".join(str(r["detail"]) for r in plan_rows)
+        assert "idx_events_op_family_time" in plan_text
+
+        # 4. Logic Tree in Time over prefix family `op/proc/heyasa/`
+        tree_admin = store.logic_tree(sec_admin, op_prefix="op/proc/heyasa/")
+        assert tree_admin["total_events"] == 7  # PLAN + input_bound + started + 2 in_flight + output_committed + completed
+        assert "in_flight:metric" in tree_admin["ascii"]
+        assert "in_flight:trace" in tree_admin["ascii"]
+        admin_traces = [e for b in tree_admin["branches"].values() for e in b if e["log_type"] == "trace"]
+        assert len(admin_traces) == 1 and not admin_traces[0].get("redacted_fields")
+
+        # Non-admin `ops_user` querying `op_prefix` sees `in_flight:metric` while secret `trace` is hidden (oracle protection)!
+        tree_ops_op = store.logic_tree(ops_user, op_prefix="op/proc/heyasa/")
+        assert "in_flight:metric" in tree_ops_op["ascii"]
+        assert "in_flight:trace" not in tree_ops_op["ascii"]
+
+        # Querying by `call_prefix` shows the trace slot only in redacted form (zero secret URN/URI disclosure)
+        tree_ops_call = store.logic_tree(ops_user, call_prefix=f"/{plan.event_id}/")
+        ops_traces = [e for b in tree_ops_call["branches"].values() for e in b if e["log_type"] == "trace"]
+        assert len(ops_traces) == 1
+        assert "uri" in (ops_traces[0].get("redacted_fields") or ())
+        assert "outputs" in (ops_traces[0].get("redacted_fields") or ())
+
+        # 5. Full Chain of Custody + Access Insights
+        custody = store.custody_chain("urn:uritime:report:fleet-summary", sec_admin)
+        assert custody["commissioned_by"] == ["user:tom"]
+        assert "group:ops" in custody["intended_recipients"]
+        assert "anna" in custody["readers_allowed"]
+        assert "mallory" in custody["readers_denied"]
+        assert len(custody["in_flight_logs"]) == 2
+
+        insights = store.access_insights(sec_admin, deny_threshold=2)
+        assert insights["by_decision"].get("ALLOW", 0) >= 2
+        assert insights["by_decision"].get("DENY", 0) == 2
+        assert any(r["group"] == "external" for r in insights["advisory_recommendations"])

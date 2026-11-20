@@ -1,22 +1,10 @@
-"""Parser and canonical serializer for the dual-mode URT/URI/URN_in/URN_out DSL.
+"""Parser, prefix-family normalizers, custody metadata, and canonical serializer for dual-mode URT/URI/URN DSL.
 
-Syntax (single-line log projection or planned execution statement):
-
-    LOG  URT(at=2026-11-20T17:00:00Z, range=2026-11-20T17:00:00Z/2026-11-20T17:00:12Z, step=PT0S) \
-         URI(proc://semcod/diagit/audit?repo=heyasa/willman) \
-         URN_IN(urn:uritime:repo:heyasa/willman@sha256:abc123) \
-         URN_OUT(urn:uritime:report:diagit/run-001) \
-         STATUS(succeeded)
-
-    PLAN URT(at=2026-11-20T19:00:00Z, range=2026-11-20T19:00:00Z/2026-11-20T19:05:00Z, step=PT300S) \
-         URI(proc://heyasa/willman/retire_stale_observations) \
-         URN_IN(urn:uritime:report:diagit/run-001) \
-         URN_OUT(urn:uritime:receipt:willman/retire-001)
-
-The same 4-tuple represents:
-- Past/present facts (`kind="log"`): what ran, when/how long, on which input URNs, producing which output URNs.
-- Future executable plans (`kind="intent"`): when/how often to run, which URI operation, which planned input URNs
-  (including outputs of earlier planned steps -> automatic DAG edges), and which future output URNs are expected.
+Optimized for O(log N) B-tree range queries across three hierarchical prefix families plus execution call paths:
+- Time family (`time_path`):      `t/YYYY/MM/DD/HH/MM/SS.uuuuuu`
+- Operation family (`op_path`):   `op/<scheme>/<service>/<process>/<action>`
+- Resource family (`res_path`):   `res/<namespace>/<family>/...`
+- Logic tree path (`call_path`):  `/<root_plan_or_run>/<child_run>/<stage_or_seq>`
 """
 from __future__ import annotations
 
@@ -28,15 +16,22 @@ import re
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
-SCHEMA = "uritime.urtlog.record/v1"
+SCHEMA = "uritime.urtlog.record/v2"
 VALID_KINDS = frozenset({"log", "intent"})
 VALID_STATUSES = frozenset({"planned", "started", "succeeded", "failed", "unknown", "canceled"})
 VALID_SENSITIVITIES = frozenset({"public", "internal", "restricted", "secret"})
+VALID_STAGES = frozenset(
+    {"commissioned", "input_bound", "started", "in_flight", "output_committed", "completed", "access_audit"}
+)
+VALID_LOG_TYPES = frozenset(
+    {"lifecycle", "trace", "checkpoint", "metric", "warning", "error", "security", "audit", "stderr", "summary"}
+)
 
 _DURATION_RE = re.compile(r"^(?P<neg>-)?PT(?:(?P<h>\d+)H)?(?:(?P<m>\d+)M)?(?:(?P<s>\d+)S)?$")
 _URN_RE = re.compile(r"^(?:urn:[a-z0-9][a-z0-9-]{0,31}:[^\s,()]+|ni://[^\s,()]+)$")
 _URI_RE = re.compile(r"^(?:[a-z][a-z0-9+.-]*://[^\s,()]+|urn:[a-z0-9][a-z0-9-]{0,31}:[^\s,()]+)$")
-_BLOCK_RE = re.compile(r"\b(URT|URI|URN_IN|URN_OUT|STATUS|META)\(([^()]*)\)")
+_BLOCK_RE = re.compile(r"\b(URT|URI|URN_IN|URN_OUT|STATUS|STAGE|CUSTODY|META)\(([^()]*)\)")
+_SEG_CLEAN_RE = re.compile(r"[^a-z0-9._-]+")
 
 
 def parse_utc_us(value: str) -> int:
@@ -58,6 +53,42 @@ def format_utc_us(ts_us: int) -> str:
     if dt.microsecond:
         return dt.strftime("%Y-%m-%dT%H:%M:%S.%f").rstrip("0") + "Z"
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def time_prefix_path(ts_us: int) -> str:
+    """Lexicographically sortable hierarchical UTC time key for B-tree prefix scans."""
+    dt = datetime.fromtimestamp(ts_us / 1_000_000, tz=timezone.utc)
+    return dt.strftime("t/%Y/%m/%d/%H/%M/%S.") + f"{dt.microsecond:06d}"
+
+
+def _clean_path_segment(seg: str) -> str:
+    cleaned = _SEG_CLEAN_RE.sub("-", seg.strip().lower()).strip("-")
+    return cleaned or "_"
+
+
+def res_prefix_path(urn: str) -> str:
+    """Normalize a URN or RFC 6920 `ni://` URI into a B-tree prefix-searchable resource family path."""
+    raw = urn.strip()
+    base = raw.split("@", 1)[0]
+    if base.startswith("urn:"):
+        parts: list[str] = []
+        for token in base[4:].split(":"):
+            for sub in token.split("/"):
+                if sub:
+                    parts.append(_clean_path_segment(sub))
+        return "res/" + "/".join(parts) if parts else "res/unknown"
+    if base.startswith("ni:///"):
+        body = base[6:]
+        algo, _, digest = body.partition(";")
+        return f"res/ni/{_clean_path_segment(algo)}/{_clean_path_segment(digest[:24])}"
+    return "res/" + _clean_path_segment(base)
+
+
+def prefix_upper_bound(prefix: str) -> str:
+    """Compute exclusive upper bound for a lexicographical B-tree prefix range scan (`col >= p AND col < hi`)."""
+    if not prefix:
+        return "\uffff"
+    return prefix[:-1] + chr(ord(prefix[-1]) + 1)
 
 
 def parse_duration_seconds(value: str) -> int:
@@ -83,7 +114,7 @@ def format_duration_seconds(seconds: int) -> str:
 
 @dataclass(frozen=True)
 class UrtTime:
-    """URT(czas, zakres, odstep): canonical temporal descriptor."""
+    """URT(czas, zakres, odstep): canonical temporal descriptor with sortable prefix key."""
 
     at_us: int
     start_us: int | None = None
@@ -110,6 +141,10 @@ class UrtTime:
     def range_end_us(self) -> int:
         return self.end_us if self.end_us is not None else self.at_us
 
+    @property
+    def time_path(self) -> str:
+        return time_prefix_path(self.at_us)
+
     def to_urt_uri(self) -> str:
         if self.urt_kind == "interval" and self.start_us is not None and self.end_us is not None:
             return f"urt:v1:interval:{format_utc_us(self.start_us)}/{format_utc_us(self.end_us)}"
@@ -130,6 +165,7 @@ class UrtTime:
             "kind": self.urt_kind,
             "at": format_utc_us(self.at_us),
             "at_us": self.at_us,
+            "time_path": self.time_path,
             "start": format_utc_us(self.start_us) if self.start_us is not None else None,
             "end": format_utc_us(self.end_us) if self.end_us is not None else None,
             "step_seconds": self.step_seconds,
@@ -141,7 +177,7 @@ class UrtTime:
 
 @dataclass(frozen=True)
 class OperationUri:
-    """URI(proces, akcja, usluga): parsed addressable operation across files, languages, services."""
+    """URI(proces, akcja, usluga): stable operation address with hierarchical B-tree `op_path`."""
 
     raw: str
     scheme: str
@@ -150,13 +186,22 @@ class OperationUri:
     action: str
     params: dict[str, str] = field(default_factory=dict)
 
+    @property
+    def op_path(self) -> str:
+        segs = [
+            _clean_path_segment(self.scheme),
+            _clean_path_segment(self.service),
+            *(_clean_path_segment(p) for p in self.process.split("/") if p),
+            _clean_path_segment(self.action),
+        ]
+        return "op/" + "/".join(segs)
+
     @classmethod
     def parse(cls, uri: str) -> "OperationUri":
         text = uri.strip()
         if not _URI_RE.fullmatch(text):
             raise ValueError(f"invalid operation URI: {uri}")
         if text.startswith("urn:"):
-            # Support addressable capability URNs such as urn:paxlet:example:hello[:action]
             base, _, query = text.partition("?")
             parts = base.split(":")
             if len(parts) < 3 or any(not p for p in parts):
@@ -208,11 +253,11 @@ class OperationUri:
 
 @dataclass(frozen=True)
 class DataRef:
-    """URN(dane wejsciowe / wyjsciowe) with optional content-addressed digest and classification."""
+    """URN(dane wejsciowe / wyjsciowe) with content-addressed digest, sensitivity, and `res_path`."""
 
     urn: str
     role: str = "primary"
-    digest: str | None = None  # e.g. ni:///sha-256;<b64url>
+    digest: str | None = None
     sensitivity: str = "internal"
     planned: bool = False
 
@@ -222,9 +267,14 @@ class DataRef:
         if self.sensitivity not in VALID_SENSITIVITIES:
             raise ValueError(f"invalid sensitivity: {self.sensitivity}")
 
+    @property
+    def res_path(self) -> str:
+        return res_prefix_path(self.urn)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "urn": self.urn,
+            "res_path": self.res_path,
             "role": self.role,
             "digest": self.digest,
             "sensitivity": self.sensitivity,
@@ -233,12 +283,30 @@ class DataRef:
 
 
 @dataclass(frozen=True)
+class Custody:
+    """SOA/POA/URN chain-of-custody roles: who commissioned, who executed, who may receive."""
+
+    commissioned_by: str = "system"
+    delegation_chain: tuple[str, ...] = ()
+    executed_by: str = "system"
+    recipients: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "commissioned_by": self.commissioned_by,
+            "delegation_chain": list(self.delegation_chain),
+            "executed_by": self.executed_by,
+            "recipients": list(self.recipients),
+        }
+
+
+@dataclass(frozen=True)
 class UrtEventRecord:
-    """Canonical 4-tuple temporal event or planned DSL operation."""
+    """Canonical 4-tuple temporal event or planned DSL operation with prefix families, lifecycle stage, and custody."""
 
     event_id: str
     kind: str  # "log" | "intent"
-    source: str  # e.g. "monag", "diagit", "reflex", "heyasa", "dockuri", "paxlet", "taskand"
+    source: str
     urt: UrtTime
     uri: OperationUri
     inputs: tuple[DataRef, ...] = ()
@@ -251,6 +319,13 @@ class UrtEventRecord:
     causation_id: str | None = None
     summary: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    run_id: str | None = None
+    parent_run_id: str | None = None
+    call_path: str | None = None
+    stage: str | None = None
+    log_type: str = "lifecycle"
+    log_urn: str | None = None
+    custody: Custody | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in VALID_KINDS:
@@ -261,20 +336,73 @@ class UrtEventRecord:
             raise ValueError(f"invalid sensitivity: {self.sensitivity}")
         if self.kind == "intent" and self.status not in {"planned", "canceled"}:
             raise ValueError("intent records must have status 'planned' or 'canceled'")
+        if self.stage is None:
+            inferred = "commissioned" if self.kind == "intent" else ("started" if self.status == "started" else "completed")
+            object.__setattr__(self, "stage", inferred)
+        if self.stage not in VALID_STAGES:
+            raise ValueError(f"invalid stage: {self.stage}")
+        if self.log_type not in VALID_LOG_TYPES:
+            raise ValueError(f"invalid log_type: {self.log_type}")
+        if self.custody is None:
+            object.__setattr__(
+                self,
+                "custody",
+                Custody(
+                    commissioned_by=self.owner_principal or self.actor,
+                    executed_by=self.actor,
+                ),
+            )
+        if self.call_path is None:
+            if self.parent_run_id and self.run_id:
+                derived_path = f"/{self.parent_run_id}/{self.run_id}/{self.stage}"
+            elif self.causation_id and self.run_id:
+                derived_path = f"/{self.causation_id}/{self.run_id}/{self.stage}"
+            elif self.causation_id:
+                derived_path = f"/{self.causation_id}/{self.event_id}"
+            elif self.run_id:
+                derived_path = f"/{self.run_id}/{self.stage}"
+            else:
+                derived_path = f"/{self.event_id}"
+            object.__setattr__(self, "call_path", derived_path)
+
+    @property
+    def time_path(self) -> str:
+        return self.urt.time_path
+
+    @property
+    def op_path(self) -> str:
+        return self.uri.op_path
+
+    @property
+    def effective_call_path(self) -> str:
+        return self.call_path or f"/{self.event_id}"
+
+    @property
+    def effective_custody(self) -> Custody:
+        return self.custody or Custody(commissioned_by=self.owner_principal or self.actor, executed_by=self.actor)
 
     def to_dsl(self) -> str:
         prefix = "PLAN" if self.kind == "intent" else "LOG"
         in_str = ", ".join(ref.urn for ref in self.inputs) if self.inputs else "none"
         out_str = ", ".join(ref.urn for ref in self.outputs) if self.outputs else "none"
-        return (
+        base = (
             f"{prefix} {self.urt.to_dsl()} "
             f"URI({self.uri.raw}) "
             f"URN_IN({in_str}) "
             f"URN_OUT({out_str}) "
             f"STATUS({self.status})"
         )
+        if self.stage == "in_flight" or self.log_type != "lifecycle" or self.log_urn:
+            stage_parts = [f"stage={self.stage}", f"log_type={self.log_type}"]
+            if self.run_id:
+                stage_parts.append(f"run_id={self.run_id}")
+            if self.log_urn:
+                stage_parts.append(f"log_urn={self.log_urn}")
+            base += f" STAGE({', '.join(stage_parts)})"
+        return base
 
     def to_dict(self) -> dict[str, Any]:
+        cust = self.effective_custody
         return {
             "schema": SCHEMA,
             "event_id": self.event_id,
@@ -283,6 +411,7 @@ class UrtEventRecord:
             "urt": self.urt.to_dict(),
             "uri": {
                 "raw": self.uri.raw,
+                "op_path": self.uri.op_path,
                 "scheme": self.uri.scheme,
                 "service": self.uri.service,
                 "process": self.uri.process,
@@ -292,6 +421,13 @@ class UrtEventRecord:
             "inputs": [ref.to_dict() for ref in self.inputs],
             "outputs": [ref.to_dict() for ref in self.outputs],
             "status": self.status,
+            "stage": self.stage,
+            "log_type": self.log_type,
+            "log_urn": self.log_urn,
+            "run_id": self.run_id,
+            "parent_run_id": self.parent_run_id,
+            "call_path": self.effective_call_path,
+            "custody": cust.to_dict(),
             "repository": self.repository,
             "actor": self.actor,
             "sensitivity": self.sensitivity,
@@ -333,6 +469,8 @@ def parse_dsl_line(
     source: str = "dsl",
     actor: str = "user",
     owner_principal: str | None = None,
+    commissioned_by: str | None = None,
+    recipients: tuple[str, ...] = (),
 ) -> UrtEventRecord:
     """Parse one `LOG ...` or `PLAN ...` DSL line into a validated UrtEventRecord."""
     text = line.strip()
@@ -372,6 +510,9 @@ def parse_dsl_line(
 
     op_uri = OperationUri.parse(blocks["URI"])
     meta_kv = _parse_kv_pairs(blocks["META"]) if "META" in blocks else {}
+    stage_kv = _parse_kv_pairs(blocks["STAGE"]) if "STAGE" in blocks else {}
+    custody_kv = _parse_kv_pairs(blocks["CUSTODY"]) if "CUSTODY" in blocks else {}
+
     sensitivity = meta_kv.get("sensitivity", "internal")
     repository = meta_kv.get("repo") or op_uri.params.get("repo") or op_uri.params.get("repository")
     status = blocks.get("STATUS", default_status).strip().lower()
@@ -379,6 +520,24 @@ def parse_dsl_line(
 
     inputs = _parse_urn_list(blocks["URN_IN"], planned=planned, sensitivity=sensitivity)
     outputs = _parse_urn_list(blocks["URN_OUT"], planned=planned, sensitivity=sensitivity)
+
+    parsed_recipients = tuple(
+        r.strip()
+        for r in (custody_kv.get("recipients", "").split("|") if custody_kv.get("recipients") else recipients)
+        if r.strip()
+    )
+    parsed_delegation = tuple(
+        d.strip() for d in custody_kv.get("delegation", "").split(">") if d.strip()
+    )
+    eff_actor = meta_kv.get("actor", actor)
+    eff_owner = meta_kv.get("owner", owner_principal)
+    eff_commissioned = custody_kv.get("commissioned_by") or commissioned_by or eff_owner or eff_actor
+    custody = Custody(
+        commissioned_by=eff_commissioned,
+        delegation_chain=parsed_delegation,
+        executed_by=custody_kv.get("executed_by", eff_actor),
+        recipients=parsed_recipients,
+    )
 
     canonical_basis = json.dumps(
         {
@@ -389,6 +548,8 @@ def parse_dsl_line(
             "in": [r.urn for r in inputs],
             "out": [r.urn for r in outputs],
             "status": status,
+            "stage": stage_kv.get("stage"),
+            "log_urn": stage_kv.get("log_urn"),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -405,10 +566,17 @@ def parse_dsl_line(
         outputs=outputs,
         status=status,
         repository=repository,
-        actor=meta_kv.get("actor", actor),
+        actor=eff_actor,
         sensitivity=sensitivity,
-        owner_principal=meta_kv.get("owner", owner_principal),
+        owner_principal=eff_owner,
         causation_id=meta_kv.get("cause"),
         summary=meta_kv.get("summary", ""),
         metadata={k: v for k, v in meta_kv.items() if k not in {"id", "source", "repo", "actor", "sensitivity", "owner", "cause", "summary"}},
+        run_id=stage_kv.get("run_id"),
+        parent_run_id=stage_kv.get("parent_run_id"),
+        call_path=stage_kv.get("call_path"),
+        stage=stage_kv.get("stage"),
+        log_type=stage_kv.get("log_type", "lifecycle"),
+        log_urn=stage_kv.get("log_urn"),
+        custody=custody,
     )

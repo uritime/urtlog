@@ -1,0 +1,513 @@
+"""Unified B-tree indexed Registry for URI processes, URL services, and URN resources.
+
+Compatible with:
+- `wellmanifest.mcp/registry/v1` (operation id, uri, owner, effect, availability, revision, expiry)
+- Heyasa/OQLLM `/v1/poa/registry` (`operations` menu <= 64 canonical operations for Liquid AI D1)
+- `dockuri`, `paxlet`, `taskand`, and `polycell` capability catalogs
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+from typing import Any
+from urllib.parse import urlsplit
+import urllib.request
+
+from .adapters import PolyglotUriCatalog
+from .dsl import OperationUri, format_utc_us, prefix_upper_bound, res_prefix_path
+from .security import AccessContext, SecurityPolicy, UrnVault
+from .store import UrtLogStore
+
+_REGISTRY_SQL = """
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+
+CREATE TABLE IF NOT EXISTS registry_entries (
+    entry_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK(kind IN ('uri', 'url', 'urn')),
+    address TEXT NOT NULL UNIQUE,
+    path_key TEXT NOT NULL,
+    owner TEXT NOT NULL DEFAULT 'unknown',
+    system TEXT NOT NULL DEFAULT 'unknown',
+    description TEXT NOT NULL DEFAULT '',
+    effects_json TEXT NOT NULL DEFAULT '["pure"]',
+    triggers_json TEXT NOT NULL DEFAULT '[]',
+    sensitivity TEXT NOT NULL DEFAULT 'internal',
+    available INTEGER NOT NULL DEFAULT 1,
+    canonical INTEGER NOT NULL DEFAULT 1,
+    revision TEXT NOT NULL DEFAULT 'unpinned',
+    expires_at TEXT,
+    updated_at_us INTEGER NOT NULL,
+    entry_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reg_kind_path ON registry_entries(kind, path_key);
+CREATE INDEX IF NOT EXISTS idx_reg_system_avail ON registry_entries(system, available, kind);
+CREATE INDEX IF NOT EXISTS idx_reg_path ON registry_entries(path_key);
+"""
+
+
+def url_prefix_path(url: str) -> str:
+    """Normalize an HTTP/HTTPS/WS service URL into a B-tree sortable prefix path (`url/<scheme>/<host>/<port>/<path>`)."""
+    parsed = urlsplit(url.strip())
+    scheme = (parsed.scheme or "http").lower()
+    host = (parsed.hostname or "localhost").lower()
+    port = str(parsed.port or (443 if scheme == "https" else 80))
+    segs = [s.lower() for s in parsed.path.split("/") if s]
+    return "url/" + "/".join([scheme, host, port, *segs])
+
+
+@dataclass(frozen=True)
+class RegistryEntry:
+    """Canonical record for a registered URI process, URL service endpoint, or URN resource."""
+
+    entry_id: str
+    kind: str  # "uri" | "url" | "urn"
+    address: str
+    owner: str = "unknown"
+    system: str = "unknown"
+    description: str = ""
+    effects: tuple[str, ...] = ("pure",)
+    triggers: tuple[str, ...] = ()
+    sensitivity: str = "internal"
+    available: bool = True
+    canonical: bool = True
+    revision: str = "unpinned"
+    expires_at: str | None = None
+    linked_urn: str | None = None
+    aliases: tuple[str, ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def path_key(self) -> str:
+        if self.kind == "uri":
+            return OperationUri.parse(self.address).op_path
+        if self.kind == "url":
+            return url_prefix_path(self.address)
+        return res_prefix_path(self.address)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entry_id": self.entry_id,
+            "kind": self.kind,
+            "address": self.address,
+            "path_key": self.path_key,
+            "owner": self.owner,
+            "system": self.system,
+            "description": self.description,
+            "effects": list(self.effects),
+            "triggers": list(self.triggers),
+            "sensitivity": self.sensitivity,
+            "available": self.available,
+            "canonical": self.canonical,
+            "revision": self.revision,
+            "expires_at": self.expires_at,
+            "linked_urn": self.linked_urn,
+            "aliases": list(self.aliases),
+            "metadata": self.metadata,
+        }
+
+
+class UnifiedRegistry:
+    """Fast B-tree indexed catalog of URI processes, URL services, and URN resources for humans, MCP, and Liquid D1."""
+
+    def __init__(self, state_dir: Path | str, policy: SecurityPolicy | None = None) -> None:
+        self.state_dir = Path(state_dir)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.state_dir / "registry.sqlite3"
+        self.policy = policy or SecurityPolicy()
+        self.conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(_REGISTRY_SQL)
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> "UnifiedRegistry":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def upsert(self, entry: RegistryEntry) -> None:
+        now_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+        serialized = json.dumps(entry.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO registry_entries(
+                    entry_id, kind, address, path_key, owner, system, description,
+                    effects_json, triggers_json, sensitivity, available, canonical,
+                    revision, expires_at, updated_at_us, entry_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(address) DO UPDATE SET
+                    entry_id=excluded.entry_id,
+                    path_key=excluded.path_key,
+                    owner=excluded.owner,
+                    system=excluded.system,
+                    description=excluded.description,
+                    effects_json=excluded.effects_json,
+                    triggers_json=excluded.triggers_json,
+                    sensitivity=excluded.sensitivity,
+                    available=excluded.available,
+                    canonical=excluded.canonical,
+                    revision=excluded.revision,
+                    expires_at=excluded.expires_at,
+                    updated_at_us=excluded.updated_at_us,
+                    entry_json=excluded.entry_json
+                """,
+                (
+                    entry.entry_id,
+                    entry.kind,
+                    entry.address,
+                    entry.path_key,
+                    entry.owner,
+                    entry.system,
+                    entry.description,
+                    json.dumps(list(entry.effects)),
+                    json.dumps(list(entry.triggers)),
+                    entry.sensitivity,
+                    int(entry.available),
+                    int(entry.canonical),
+                    entry.revision,
+                    entry.expires_at,
+                    now_us,
+                    serialized,
+                ),
+            )
+
+    def register_url(
+        self,
+        url: str,
+        *,
+        entry_id: str | None = None,
+        owner: str = "local",
+        system: str = "service",
+        description: str = "",
+        effects: tuple[str, ...] = ("network",),
+        available: bool = True,
+        revision: str = "observed",
+        metadata: dict[str, Any] | None = None,
+    ) -> RegistryEntry:
+        entry = RegistryEntry(
+            entry_id=entry_id or url_prefix_path(url).replace("/", ":"),
+            kind="url",
+            address=url.strip(),
+            owner=owner,
+            system=system,
+            description=description,
+            effects=effects,
+            available=available,
+            revision=revision,
+            metadata=metadata or {},
+        )
+        self.upsert(entry)
+        return entry
+
+    def register_urn(
+        self,
+        urn: str,
+        *,
+        entry_id: str | None = None,
+        owner: str = "local",
+        system: str = "vault",
+        description: str = "",
+        sensitivity: str = "internal",
+        revision: str = "observed",
+        metadata: dict[str, Any] | None = None,
+    ) -> RegistryEntry:
+        entry = RegistryEntry(
+            entry_id=entry_id or res_prefix_path(urn).replace("/", ":"),
+            kind="urn",
+            address=urn.strip(),
+            owner=owner,
+            system=system,
+            description=description,
+            effects=("read",),
+            sensitivity=sensitivity,
+            revision=revision,
+            metadata=metadata or {},
+        )
+        self.upsert(entry)
+        return entry
+
+    def import_poa_registry(self, payload: dict[str, Any]) -> int:
+        """Import live Heyasa/OQLLM `/v1/poa/registry` payload (`operations` list)."""
+        ops = payload.get("operations") or payload.get("data") or ()
+        count = 0
+        for idx, op in enumerate(ops):
+            if not isinstance(op, dict) or not op.get("uri"):
+                continue
+            uri = str(op["uri"]).strip()
+            system = str(op.get("system") or "poa")
+            effects = tuple(str(e) for e in (op.get("effects") or ("pure",)))
+            triggers = tuple(str(t) for t in (op.get("triggers") or ()))
+            aliases = tuple(str(a) for a in (op.get("aliases") or ()))
+            linked_urn = str(op["urn"]).strip() if op.get("urn") else None
+            self.upsert(
+                RegistryEntry(
+                    entry_id=str(op.get("id") or f"poa:{system}:{idx}"),
+                    kind="uri",
+                    address=uri,
+                    owner=system,
+                    system=system,
+                    description=str(op.get("desc") or op.get("description") or uri),
+                    effects=effects,
+                    triggers=triggers,
+                    available=bool(op.get("available", True)),
+                    canonical=bool(op.get("canonical", True)),
+                    revision=str(payload.get("version") or "1.0.0"),
+                    linked_urn=linked_urn,
+                    aliases=aliases,
+                    metadata={"parameters": op.get("parameters") or {}, "kind": op.get("kind", "proc")},
+                )
+            )
+            count += 1
+            if linked_urn and linked_urn.startswith(("urn:", "ni:")):
+                self.register_urn(
+                    linked_urn,
+                    owner=system,
+                    system=system,
+                    description=f"Resource URN linked to {uri}",
+                    metadata={"linked_uri": uri},
+                )
+        return count
+
+    def import_poa_registry_url(self, url: str = "http://127.0.0.1:11437/v1/poa/registry", *, timeout: float = 5.0) -> int:
+        """Fetch loopback `/v1/poa/registry` and import both the URL service and its canonical URI/URN entries."""
+        parsed = urlsplit(url)
+        if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError("import_poa_registry_url only permits literal loopback HTTP origins")
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        self.register_url(
+            f"{parsed.scheme}://{parsed.netloc}",
+            owner="heyasa/oqllm",
+            system="oqllm",
+            description="Local POA operation registry & Liquid D1 decision gateway",
+            effects=("read",),
+            available=True,
+            revision=str(payload.get("version") or "1.0.0"),
+        )
+        return self.import_poa_registry(payload)
+
+    def import_wellmanifest_mcp_registry(self, payload: dict[str, Any]) -> int:
+        """Import `wellmanifest.mcp/registry/v1` registry document."""
+        revision = str(payload.get("revision") or "unpinned")
+        expires_at = payload.get("expiresAt")
+        count = 0
+        for op in payload.get("operations") or ():
+            if not isinstance(op, dict) or not op.get("uri"):
+                continue
+            effect = op.get("effect") or "pure"
+            effects = (str(effect),) if isinstance(effect, str) else tuple(str(e) for e in effect)
+            self.upsert(
+                RegistryEntry(
+                    entry_id=str(op.get("id") or op["uri"]),
+                    kind="uri",
+                    address=str(op["uri"]),
+                    owner=str(op.get("owner") or "unknown"),
+                    system=str(op.get("owner") or "mcp").split("/", 1)[0],
+                    description=str(op.get("description") or ""),
+                    effects=effects,
+                    available=bool(op.get("available", False)),
+                    canonical=True,
+                    revision=str(op.get("deploymentRevision") or revision),
+                    expires_at=str(expires_at) if expires_at else None,
+                    metadata={"inputSchema": op.get("inputSchema"), "outputSchema": op.get("outputSchema")},
+                )
+            )
+            count += 1
+        return count
+
+    def import_catalog(self, catalog: PolyglotUriCatalog) -> int:
+        """Import all capabilities from a `PolyglotUriCatalog` (paxlet, dockuri, taskand, python)."""
+        count = 0
+        for uri in catalog.list_uris():
+            cap = catalog.resolve(uri, strict=True)
+            self.upsert(
+                RegistryEntry(
+                    entry_id=f"{cap.runtime}:{uri}",
+                    kind="uri",
+                    address=uri,
+                    owner=cap.runtime,
+                    system=cap.runtime,
+                    description=f"{cap.runtime} ({cap.language}) capability -> {cap.target}",
+                    effects=cap.effects,
+                    available=True,
+                    canonical=True,
+                    revision=cap.version or "local",
+                    metadata=dict(cap.metadata),
+                )
+            )
+            count += 1
+        return count
+
+    def sync_from_store_and_vault(self, store: UrtLogStore, vault: UrnVault | None = None, *, limit: int = 500) -> dict[str, int]:
+        """Discover observed URIs from `UrtLogStore` and stored URNs from `UrnVault` into the registry."""
+        uri_rows = store.conn.execute(
+            "SELECT uri_raw, source, repository, count(*) AS cnt FROM events GROUP BY uri_raw ORDER BY cnt DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        uris_added = 0
+        for row in uri_rows:
+            uri = str(row["uri_raw"])
+            existing = self.conn.execute("SELECT 1 FROM registry_entries WHERE address = ?", (uri,)).fetchone()
+            if existing:
+                continue
+            self.upsert(
+                RegistryEntry(
+                    entry_id=f"observed:{uri}",
+                    kind="uri",
+                    address=uri,
+                    owner=str(row["repository"] or row["source"]),
+                    system=str(row["source"]),
+                    description=f"Observed {row['source']} operation ({row['cnt']} events)",
+                    effects=("read",),
+                    available=True,
+                    canonical=uri.startswith(("proc://", "task://", "subllm://", "urn:")),
+                    revision="observed",
+                )
+            )
+            uris_added += 1
+
+        urns_added = 0
+        if vault is not None and vault.meta_dir.is_dir():
+            for meta_file in sorted(vault.meta_dir.glob("*.json"))[:limit]:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                urn = meta.get("urn")
+                if not urn:
+                    continue
+                self.register_urn(
+                    str(urn),
+                    owner=str(meta.get("owner_principal") or "vault"),
+                    system="vault",
+                    description=f"Vault artifact ({meta.get('media_type')}, {meta.get('size_bytes')}B)",
+                    sensitivity=str(meta.get("sensitivity") or "internal"),
+                    revision=str(meta.get("digest") or "observed"),
+                    metadata={"recipients": meta.get("recipients") or [], "commissioned_by": meta.get("commissioned_by")},
+                )
+                urns_added += 1
+        return {"uris_added": uris_added, "urns_added": urns_added}
+
+    def search(
+        self,
+        ctx: AccessContext,
+        *,
+        kind: str | None = None,
+        prefix: str | None = None,
+        system: str | None = None,
+        effect: str | None = None,
+        only_available: bool = False,
+        only_canonical: bool = False,
+        text: str | None = None,
+        limit: int = 64,
+    ) -> list[dict[str, Any]]:
+        """ACL-filtered, O(log N) prefix-tree search across URI processes, URL services, and URN resources."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if kind:
+            clauses.append("kind = ?")
+            params.append(kind)
+        if prefix:
+            clauses.append("path_key >= ? AND path_key < ?")
+            params.extend([prefix, prefix_upper_bound(prefix)])
+        if system:
+            clauses.append("system = ?")
+            params.append(system)
+        if only_available:
+            clauses.append("available = 1")
+        if only_canonical:
+            clauses.append("canonical = 1")
+        sql = "SELECT entry_json FROM registry_entries"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY kind ASC, path_key ASC LIMIT ?"
+        params.append(max(1, min(500, int(limit) * 3)))
+
+        q_lower = text.strip().lower() if text else None
+        out: list[dict[str, Any]] = []
+        for row in self.conn.execute(sql, params).fetchall():
+            item = json.loads(row["entry_json"])
+            if effect and effect.lower() not in [e.lower() for e in item.get("effects") or ()]:
+                continue
+            if q_lower:
+                blob = " ".join(
+                    [
+                        item["address"],
+                        item["path_key"],
+                        item.get("description", ""),
+                        item.get("system", ""),
+                        " ".join(item.get("triggers") or ()),
+                    ]
+                ).lower()
+                if q_lower not in blob:
+                    continue
+            # Fail-closed ACL filtering on URI/URN entries
+            if item["kind"] == "uri":
+                ok, _ = self.policy.can_view_uri(item["address"], item["sensitivity"], ctx, op_path=item["path_key"])
+                if not ok:
+                    continue
+            elif item["kind"] == "urn":
+                ok, _ = self.policy.can_view_urn(item["address"], item["sensitivity"], ctx, res_path=item["path_key"])
+                if not ok:
+                    continue
+            out.append(item)
+            if len(out) >= limit:
+                break
+        return out
+
+    def export_poa_registry(self, ctx: AccessContext, *, limit: int = 64) -> dict[str, Any]:
+        """Export canonical URI operations in `/v1/poa/registry` format for Heyasa & Liquid AI D1."""
+        rows = self.search(ctx, kind="uri", only_available=True, only_canonical=True, limit=min(64, limit))
+        ops = [
+            {
+                "id": r["entry_id"],
+                "uri": r["address"],
+                "system": r["system"],
+                "kind": r.get("metadata", {}).get("kind", "proc"),
+                "desc": r["description"],
+                "triggers": r.get("triggers") or [],
+                "effects": r.get("effects") or ["pure"],
+                "urn": r.get("linked_urn"),
+                "aliases": r.get("aliases") or [],
+                "parameters": r.get("metadata", {}).get("parameters") or {},
+                "canonical": True,
+            }
+            for r in rows
+            if r["address"].startswith(("proc://", "task://", "subllm://", "urn:"))
+        ]
+        return {
+            "object": "poa.registry",
+            "version": "1.0.0",
+            "total": len(ops),
+            "systems": sorted({o["system"] for o in ops}),
+            "operations": ops,
+        }
+
+    def export_wellmanifest_mcp_registry(self, ctx: AccessContext, *, limit: int = 64) -> dict[str, Any]:
+        """Export registered operations in `wellmanifest.mcp/registry/v1` contract shape."""
+        rows = self.search(ctx, kind="uri", limit=limit)
+        now_iso = format_utc_us(int(datetime.now(timezone.utc).timestamp() * 1_000_000))
+        return {
+            "schema": "wellmanifest.mcp/registry/v1",
+            "revision": f"urtlog-live-{now_iso}",
+            "expiresAt": now_iso,
+            "operations": [
+                {
+                    "id": r["entry_id"],
+                    "uri": r["address"],
+                    "description": r["description"],
+                    "owner": r["owner"],
+                    "effect": (r.get("effects") or ["pure"])[0],
+                    "available": bool(r.get("available", True)),
+                    "deploymentRevision": r.get("revision", "local"),
+                    "inputSchema": r.get("metadata", {}).get("inputSchema") or {"type": "object"},
+                    "outputSchema": r.get("metadata", {}).get("outputSchema") or {"type": "object"},
+                }
+                for r in rows
+            ],
+        }

@@ -1,0 +1,409 @@
+"""Built-in loopback REST API and JSON-RPC 2.0 MCP Server (aligned with `wellmanifest/mcp`, zero external deps)."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import json
+import sys
+import threading
+from typing import Any, TextIO
+from urllib.parse import parse_qs, urlsplit
+
+from .adapters import PolyglotUriCatalog
+from .decision import UrtDecisionAdvisor
+from .dsl import parse_dsl_line, parse_utc_us
+from .executor import UrtExecutor
+from .registry import UnifiedRegistry
+from .security import AccessContext, UrnVault
+from .store import UrtLogStore
+
+
+def _now_us() -> int:
+    return int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+
+
+class UrtServiceFacade:
+    """Shared fail-closed operation surface used identically by REST API, MCP server, SDK, and CLI."""
+
+    def __init__(
+        self,
+        store: UrtLogStore,
+        vault: UrnVault,
+        registry: UnifiedRegistry,
+        catalog: PolyglotUriCatalog | None = None,
+        *,
+        allowed_effects: frozenset[str] = frozenset({"pure", "read"}),
+        decision_model: str = "d1:3b",
+        decision_transport: str = "oqllm",
+        decision_url: str | None = None,
+    ) -> None:
+        self.store = store
+        self.vault = vault
+        self.registry = registry
+        self.catalog = catalog or PolyglotUriCatalog()
+        self.allowed_effects = frozenset(allowed_effects)
+        self.decision_model = decision_model
+        self.decision_transport = decision_transport
+        self.decision_url = decision_url
+
+    def registry_search(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+        items = self.registry.search(
+            ctx,
+            kind=params.get("kind"),
+            prefix=params.get("prefix"),
+            system=params.get("system"),
+            effect=params.get("effect"),
+            only_available=bool(params.get("only_available", False)),
+            only_canonical=bool(params.get("only_canonical", False)),
+            text=params.get("query") or params.get("text"),
+            limit=int(params.get("limit", 32)),
+        )
+        return {"schema": "wellmanifest.mcp/search-result/v1", "count": len(items), "items": items}
+
+    def task_plan(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+        dsl = str(params.get("dsl") or "").strip()
+        if not dsl.startswith("PLAN "):
+            raise ValueError("task_plan requires a 'PLAN ...' DSL statement")
+        rec = parse_dsl_line(dsl, source="mcp", actor=ctx.principal, owner_principal=ctx.principal, commissioned_by=ctx.principal)
+        inserted = self.store.append(rec)
+        dag = self.store.plan_dag(ctx, repository=rec.repository)
+        return {
+            "schema": "wellmanifest.mcp/task-plan/v1",
+            "inserted": inserted,
+            "event_id": rec.event_id,
+            "dsl": rec.to_dsl(),
+            "dag_ok": dag["ok"],
+            "pending_steps": len(dag["steps"]),
+        }
+
+    def task_execute(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+        now_us = parse_utc_us(params["now"]) if params.get("now") else _now_us()
+        executor = UrtExecutor(self.store, self.vault, self.catalog, allowed_effects=self.allowed_effects)
+        return executor.run_due(ctx, now_us=now_us, repository=params.get("repository"), max_steps=int(params.get("max_steps", 20)))
+
+    def task_status(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+        event_id = params.get("event_id")
+        if event_id:
+            rec = self.store.get_record(str(event_id))
+            if rec is None:
+                return {"found": False, "event_id": event_id}
+            proj = self.store.policy.project_record(rec, ctx)
+            settled = self.store.settled_plan_statuses()
+            return {"found": proj is not None, "event": proj, "settled_status": settled.get(str(event_id))}
+        dag = self.store.plan_dag(ctx, repository=params.get("repository"))
+        return {"dag_ok": dag["ok"], "pending_steps": dag["steps"][:20]}
+
+    def decide_d1(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+        goal = str(params.get("goal") or "").strip()
+        if not goal:
+            raise ValueError("goal is required")
+        advisor = UrtDecisionAdvisor(
+            self.store,
+            self.registry,
+            model=str(params.get("model") or self.decision_model),
+            transport=str(params.get("transport") or self.decision_transport),
+            base_url=params.get("base_url") or self.decision_url,
+        )
+        return advisor.decide_next_operation(
+            ctx,
+            goal,
+            window_seconds=int(params.get("window_seconds", 7200)),
+            repository=params.get("repository"),
+            op_prefix=params.get("op_prefix"),
+            timeout_seconds=float(params.get("timeout_seconds", 30.0)),
+        )
+
+
+def build_rest_server(
+    facade: UrtServiceFacade,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 18799,
+    default_ctx: AccessContext | None = None,
+) -> ThreadingHTTPServer:
+    """Create a loopback-only REST API server exposing URTLog, UnifiedRegistry (`/v1/poa/registry`), and Liquid D1."""
+    check_host = "127.0.0.1" if host == "localhost" else host
+    if not ipaddress.ip_address(check_host).is_loopback:
+        raise ValueError(f"UrtRestServer binds loopback only (refused host={host})")
+    fallback_ctx = default_ctx or AccessContext(principal="heyasa", roles=frozenset({"assistant"}), groups=frozenset({"ops"}))
+    req_lock = threading.RLock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def _ctx(self) -> AccessContext:
+            principal = (self.headers.get("X-Urtlog-Principal") or fallback_ctx.principal).strip()
+            roles = frozenset(r.strip() for r in (self.headers.get("X-Urtlog-Roles") or "").split(",") if r.strip()) or fallback_ctx.roles
+            groups = frozenset(g.strip() for g in (self.headers.get("X-Urtlog-Groups") or "").split(",") if g.strip()) or fallback_ctx.groups
+            clearance = (self.headers.get("X-Urtlog-Clearance") or fallback_ctx.max_sensitivity).strip()
+            return AccessContext(principal=principal, roles=roles, groups=groups, max_sensitivity=clearance)
+
+        def _send(self, code: int, obj: Any) -> None:
+            body = json.dumps(obj, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 2 * 1024 * 1024:
+                raise ValueError("request body exceeds 2 MiB")
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object")
+            return data
+
+        def do_GET(self) -> None:
+            parsed = urlsplit(self.path)
+            q = {k: v[-1] for k, v in parse_qs(parsed.query).items() if v}
+            try:
+                ctx = self._ctx()
+                with req_lock:
+                    if parsed.path == "/health":
+                        return self._send(200, {"status": "ok", "schema": "uritime.urtlog.rest/v1"})
+                    if parsed.path == "/v1/poa/registry":
+                        return self._send(200, facade.registry.export_poa_registry(ctx, limit=int(q.get("limit", 64))))
+                    if parsed.path == "/v1/mcp/registry":
+                        return self._send(200, facade.registry.export_wellmanifest_mcp_registry(ctx, limit=int(q.get("limit", 64))))
+                    if parsed.path == "/v1/registry":
+                        return self._send(200, facade.registry_search(ctx, q))
+                    if parsed.path == "/v1/events":
+                        rows = facade.store.query(
+                            ctx,
+                            kind=q.get("kind"),
+                            source=q.get("source"),
+                            repository=q.get("repository"),
+                            op_prefix=q.get("op_prefix"),
+                            res_prefix=q.get("res_prefix"),
+                            time_prefix=q.get("time_prefix"),
+                            call_prefix=q.get("call_prefix"),
+                            stage=q.get("stage"),
+                            log_type=q.get("log_type"),
+                            status=q.get("status"),
+                            limit=int(q.get("limit", 100)),
+                        )
+                        return self._send(200, {"count": len(rows), "events": rows})
+                    if parsed.path == "/v1/logic-tree":
+                        tree = facade.store.logic_tree(
+                            ctx,
+                            call_prefix=q.get("call_prefix"),
+                            op_prefix=q.get("op_prefix"),
+                            res_prefix=q.get("res_prefix"),
+                            time_prefix=q.get("time_prefix"),
+                            repository=q.get("repository"),
+                            limit=int(q.get("limit", 200)),
+                        )
+                        return self._send(200, tree)
+                    if parsed.path == "/v1/brief":
+                        brief = facade.store.heyasa_brief(
+                            ctx,
+                            now_us=_now_us(),
+                            window_seconds=int(q.get("window_seconds", 7200)),
+                            repository=q.get("repository"),
+                        )
+                        return self._send(200, brief)
+                    if parsed.path == "/v1/custody":
+                        if "urn" not in q:
+                            return self._send(400, {"error": "urn query param required"})
+                        return self._send(200, facade.store.custody_chain(q["urn"], ctx))
+                    if parsed.path == "/v1/insights":
+                        return self._send(200, facade.store.access_insights(ctx, deny_threshold=int(q.get("deny_threshold", 2))))
+                    return self._send(404, {"error": "not_found", "path": parsed.path})
+            except Exception as exc:
+                return self._send(400, {"error": str(exc)})
+
+        def do_POST(self) -> None:
+            parsed = urlsplit(self.path)
+            try:
+                ctx = self._ctx()
+                body = self._read_json()
+                with req_lock:
+                    if parsed.path == "/v1/events/dsl":
+                        rec = parse_dsl_line(str(body.get("dsl") or ""), actor=ctx.principal, owner_principal=ctx.principal)
+                        inserted = facade.store.append(rec)
+                        return self._send(200, {"inserted": inserted, "event_id": rec.event_id, "dsl": rec.to_dsl()})
+                    if parsed.path == "/v1/plans/run-due":
+                        return self._send(200, facade.task_execute(ctx, body))
+                    if parsed.path == "/v1/decide":
+                        return self._send(200, facade.decide_d1(ctx, body))
+                    return self._send(404, {"error": "not_found", "path": parsed.path})
+            except Exception as exc:
+                return self._send(400, {"error": str(exc)})
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+MCP_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "registry_search",
+        "description": "Search registered URI processes, URL services, and URN resources via O(log N) prefix families (wellmanifest/mcp).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["uri", "url", "urn"]},
+                "prefix": {"type": "string"},
+                "system": {"type": "string"},
+                "effect": {"type": "string"},
+                "query": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "task_plan",
+        "description": "Append a governed PLAN DSL statement (URT x URI x URN_IN x URN_OUT) without executing it (wellmanifest/mcp).",
+        "inputSchema": {"type": "object", "required": ["dsl"], "properties": {"dsl": {"type": "string"}}},
+    },
+    {
+        "name": "task_execute",
+        "description": "Execute due, ACL-authorized, effect-bounded PLAN statements and emit causal LOG records (wellmanifest/mcp).",
+        "inputSchema": {"type": "object", "properties": {"now": {"type": "string"}, "repository": {"type": "string"}, "max_steps": {"type": "integer"}}},
+    },
+    {
+        "name": "task_status",
+        "description": "Inspect execution/settlement status of a planned task or active DAG (wellmanifest/mcp).",
+        "inputSchema": {"type": "object", "properties": {"event_id": {"type": "string"}, "repository": {"type": "string"}}},
+    },
+    {
+        "name": "urtlog_logic_tree",
+        "description": "Render chronological Logic Tree in Time over op_prefix/res_prefix/call_prefix/time_prefix under caller ACLs.",
+        "inputSchema": {"type": "object", "properties": {"op_prefix": {"type": "string"}, "call_prefix": {"type": "string"}, "res_prefix": {"type": "string"}, "limit": {"type": "integer"}}},
+    },
+    {
+        "name": "urtlog_brief",
+        "description": "Generate compact temporal hotspot, DAG, and access-audit brief for Heyasa.",
+        "inputSchema": {"type": "object", "properties": {"repository": {"type": "string"}, "window_seconds": {"type": "integer"}}},
+    },
+    {
+        "name": "urtlog_custody",
+        "description": "Trace full SOA/POA/URN chain of custody (commissioned_by, recipients, in-flight logs, allowed/denied readers).",
+        "inputSchema": {"type": "object", "required": ["urn"], "properties": {"urn": {"type": "string"}}},
+    },
+    {
+        "name": "urtlog_access_insights",
+        "description": "Summarize group ALLOW/DENY audit hotspots and advisory ACL recommendations.",
+        "inputSchema": {"type": "object", "properties": {"deny_threshold": {"type": "integer"}}},
+    },
+    {
+        "name": "urtlog_decide_d1",
+        "description": "Ask local Liquid AI D1 (d1:3b/d1-ultra) for an advisory operation selection over live URTLog + UnifiedRegistry.",
+        "inputSchema": {"type": "object", "required": ["goal"], "properties": {"goal": {"type": "string"}, "repository": {"type": "string"}, "op_prefix": {"type": "string"}}},
+    },
+]
+
+
+class UrtMcpServer:
+    """Zero-dependency JSON-RPC 2.0 MCP server (stdio) implementing `wellmanifest/mcp` + URTLog tools."""
+
+    def __init__(self, facade: UrtServiceFacade, ctx: AccessContext) -> None:
+        self.facade = facade
+        self.ctx = ctx
+
+    def handle_request(self, request: dict[str, Any]) -> dict[str, Any]:
+        req_id = request.get("id")
+        method = str(request.get("method") or "")
+        params = request.get("params") if isinstance(request.get("params"), dict) else {}
+
+        if method == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}, "resources": {}},
+                    "serverInfo": {"name": "uritime-urtlog", "version": "0.3.0"},
+                },
+            }
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+        if method == "resources/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "resources": [
+                        {"uri": "urtlog://registry/poa", "name": "POA URI Operation Registry", "mimeType": "application/json"},
+                        {"uri": "urtlog://registry/mcp", "name": "wellmanifest/mcp Registry", "mimeType": "application/json"},
+                        {"uri": "urtlog://brief/latest", "name": "Heyasa Temporal Brief", "mimeType": "application/json"},
+                    ]
+                },
+            }
+        if method == "resources/read":
+            uri = str(params.get("uri") or "")
+            if uri == "urtlog://registry/poa":
+                content = self.facade.registry.export_poa_registry(self.ctx)
+            elif uri == "urtlog://registry/mcp":
+                content = self.facade.registry.export_wellmanifest_mcp_registry(self.ctx)
+            elif uri == "urtlog://brief/latest":
+                content = self.facade.store.heyasa_brief(self.ctx, now_us=_now_us())
+            else:
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"unknown resource: {uri}"}}
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(content, ensure_ascii=False)}]},
+            }
+        if method == "tools/call":
+            name = str(params.get("name") or "")
+            args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            try:
+                if name == "registry_search":
+                    data = self.facade.registry_search(self.ctx, args)
+                elif name == "task_plan":
+                    data = self.facade.task_plan(self.ctx, args)
+                elif name == "task_execute":
+                    data = self.facade.task_execute(self.ctx, args)
+                elif name == "task_status":
+                    data = self.facade.task_status(self.ctx, args)
+                elif name == "urtlog_logic_tree":
+                    data = self.facade.store.logic_tree(
+                        self.ctx,
+                        op_prefix=args.get("op_prefix"),
+                        call_prefix=args.get("call_prefix"),
+                        res_prefix=args.get("res_prefix"),
+                        limit=int(args.get("limit", 200)),
+                    )
+                elif name == "urtlog_brief":
+                    data = self.facade.store.heyasa_brief(
+                        self.ctx,
+                        now_us=_now_us(),
+                        window_seconds=int(args.get("window_seconds", 7200)),
+                        repository=args.get("repository"),
+                    )
+                elif name == "urtlog_custody":
+                    data = self.facade.store.custody_chain(str(args["urn"]), self.ctx)
+                elif name == "urtlog_access_insights":
+                    data = self.facade.store.access_insights(self.ctx, deny_threshold=int(args.get("deny_threshold", 2)))
+                elif name == "urtlog_decide_d1":
+                    data = self.facade.decide_d1(self.ctx, args)
+                else:
+                    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"unknown tool: {name}"}}
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}], "structuredContent": data},
+                }
+            except Exception as exc:
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"unsupported method: {method}"}}
+
+    def serve_stdio(self, stdin: TextIO | None = None, stdout: TextIO | None = None) -> None:
+        inp = stdin or sys.stdin
+        out = stdout or sys.stdout
+        for line in inp:
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                req = json.loads(text)
+            except json.JSONDecodeError as exc:
+                resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
+            else:
+                resp = self.handle_request(req)
+            out.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            out.flush()

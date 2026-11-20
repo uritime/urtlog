@@ -19,7 +19,10 @@ from .dsl import (
     res_prefix_path,
     time_prefix_path,
 )
+from .decision import ABSTENTION_OPTIONS, DECISION_MODELS, UrtDecisionAdvisor
 from .executor import UrtExecutor
+from .registry import RegistryEntry, UnifiedRegistry, url_prefix_path
+from .sdk import UrtClient, UrtSpan
 from .security import (
     AccessAuditEntry,
     AccessContext,
@@ -29,22 +32,32 @@ from .security import (
     UrnVault,
     compute_ni_sha256,
 )
+from .server import UrtMcpServer, UrtServiceFacade, build_rest_server
 from .store import UrtLogStore
 
 __all__ = [
+    "ABSTENTION_OPTIONS",
     "AccessAuditEntry",
     "AccessContext",
     "AccessDeniedError",
     "AclRule",
     "Custody",
+    "DECISION_MODELS",
     "DataRef",
     "OperationUri",
     "PolyglotUriCatalog",
+    "RegistryEntry",
     "ResolvedCapability",
     "SecurityPolicy",
+    "UnifiedRegistry",
+    "UrtClient",
+    "UrtDecisionAdvisor",
     "UrtEventRecord",
     "UrtExecutor",
     "UrtLogStore",
+    "UrtMcpServer",
+    "UrtServiceFacade",
+    "UrtSpan",
     "UrtTime",
     "UrnVault",
     "adapt_diagit_findings",
@@ -52,9 +65,11 @@ __all__ = [
     "adapt_monag_snapshot",
     "adapt_reflex_analysis",
     "adapt_willman_events_sqlite",
+    "build_rest_server",
     "compute_ni_sha256",
     "parse_dsl_line",
     "prefix_upper_bound",
     "res_prefix_path",
     "time_prefix_path",
+    "url_prefix_path",
 ]

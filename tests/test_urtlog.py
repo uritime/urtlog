@@ -14,11 +14,17 @@ from urtlog import (
     DataRef,
     OperationUri,
     PolyglotUriCatalog,
+    RegistryEntry,
     ResolvedCapability,
     SecurityPolicy,
+    UnifiedRegistry,
+    UrtClient,
+    UrtDecisionAdvisor,
     UrtEventRecord,
     UrtExecutor,
     UrtLogStore,
+    UrtMcpServer,
+    UrtServiceFacade,
     UrtTime,
     UrnVault,
     adapt_diagit_findings,
@@ -26,6 +32,7 @@ from urtlog import (
     adapt_monag_snapshot,
     adapt_reflex_analysis,
     adapt_willman_events_sqlite,
+    build_rest_server,
     parse_dsl_line,
 )
 from urtlog.dsl import parse_utc_us
@@ -687,3 +694,148 @@ def test_v2_prefix_trees_in_flight_logs_custody_and_group_access_audit(tmp_path:
         assert insights["by_decision"].get("ALLOW", 0) >= 2
         assert insights["by_decision"].get("DENY", 0) == 2
         assert any(r["group"] == "external" for r in insights["advisory_recommendations"])
+
+
+def test_v3_unified_registry_d1_advisor_rest_mcp_and_sdk(tmp_path: Path) -> None:
+    """Verify UnifiedRegistry (URI/URL/URN), Liquid D1 advisor, loopback REST API, wellmanifest/mcp, and SDK."""
+    import threading
+    import urllib.request
+
+    with UrtClient(tmp_path / "state", source="paxlet", repository="dockuri/paxlet") as client:
+        # 1. SDK span emits input_bound, started, in_flight, output_committed, completed under constant URI
+        with client.span(
+            "urn:paxlet:example:hello:hello",
+            inputs={"urn:uritime:sdk:in:1": {"name": "Heyasa"}},
+            commissioned_by="user:tom",
+            executed_by="paxlet:local",
+            recipients=("group:ops", "heyasa"),
+        ) as sp:
+            sp.emit_log("metric", {"latency_ms": 4}, summary="fast hello")
+            sp.commit_output("urn:uritime:sdk:out:1", {"message": "Hello, Heyasa!"})
+
+        # Also test direct paxlet/0.1 receipt bridge
+        client.emit_paxlet_receipt(
+            {
+                "receipt": "paxlet/0.1",
+                "identity": {"urn": "urn:paxlet:example:hello", "version": "1.0.0"},
+                "package_digest": "sha256:abc",
+                "action": "hello",
+                "input_digest": "sha256:in1",
+                "output_digest": "sha256:out1",
+                "node": "urn:paxlet:node:test",
+                "started_at": "2026-11-20T18:00:00Z",
+                "finished_at": "2026-11-20T18:00:01Z",
+                "exit_code": 0,
+                "granted_secret_names": [],
+            }
+        )
+
+        # 2. Populate UnifiedRegistry with POA operations + URL service + URN resource
+        client.registry.import_poa_registry(
+            {
+                "version": "1.0.0",
+                "operations": [
+                    {
+                        "uri": "proc://heyasa/planfile/diagnose/v1",
+                        "system": "heyasa",
+                        "desc": "Inspect Planfile index staleness and 503 root cause",
+                        "effects": ["read"],
+                        "canonical": True,
+                    },
+                    {
+                        "uri": "proc://dockuri/ops/container/list",
+                        "system": "dockuri",
+                        "desc": "List running Docker containers",
+                        "effects": ["docker:read"],
+                        "canonical": True,
+                    },
+                ],
+            }
+        )
+        client.registry.register_url("http://127.0.0.1:18769", owner="semcod/planfile", system="planfile", description="Planfile HTTP API")
+        client.registry.sync_from_store_and_vault(client.store, client.vault)
+
+        uri_hits = client.registry.search(HEYASA, kind="uri", prefix="op/proc/heyasa/")
+        assert len(uri_hits) == 1 and uri_hits[0]["address"] == "proc://heyasa/planfile/diagnose/v1"
+        url_hits = client.registry.search(HEYASA, kind="url", prefix="url/http/127.0.0.1/")
+        assert len(url_hits) == 1
+        urn_hits = client.registry.search(HEYASA, kind="urn", prefix="res/uritime/sdk/")
+        assert len(urn_hits) >= 2
+
+        poa_export = client.registry.export_poa_registry(HEYASA)
+        assert poa_export["object"] == "poa.registry"
+        assert poa_export["total"] >= 3
+        mcp_export = client.registry.export_wellmanifest_mcp_registry(HEYASA)
+        assert mcp_export["schema"] == "wellmanifest.mcp/registry/v1"
+
+        # 3. Liquid D1 advisor (deterministic mock transport verifying strict distribution & immutable audit log)
+        def fake_d1_post(origin: str, path: str, payload: dict, timeout: float) -> dict:
+            assert path == "/v1/decide"
+            assert payload["model"] == "d1:3b"
+            opts = payload["questions"][0]["options"]
+            assert isinstance(opts, dict)
+            target_key = next(k for k, desc in opts.items() if "proc://heyasa/planfile/diagnose/v1" in desc)
+            probs = {k: 0.0 for k in opts}
+            probs[target_key] = 0.88
+            probs["NO_MATCH"] = 0.12
+            return {"model": "d1:3b", "provider": "ollama", "probabilities": {"selected_operation": probs}}
+
+        advisor = UrtDecisionAdvisor(client.store, client.registry, model="d1:3b", transport="oqllm", post_json=fake_d1_post)
+        verdict = advisor.decide_next_operation(HEYASA, "Diagnose Planfile 503 staleness")
+        assert verdict["status"] == "proposed"
+        assert verdict["advisory_only"] is True
+        assert verdict["execution_allowed"] is False
+        assert verdict["selected_uri"] == "proc://heyasa/planfile/diagnose/v1"
+        assert verdict["confidence"] == 0.88
+        assert verdict["decision_event_id"].startswith("d1-")
+
+        # Reject non-loopback origin and unlisted models fail-closed
+        with pytest.raises(ValueError):
+            UrtDecisionAdvisor(client.store, client.registry, model="gpt-4o")
+        with pytest.raises(ValueError):
+            UrtDecisionAdvisor(client.store, client.registry, base_url="https://evil.example")
+
+        # 4. JSON-RPC 2.0 MCP server (`wellmanifest/mcp`: registry_search, task_plan, task_status, urtlog_brief)
+        catalog = PolyglotUriCatalog()
+        catalog.register_python("proc://heyasa/planfile/diagnose/v1", lambda c, r: {"healthy": True}, effects=("read",))
+        facade = UrtServiceFacade(client.store, client.vault, client.registry, catalog)
+        mcp = UrtMcpServer(facade, HEYASA)
+        init_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        assert init_resp["result"]["serverInfo"]["name"] == "uritime-urtlog"
+        tools_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
+        assert {"registry_search", "task_plan", "task_execute", "task_status", "urtlog_logic_tree", "urtlog_decide_d1"}.issubset(tool_names)
+        search_resp = mcp.handle_request(
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "registry_search", "arguments": {"kind": "uri", "query": "planfile"}}}
+        )
+        assert search_resp["result"]["structuredContent"]["count"] == 1
+        plan_resp = mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "task_plan",
+                    "arguments": {
+                        "dsl": "PLAN URT(at=2026-11-20T18:00:00Z) URI(proc://heyasa/planfile/diagnose/v1) URN_IN(none) URN_OUT(urn:uritime:diag:out) STATUS(planned)"
+                    },
+                },
+            }
+        )
+        assert plan_resp["result"]["structuredContent"]["dag_ok"] is True
+
+        # 5. Loopback REST API server (`/health`, `/v1/poa/registry`, `/v1/logic-tree`, `/v1/brief`)
+        srv = build_rest_server(facade, host="127.0.0.1", port=0, default_ctx=HEYASA)
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/poa/registry", timeout=5) as r:
+                body = json.loads(r.read().decode("utf-8"))
+                assert body["object"] == "poa.registry" and body["total"] >= 3
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/logic-tree?op_prefix=op/urn/paxlet/", timeout=5) as r:
+                body = json.loads(r.read().decode("utf-8"))
+                assert body["total_events"] >= 4
+        finally:
+            srv.shutdown()
+            srv.server_close()

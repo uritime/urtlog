@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uritime-urtlog"
-version = "0.1.0"
-description = "Unified temporal event database, lineage engine, security-scoped URN vault, and dual-mode URT/URI/URN DSL for uritime, monag, diagit, reflex, dockuri, paxlet, taskand, and Heyasa."
+version = "0.3.0"
+description = "Unified temporal event database, prefix-tree logic index, Liquid D1 advisor, MCP/REST/CLI & SDK for uritime, monag, diagit, reflex, dockuri, paxlet, taskand, polycell, forge, and Heyasa."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
@@ -15,6 +15,8 @@ dev = ["pytest>=8.0"]
 
 [project.scripts]
 urtlog = "urtlog.cli:main"
+urtlog-mcp = "urtlog.cli:main_mcp"
+urtlog-api = "urtlog.cli:main_rest"
 
 [tool.setuptools.packages.find]
 where = ["src"]

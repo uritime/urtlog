@@ -202,7 +202,7 @@ class UrtLogStore:
         self.audit_jsonl_path = self.state_dir / "audit.jsonl"
         self.db_path = self.state_dir / "urilog.sqlite3"
         self.policy = policy or SecurityPolicy()
-        self.conn = sqlite3.connect(self.db_path, timeout=10.0)
+        self.conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA_SQL)
         if wire_audit_sink and self.policy.audit_sink is None:

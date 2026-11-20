@@ -1,0 +1,331 @@
+"""Fast, fail-closed decision advisor using local Liquid AI D1 (`d1:3b` / `d1-ultra`) over URTLog + UnifiedRegistry.
+
+Key invariants (aligned with `heyasa/resource_decisions.py` & `subllm/decisions.py`):
+- Literal loopback HTTP origin only (no environment proxy, no redirects, no silent fallback to chat models).
+- Exhaustive decision model allowlist (`d1:3b`, `d1-ultra`).
+- Mandatory abstention choices (`NO_MATCH`, `CLARIFY`, `PLAN_REQUIRED`).
+- Strict probability distribution validation (`sum(p) ≈ 1.0`, unique winner).
+- Model selection is strictly ADVISORY — never grants execution authority; every decision is logged as an
+  immutable `LOG` record (`log_type="audit"`) in `UrtLogStore` for full traceability.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import ipaddress
+import json
+import math
+import time
+from typing import Any, Callable
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from .dsl import Custody, DataRef, OperationUri, UrtEventRecord, UrtTime
+from .registry import UnifiedRegistry
+from .security import AccessContext
+from .store import UrtLogStore
+
+DECISION_MODELS = frozenset({"d1:3b", "d1-ultra"})
+ABSTENTION_OPTIONS: dict[str, str] = {
+    "NO_MATCH": "None of the registered operations match the current goal or evidence.",
+    "CLARIFY": "Critical input or ownership evidence is missing; ask or inspect before acting.",
+    "PLAN_REQUIRED": "A multi-step governed PLAN DAG is required instead of a single operation.",
+}
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> Any:
+        raise ValueError("Decision HTTP redirects are forbidden")
+
+
+def _validate_loopback_origin(base_url: str) -> str:
+    url = urlsplit(base_url.strip())
+    if (
+        url.scheme != "http"
+        or url.username is not None
+        or url.password is not None
+        or url.path not in ("", "/")
+        or url.query
+        or url.fragment
+        or url.port == 0
+    ):
+        raise ValueError(f"decision endpoint must be a bare loopback HTTP origin: {base_url}")
+    host = "127.0.0.1" if url.hostname == "localhost" else url.hostname
+    if not host or not ipaddress.ip_address(host).is_loopback:
+        raise ValueError(f"decision endpoint must be loopback: {base_url}")
+    authority = f"[{host}]" if ":" in host else host
+    return f"http://{authority}" + (f":{url.port}" if url.port else "")
+
+
+def _post_loopback_json(origin: str, path: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+    req = Request(
+        origin + path,
+        data=json.dumps(payload, allow_nan=False, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    opener = build_opener(ProxyHandler({}), _NoRedirect())
+    with opener.open(req, timeout=timeout) as resp:
+        raw = resp.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("decision response exceeds 1 MiB")
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("decision response must be a JSON object")
+    return data
+
+
+def _validate_probabilities(dist: Any, expected_options: set[str]) -> dict[str, float]:
+    if not isinstance(dist, dict) or set(dist) != expected_options:
+        raise ValueError("decision probability keys do not match expected options")
+    out: dict[str, float] = {}
+    for k, v in dist.items():
+        if type(v) not in (int, float) or not math.isfinite(v) or not 0.0 <= float(v) <= 1.0:
+            raise ValueError(f"invalid probability for {k}: {v}")
+        out[k] = float(v)
+    if abs(sum(out.values()) - 1.0) > 0.01:
+        raise ValueError(f"probabilities do not sum to 1.0 (sum={sum(out.values()):.4f})")
+    return out
+
+
+class UrtDecisionAdvisor:
+    """Grounded decision advisor combining `UrtLogStore` brief + `UnifiedRegistry` + local Liquid AI D1."""
+
+    def __init__(
+        self,
+        store: UrtLogStore,
+        registry: UnifiedRegistry,
+        *,
+        model: str = "d1:3b",
+        transport: str = "oqllm",  # "oqllm" (127.0.0.1:11437/v1/decide) | "ollama-systemone" (127.0.0.1:11434/v1/systemone)
+        base_url: str | None = None,
+        post_json: Callable[[str, str, dict[str, Any], float], dict[str, Any]] = _post_loopback_json,
+    ) -> None:
+        if model not in DECISION_MODELS:
+            raise ValueError(f"unsupported local decision model '{model}'; allowed: {sorted(DECISION_MODELS)}")
+        if transport not in {"oqllm", "ollama-systemone"}:
+            raise ValueError(f"unsupported decision transport: {transport}")
+        self.store = store
+        self.registry = registry
+        self.model = model
+        self.transport = transport
+        default_url = "http://127.0.0.1:11437" if transport == "oqllm" else "http://127.0.0.1:11434"
+        self.origin = _validate_loopback_origin(base_url or default_url)
+        self._post_json = post_json
+
+    def build_decision_context(
+        self,
+        ctx: AccessContext,
+        goal: str,
+        *,
+        now_us: int | None = None,
+        window_seconds: int = 7200,
+        repository: str | None = None,
+        op_prefix: str | None = None,
+        max_candidates: int = 24,
+    ) -> dict[str, Any]:
+        """Build a bounded, ACL-safe decision packet from live logs, plans, resources, and registered URI/URL/URN entries."""
+        ts = now_us if now_us is not None else int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+        brief = self.store.heyasa_brief(ctx, now_us=ts, window_seconds=window_seconds, repository=repository)
+        ops = self.registry.search(
+            ctx,
+            kind="uri",
+            prefix=op_prefix,
+            only_available=True,
+            only_canonical=True,
+            limit=max(1, min(60, int(max_candidates))),
+        )
+        urls = self.registry.search(ctx, kind="url", only_available=True, limit=12)
+        urns = self.registry.search(ctx, kind="urn", limit=16)
+
+        criteria: dict[str, str] = {}
+        uri_by_option: dict[str, dict[str, Any]] = {}
+        for idx, op in enumerate(ops):
+            opt_key = f"op_{idx}"
+            eff = ",".join(op.get("effects") or ("pure",))
+            desc = (op.get("description") or op["address"])[:180]
+            criteria[opt_key] = f"{op['address']} [{op['system']} | effects={eff}]: {desc}"
+            uri_by_option[opt_key] = op
+        for abstain_key, abstain_desc in ABSTENTION_OPTIONS.items():
+            criteria[abstain_key] = abstain_desc
+
+        compact_state = {
+            "goal": goal.strip()[:600],
+            "principal": ctx.principal,
+            "repository": repository,
+            "recent_failures": brief["failure_count"],
+            "top_failure_hotspots": brief["top_failure_hotspots"][:5],
+            "failure_op_families": brief["failure_op_families"][:5],
+            "planned_steps_count": brief["planned_steps_count"],
+            "ready_to_execute_now": [s["uri"] for s in brief["ready_to_execute_now"][:5]],
+            "access_deny_hotspots": brief["access_deny_hotspots"][:3],
+            "available_services": [u["address"] for u in urls[:8]],
+            "available_resources": [u["address"] for u in urns[:10]],
+        }
+        return {
+            "at_us": ts,
+            "state": compact_state,
+            "criteria": criteria,
+            "uri_by_option": uri_by_option,
+        }
+
+    def decide_next_operation(
+        self,
+        ctx: AccessContext,
+        goal: str,
+        *,
+        now_us: int | None = None,
+        window_seconds: int = 7200,
+        repository: str | None = None,
+        op_prefix: str | None = None,
+        max_candidates: int = 24,
+        timeout_seconds: float = 35.0,
+    ) -> dict[str, Any]:
+        """Ask local Liquid AI D1 to rank registered operations and log the advisory verdict into `UrtLogStore`."""
+        packet = self.build_decision_context(
+            ctx,
+            goal,
+            now_us=now_us,
+            window_seconds=window_seconds,
+            repository=repository,
+            op_prefix=op_prefix,
+            max_candidates=max_candidates,
+        )
+        criteria = packet["criteria"]
+        expected_opts = set(criteria)
+        t0 = time.monotonic()
+
+        base_result: dict[str, Any] = {
+            "schema": "uritime.urtlog.decision/v1",
+            "status": "blocked",
+            "advisory_only": True,
+            "execution_allowed": False,
+            "executed": False,
+            "model": self.model,
+            "transport": self.transport,
+            "endpoint": self.origin,
+            "selected_option": None,
+            "selected_uri": None,
+            "selected_urn": None,
+            "confidence": 0.0,
+            "probabilities": {},
+            "candidates_considered": len(packet["uri_by_option"]),
+        }
+
+        if not packet["uri_by_option"]:
+            return {**base_result, "reason": "empty_registry_candidates"}
+
+        try:
+            if self.transport == "oqllm":
+                payload = {
+                    "model": self.model,
+                    "offline": True,
+                    "timeout": timeout_seconds,
+                    "state": packet["state"],
+                    "questions": [
+                        {
+                            "id": "selected_operation",
+                            "type": "choice",
+                            "question": (
+                                "Choose the single best registered URI operation for the goal based on live URTLog "
+                                "failure hotspots, pending plans, and available resources. Abstain with NO_MATCH, "
+                                "CLARIFY, or PLAN_REQUIRED when appropriate. Selection never grants execution authority."
+                            ),
+                            "options": criteria,
+                        }
+                    ],
+                }
+                reply = self._post_json(self.origin, "/v1/decide", payload, timeout_seconds)
+                raw_probs = (reply.get("probabilities") or {}).get("selected_operation")
+                scores = _validate_probabilities(raw_probs, expected_opts)
+            else:
+                payload = {
+                    "model": self.model,
+                    "context": json.dumps(packet["state"], sort_keys=True, ensure_ascii=False),
+                    "questions": {
+                        "selected_operation": {
+                            "type": "choice",
+                            "instructions": (
+                                "Select the best registered URI operation for the goal given the URTLog hotspots, "
+                                "active plans, and resources. Choose NO_MATCH, CLARIFY, or PLAN_REQUIRED if no single "
+                                "operation fits safely."
+                            ),
+                            "criteria": criteria,
+                        }
+                    },
+                }
+                reply = self._post_json(self.origin, "/v1/systemone", payload, timeout_seconds)
+                # Ollama System One returns either {"answers":..., "probabilities":...} or {"results":{"selected_operation":{"probabilities":...}}}
+                raw_probs = None
+                if isinstance(reply.get("probabilities"), dict):
+                    raw_probs = reply["probabilities"].get("selected_operation")
+                if raw_probs is None and isinstance(reply.get("results"), dict):
+                    qres = reply["results"].get("selected_operation")
+                    if isinstance(qres, dict):
+                        raw_probs = qres.get("probabilities") or qres.get("scores")
+                if raw_probs is None and isinstance(reply.get("questions"), dict):
+                    qres = reply["questions"].get("selected_operation")
+                    if isinstance(qres, dict):
+                        raw_probs = qres.get("probabilities") or qres.get("distribution")
+                scores = _validate_probabilities(raw_probs, expected_opts)
+        except (HTTPError, URLError, OSError, TimeoutError, ValueError, KeyError, TypeError) as exc:
+            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            return {**base_result, "elapsed_ms": elapsed_ms, "reason": f"decision_unavailable:{type(exc).__name__}", "error": str(exc)}
+
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        top_score = max(scores.values())
+        winners = [k for k, v in scores.items() if v == top_score]
+        if len(winners) != 1:
+            return {**base_result, "elapsed_ms": elapsed_ms, "probabilities": scores, "reason": "ambiguous_tie"}
+
+        selected = winners[0]
+        is_abstain = selected in ABSTENTION_OPTIONS
+        chosen_entry = None if is_abstain else packet["uri_by_option"].get(selected)
+        status = selected.lower() if is_abstain else "proposed"
+        reason = "model_abstained" if is_abstain else "advisory_proposal_requires_admission"
+
+        result = {
+            **base_result,
+            "status": status,
+            "reason": reason,
+            "selected_option": selected,
+            "selected_uri": chosen_entry["address"] if chosen_entry else None,
+            "selected_urn": chosen_entry.get("linked_urn") if chosen_entry else None,
+            "confidence": round(top_score, 6),
+            "probabilities": scores,
+            "elapsed_ms": elapsed_ms,
+        }
+
+        # Record immutable advisory LOG in UrtLogStore so Heyasa remembers why this option was ranked #1
+        at_us = packet["at_us"]
+        eid_basis = f"{at_us}|{ctx.principal}|{self.model}|{goal}|{selected}"
+        eid = f"d1-{hashlib.sha256(eid_basis.encode('utf-8')).hexdigest()[:16]}"
+        self.store.append(
+            UrtEventRecord(
+                event_id=eid,
+                kind="log",
+                source="decision-d1",
+                urt=UrtTime(at_us=at_us, start_us=at_us, end_us=at_us + max(1, int(elapsed_ms * 1000))),
+                uri=OperationUri.parse(f"subllm://decision/{self.model.replace(':', '_')}/select"),
+                inputs=(DataRef(urn=f"urn:uritime:decision:goal:{hashlib.sha256(goal.encode('utf-8')).hexdigest()[:12]}", role="goal"),),
+                outputs=(
+                    DataRef(
+                        urn=f"urn:uritime:decision:verdict:{eid}",
+                        role="advisory_verdict",
+                    ),
+                ),
+                status="succeeded",
+                repository=repository,
+                actor=f"model:{self.model}",
+                sensitivity="internal",
+                owner_principal=ctx.principal,
+                stage="completed",
+                log_type="audit",
+                summary=f"D1 advisory={selected} (p={top_score:.3f}, {elapsed_ms}ms)",
+                metadata={"advisory_only": True, "selected_option": selected, "confidence": top_score, "elapsed_ms": elapsed_ms},
+                custody=Custody(commissioned_by=ctx.principal, executed_by=f"model:{self.model}", recipients=(ctx.principal,)),
+            )
+        )
+        result["decision_event_id"] = eid
+        return result

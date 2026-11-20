@@ -15,9 +15,12 @@ from .adapters import (
     adapt_reflex_analysis,
     adapt_willman_events_sqlite,
 )
+from .decision import UrtDecisionAdvisor
 from .dsl import parse_dsl_line, parse_utc_us
 from .executor import UrtExecutor
+from .registry import UnifiedRegistry
 from .security import AccessContext, UrnVault
+from .server import UrtMcpServer, UrtServiceFacade, build_rest_server
 from .store import UrtLogStore
 
 
@@ -99,6 +102,29 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--dockuri-registry", type=Path, action="append", default=[])
     p_run.add_argument("--taskand-catalog", type=Path, action="append", default=[])
     p_run.add_argument("--allow-effects", default="pure,read")
+
+    p_reg = sub.add_parser("registry-search", help="Search unified URI/URL/URN registry via prefix families")
+    p_reg.add_argument("--kind", choices=("uri", "url", "urn"))
+    p_reg.add_argument("--prefix")
+    p_reg.add_argument("--system")
+    p_reg.add_argument("--query")
+    p_reg.add_argument("--import-poa-url")
+    p_reg.add_argument("--limit", type=int, default=32)
+
+    p_dec = sub.add_parser("decide-d1", help="Invoke local Liquid AI D1 (d1:3b/d1-ultra) over live URTLog + Registry")
+    p_dec.add_argument("goal")
+    p_dec.add_argument("--model", default="d1:3b")
+    p_dec.add_argument("--transport", default="oqllm", choices=("oqllm", "ollama-systemone"))
+    p_dec.add_argument("--base-url")
+    p_dec.add_argument("--repo")
+    p_dec.add_argument("--op-prefix")
+    p_dec.add_argument("--import-poa-url")
+
+    p_rest = sub.add_parser("serve-rest", help="Serve loopback REST API (/v1/poa/registry, /v1/logic-tree, /v1/decide)")
+    p_rest.add_argument("--host", default="127.0.0.1")
+    p_rest.add_argument("--port", type=int, default=18799)
+
+    sub.add_parser("serve-mcp", help="Serve JSON-RPC 2.0 MCP over stdio (wellmanifest/mcp compatible)")
 
     args = parser.parse_args(argv)
     ctx = _ctx_from_args(args)
@@ -198,7 +224,48 @@ def main(argv: list[str] | None = None) -> int:
             report = executor.run_due(ctx, now_us=now_us, repository=args.repo)
             print(json.dumps(report, indent=2, ensure_ascii=False))
             return 0 if report.get("ok") else 1
+        if args.cmd == "registry-search":
+            with UnifiedRegistry(args.state, policy=store.policy) as reg:
+                if args.import_poa_url:
+                    reg.import_poa_registry_url(args.import_poa_url)
+                reg.sync_from_store_and_vault(store, UrnVault(args.state / "vault", policy=store.policy))
+                items = reg.search(ctx, kind=args.kind, prefix=args.prefix, system=args.system, text=args.query, limit=args.limit)
+                print(json.dumps({"count": len(items), "items": items}, indent=2, ensure_ascii=False))
+                return 0
+        if args.cmd == "decide-d1":
+            with UnifiedRegistry(args.state, policy=store.policy) as reg:
+                if args.import_poa_url:
+                    reg.import_poa_registry_url(args.import_poa_url)
+                reg.sync_from_store_and_vault(store, UrnVault(args.state / "vault", policy=store.policy))
+                advisor = UrtDecisionAdvisor(store, reg, model=args.model, transport=args.transport, base_url=args.base_url)
+                res = advisor.decide_next_operation(ctx, args.goal, repository=args.repo, op_prefix=args.op_prefix)
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+                return 0
+        if args.cmd == "serve-rest":
+            with UnifiedRegistry(args.state, policy=store.policy) as reg:
+                facade = UrtServiceFacade(store, UrnVault(args.state / "vault", policy=store.policy), reg)
+                srv = build_rest_server(facade, host=args.host, port=args.port, default_ctx=ctx)
+                try:
+                    srv.serve_forever()
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    srv.server_close()
+                return 0
+        if args.cmd == "serve-mcp":
+            with UnifiedRegistry(args.state, policy=store.policy) as reg:
+                facade = UrtServiceFacade(store, UrnVault(args.state / "vault", policy=store.policy), reg)
+                UrtMcpServer(facade, ctx).serve_stdio()
+                return 0
     return 1
+
+
+def main_mcp() -> int:
+    return main(["serve-mcp"])
+
+
+def main_rest() -> int:
+    return main(["serve-rest"])
 
 
 if __name__ == "__main__":

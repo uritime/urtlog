@@ -8,4 +8,5 @@ The native allocator maintains this ticket index.
 | **ticket-001** | [`README.md`](./ticket-001/README.md) | - | - | - | - | - |
 | **ticket-002** | [`README.md`](./ticket-002/README.md) | - | - | - | - | - |
 | **ticket-003** | [`README.md`](./ticket-003/README.md) | - | - | - | - | - |
+| **ticket-005** | [`README.md`](./ticket-005/README.md) | - | - | - | - | - |
 <!-- AUTO:TICKET_INDEX:END -->

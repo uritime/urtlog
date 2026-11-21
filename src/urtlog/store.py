@@ -817,3 +817,24 @@ class UrtLogStore:
             "access_audit_summary": insights["by_decision"],
             "access_deny_hotspots": insights["deny_hotspots"][:5],
         }
+
+    def compact(
+        self,
+        *,
+        keep_days: float | None = None,
+        max_events: int | None = None,
+        vacuum: bool = True,
+        dry_run: bool = False,
+        now_us: int | None = None,
+    ) -> dict[str, Any]:
+        """Run atomic retention compaction on events.jsonl and SQLite tables."""
+        from .retention import compact_store
+
+        return compact_store(
+            self,
+            keep_days=keep_days,
+            max_events=max_events,
+            vacuum=vacuum,
+            dry_run=dry_run,
+            now_us=now_us,
+        ).to_dict()

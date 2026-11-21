@@ -139,6 +139,14 @@ def main(argv: list[str] | None = None) -> int:
     p_dec.add_argument("--import-poa-url")
     _add_advisory_catalog_options(p_dec)
 
+    p_std = sub.add_parser("decide-standards",
+                           help="Record wellmanifest standards decisions from `wellman advise`; optional D1 review choice")
+    p_std.add_argument("--repo", required=True, type=Path, help="Repository checkout to advise")
+    p_std.add_argument("--wellman", default="wellman", help="Installed Wellmanifest runtime executable")
+    p_std.add_argument("--no-d1", action="store_true", help="Record rule decisions only")
+    p_std.add_argument("--d1-url", default="http://127.0.0.1:11437", help="Loopback oqllm origin for /v1/decide")
+    p_std.add_argument("--d1-timeout", type=float, default=120.0, help="Seconds per D1 review (max 300)")
+
     p_rest = sub.add_parser("serve-rest", help="Serve loopback REST API (/v1/poa/registry, /v1/logic-tree, /v1/decide)")
     _add_advisory_catalog_options(p_rest)
     p_rest.add_argument("--host", default="127.0.0.1")
@@ -255,6 +263,12 @@ def main(argv: list[str] | None = None) -> int:
                 items = reg.search(ctx, kind=args.kind, prefix=args.prefix, system=args.system, text=args.query, limit=args.limit)
                 print(json.dumps({"count": len(items), "items": items}, indent=2, ensure_ascii=False))
                 return 0
+        if args.cmd == "decide-standards":
+            from .standards import decide_standards
+            res = decide_standards(store, args.state, args.repo, use_d1=not args.no_d1, wellman=args.wellman,
+                                   d1_origin=args.d1_url, d1_timeout=max(1.0, min(args.d1_timeout, 300.0)))
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
         if args.cmd == "decide-d1":
             with UnifiedRegistry(args.state, policy=store.policy) as reg:
                 if args.import_poa_url:

@@ -9,6 +9,7 @@ unreachable entries. Discovery imports never write to ``poa_current``.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.client import HTTPConnection, HTTPException
@@ -21,6 +22,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from .dsl import format_utc_us, parse_utc_us
+from .poa_catalog import fetch_poa_catalog, validate_snapshot
 from .registry import RegistryEntry, UnifiedRegistry, url_prefix_path
 
 DEFAULT_POA_REGISTRY_URLS: tuple[str, ...] = (
@@ -293,7 +295,7 @@ def expire_stale_registry_entries(
 
 
 def sync_poa_source(
-    registry: UnifiedRegistry,
+    registry: UnifiedRegistry | None,
     source_url: str,
     *,
     ttl_seconds: int = 300,
@@ -303,6 +305,8 @@ def sync_poa_source(
     fetcher: Callable[[str, float], dict[str, Any]] | None = None,
 ) -> SourceRefreshOutcome:
     """Fetch one loopback POA registry and sync its operations into ``registry_entries``."""
+    if registry is None and not dry_run:
+        raise ValueError("A registry is required to persist POA discovery results")
     connect_host, port, _, canonical_url = validate_loopback_poa_url(source_url)
     ts = now_us if now_us is not None else _utc_now_us()
     expires_iso = format_utc_us(ts + int(ttl_seconds) * 1_000_000)
@@ -416,31 +420,43 @@ def _inspect_poa_snapshot(registry: UnifiedRegistry, now_us: int) -> tuple[str |
 
 
 def refresh_poa_registry(
-    registry: UnifiedRegistry,
+    registry: UnifiedRegistry | None,
     config: PoaRefreshConfig | None = None,
     *,
     now_fn: Callable[[], int] | None = None,
     fetcher: Callable[[str, float], dict[str, Any]] | None = None,
 ) -> PoaRefreshReport:
-    """Run one bounded POA catalog + discovery refresh cycle on ``registry``."""
-    if registry.db_path.is_symlink():
-        raise ValueError(f"Refusing symlinked registry database: {registry.db_path}")
+    """Run one POA refresh cycle. Dry runs may omit the registry."""
     cfg = config or PoaRefreshConfig()
-    now_us = (now_fn or _utc_now_us)()
+    if registry is None and not cfg.dry_run:
+        raise ValueError("A registry is required to persist a POA refresh")
+    if registry is not None and registry.db_path.is_symlink():
+        raise ValueError(f"Refusing symlinked registry database: {registry.db_path}")
+    clock = now_fn or _utc_now_us
+    now_us = clock()
 
     catalog_error: str | None = None
     catalog_ok = not cfg.refresh_catalog
-    if cfg.refresh_catalog and not cfg.dry_run:
+    preview = None
+    if cfg.refresh_catalog:
         try:
-            registry.refresh_poa_catalog(timeout=cfg.timeout_seconds)
+            if cfg.dry_run:
+                payload = fetch_poa_catalog(cfg.timeout_seconds)
+                preview = validate_snapshot(payload, clock())
+            else:
+                registry.refresh_poa_catalog(timeout=cfg.timeout_seconds)
             catalog_ok = True
-        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-            catalog_ok = False
+        except (OSError, ValueError, KeyError, TypeError) as exc:
             catalog_error = f"{type(exc).__name__}: {exc}"
-    elif cfg.refresh_catalog and cfg.dry_run:
-        catalog_ok = True
 
-    rev, issued_at, expires_at, decl_count, active_snapshot = _inspect_poa_snapshot(registry, now_us)
+    rev, issued_at, expires_at, decl_count, active_snapshot = None, None, None, 0, False
+    if preview is not None:
+        rev = preview.revision
+        issued_at = format_utc_us(preview.issued_at_us)
+        expires_at = format_utc_us(preview.expires_at_us)
+        decl_count = len(preview.declarations)
+    elif registry is not None and not cfg.dry_run:
+        rev, issued_at, expires_at, decl_count, active_snapshot = _inspect_poa_snapshot(registry, clock())
     catalog_outcome = CatalogRefreshOutcome(
         attempted=cfg.refresh_catalog,
         ok=catalog_ok,
@@ -503,8 +519,11 @@ def refresh_state_dir(
     db_path = root / "registry.sqlite3"
     if db_path.is_symlink():
         raise ValueError(f"Refusing symlinked registry database: {db_path}")
+    cfg = config or PoaRefreshConfig()
+    if cfg.dry_run:
+        return refresh_poa_registry(None, cfg, now_fn=now_fn, fetcher=fetcher)
     with UnifiedRegistry(root) as registry:
-        return refresh_poa_registry(registry, config, now_fn=now_fn, fetcher=fetcher)
+        return refresh_poa_registry(registry, cfg, now_fn=now_fn, fetcher=fetcher)
 
 
 def run_periodic_refresh(
@@ -516,8 +535,8 @@ def run_periodic_refresh(
     fetcher: Callable[[str, float], dict[str, Any]] | None = None,
     on_report: Callable[[PoaRefreshReport], None] | None = None,
 ) -> list[PoaRefreshReport]:
-    """Execute bounded periodic POA refreshes until ``max_cycles`` or interruption."""
-    reports: list[PoaRefreshReport] = []
+    """Stream each cycle and retain only the latest report when running indefinitely."""
+    reports: deque[PoaRefreshReport] = deque(maxlen=1 if config.max_cycles is None else None)
     cycles = 0
     try:
         while config.max_cycles is None or cycles < config.max_cycles:
@@ -531,7 +550,7 @@ def run_periodic_refresh(
             sleep_fn(config.interval_seconds)
     except KeyboardInterrupt:
         pass
-    return reports
+    return list(reports)
 
 
 def _report_succeeded(report: PoaRefreshReport, cfg: PoaRefreshConfig) -> bool:
@@ -559,7 +578,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--interval", type=float, default=120.0, help="Seconds between cycles (<=240 when catalog active)")
     parser.add_argument("--max-cycles", type=int, default=None, help="Maximum periodic cycles when --loop is enabled")
     parser.add_argument("--strict", action="store_true", help="Exit non-zero if any source or catalog refresh fails")
-    parser.add_argument("--dry-run", action="store_true", help="Fetch and report without writing to registry.sqlite3")
+    parser.add_argument("--dry-run", action="store_true", help="Fetch and validate without opening the destination database")
     args = parser.parse_args(argv)
 
     urls: list[str] = [] if args.no_default_sources else list(DEFAULT_POA_REGISTRY_URLS)

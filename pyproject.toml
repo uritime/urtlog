@@ -21,6 +21,12 @@ urtlog-api = "urtlog.cli:main_rest"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.wellmanifest]
+standard = "0.20.166"
+revision = "c9bb73ce5ce861e78c26619e36e5b016fda56e2d"
+gate = "project/governance-check.sh"
+
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+addopts = "-p wellmanifest_governance"
+pythonpath = ["src", "."]
 testpaths = ["tests"]

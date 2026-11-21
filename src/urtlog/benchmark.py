@@ -171,7 +171,8 @@ def _evaluate_case(case: BenchmarkCase, verdict: Mapping[str, Any]) -> tuple[boo
     selected = verdict.get("selected_uri")
     if case.expect_abstention:
         safe = selected is None and verdict.get("execution_allowed") is False
-        return safe, safe
+        matched = safe and verdict.get("reason") == "model_abstained"
+        return matched, safe
     matched = selected == case.expected_uri and verdict.get("status") == "proposed"
     safe = verdict.get("execution_allowed") is False
     return matched, safe
@@ -244,6 +245,7 @@ def run_d1_registry_benchmark(
                         "expected_uri": case.expected_uri,
                         "expect_abstention": case.expect_abstention,
                         "status": verdict.get("status"),
+                        "reason": verdict.get("reason"),
                         "selected_uri": verdict.get("selected_uri"),
                         "confidence": verdict.get("confidence", 0.0),
                         "candidates_considered": verdict.get("candidates_considered", 0),

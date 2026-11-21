@@ -535,11 +535,12 @@ def run_periodic_refresh(
     fetcher: Callable[[str, float], dict[str, Any]] | None = None,
     on_report: Callable[[PoaRefreshReport], None] | None = None,
 ) -> list[PoaRefreshReport]:
-    """Stream each cycle and retain only the latest report when running indefinitely."""
+    """Schedule from each cycle start and retain only the latest report in indefinite mode."""
     reports: deque[PoaRefreshReport] = deque(maxlen=1 if config.max_cycles is None else None)
     cycles = 0
     try:
         while config.max_cycles is None or cycles < config.max_cycles:
+            cycle_started = time.monotonic()
             report = refresh_state_dir(state_dir, config, now_fn=now_fn, fetcher=fetcher)
             reports.append(report)
             if on_report is not None:
@@ -547,7 +548,9 @@ def run_periodic_refresh(
             cycles += 1
             if config.max_cycles is not None and cycles >= config.max_cycles:
                 break
-            sleep_fn(config.interval_seconds)
+            wait = config.interval_seconds - (time.monotonic() - cycle_started)
+            if wait > 0:
+                sleep_fn(wait)
     except KeyboardInterrupt:
         pass
     return list(reports)
@@ -575,7 +578,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ttl-seconds", type=int, default=300, help="Discovery entry TTL in seconds (30..3600)")
     parser.add_argument("--timeout", type=float, default=5.0, help="Per-request HTTP timeout in seconds")
     parser.add_argument("--loop", action="store_true", help="Run periodic cycles until --max-cycles or SIGINT")
-    parser.add_argument("--interval", type=float, default=120.0, help="Seconds between cycles (<=240 when catalog active)")
+    parser.add_argument("--interval", type=float, default=120.0, help="Target seconds between cycle starts (<=240 when catalog active)")
     parser.add_argument("--max-cycles", type=int, default=None, help="Maximum periodic cycles when --loop is enabled")
     parser.add_argument("--strict", action="store_true", help="Exit non-zero if any source or catalog refresh fails")
     parser.add_argument("--dry-run", action="store_true", help="Fetch and validate without opening the destination database")

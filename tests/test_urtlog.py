@@ -718,6 +718,61 @@ def _decl(uri, *, effects=("read",), aliases=()):
     }
 
 
+def test_dockuri_advisory_permissions_do_not_create_an_execution_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uri = "proc://heyasa/backlog/observe/v1"
+    legacy_uri = "proc://heyasa/backlog/legacy/v1"
+    entrypoint = tmp_path / "observe.py"
+    entrypoint.write_text("raise RuntimeError('advisory entry was executed')\n", encoding="utf-8")
+    binding = {"entry": entrypoint.name, "effects": ["read"]}
+    manifest = tmp_path / "dockuri.json"
+    manifest.write_text(json.dumps({"operations": [
+        {**binding, "uri": uri, "advisory_permissions": ["assistant"]},
+        {**binding, "uri": legacy_uri},
+    ]}), encoding="utf-8")
+    catalog = PolyglotUriCatalog()
+    assert catalog.load_dockuri_registry(manifest) == 2
+
+    now = parse_utc_us("2026-11-21T17:00:00Z")
+    monkeypatch.setattr(registry_module, "_utc_now_us", lambda: now)
+    payload = _catalog_payload(_decl(uri), _decl(legacy_uri), issued_us=now)
+    monkeypatch.setattr(registry_module, "fetch_poa_catalog", lambda _: payload)
+
+    with UrtClient(tmp_path / "state") as client:
+        client.registry.refresh_poa_catalog()
+        assert [row["address"] for row in client.registry.decision_candidates(HEYASA, catalog)] == [uri]
+        assert client.registry.decision_candidates(AccessContext(principal="unbound"), catalog) == []
+        legacy_operator = AccessContext(principal="operator", roles=frozenset({"dockuri:call"}))
+        assert [row["address"] for row in client.registry.decision_candidates(legacy_operator, catalog)] == [
+            legacy_uri
+        ]
+
+        assert catalog.resolve(legacy_uri, strict=True).entrypoint == entrypoint
+        with pytest.raises(KeyError):
+            catalog.resolve(uri + "?queue=heyasa")
+        plan = parse_dsl_line(
+            f"PLAN URT(at={format_utc_us(now)}) URI({uri}) URN_IN(none) URN_OUT(none) STATUS(planned)",
+            actor=ADMIN.principal,
+            owner_principal=ADMIN.principal,
+        )
+        assert client.store.append(plan)
+        outcome = UrtExecutor(client.store, client.vault, catalog).run_due(ADMIN, now_us=now)
+        assert outcome["executed"] == []
+        assert [failure["reason"] for failure in outcome["failed"]] == ["unregistered_capability"]
+
+
+@pytest.mark.parametrize("permissions", [None, [], "assistant", [""], [" assistant"], [False]])
+def test_dockuri_rejects_malformed_advisory_permissions(tmp_path: Path, permissions) -> None:
+    manifest = tmp_path / "dockuri.json"
+    manifest.write_text(json.dumps({"operations": [{
+        "uri": "proc://heyasa/backlog/observe/v1",
+        "advisory_permissions": permissions,
+    }]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="advisory_permissions"):
+        PolyglotUriCatalog().load_dockuri_registry(manifest)
+
+
 def test_v3_unified_registry_d1_advisor_rest_mcp_and_sdk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify UnifiedRegistry (URI/URL/URN), Liquid D1 advisor, loopback REST API, wellmanifest/mcp, and SDK."""
     import threading

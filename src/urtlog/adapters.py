@@ -359,6 +359,7 @@ class ResolvedCapability:
     handler: Callable[[dict[str, Any], dict[str, bytes]], Any] | None = None
     version: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    advisory_permissions: tuple[str, ...] | None = None
 
 
 def _normalize_effects(raw: Any) -> tuple[str, ...]:
@@ -485,7 +486,11 @@ class PolyglotUriCatalog:
         return registered
 
     def load_dockuri_registry(self, registry_path: Path | str) -> int:
-        """Load `dockuri` procedure descriptors from JSON (`operations` list) or SQLite (`operations`/`procedures`)."""
+        """Load trusted Dockuri descriptors from JSON or SQLite.
+
+        A JSON descriptor with a nonempty `advisory_permissions` list creates
+        an advisory-only binding that cannot resolve for execution.
+        """
         path = Path(registry_path).resolve()
         operations: list[dict[str, Any]] = []
         if path.suffix in {".sqlite", ".sqlite3", ".db"}:
@@ -522,6 +527,14 @@ class PolyglotUriCatalog:
             if lang not in {"python", "node", "rust", "shell", "service"}:
                 lang = "python"
             effects = _normalize_effects(op.get("effects"))
+            advisory_permissions = None
+            if "advisory_permissions" in op:
+                memberships = op["advisory_permissions"]
+                if not isinstance(memberships, list) or not memberships or not all(
+                    isinstance(name, str) and name and name == name.strip() for name in memberships
+                ):
+                    raise ValueError("Dockuri advisory_permissions must be a nonempty list of membership names")
+                advisory_permissions = tuple(memberships)
             self.register(
                 ResolvedCapability(
                     uri=uri,
@@ -533,6 +546,7 @@ class PolyglotUriCatalog:
                     entrypoint=entrypoint,
                     version=str(op.get("version") or "") or None,
                     metadata={"status": op.get("status", "declared")},
+                    advisory_permissions=advisory_permissions,
                 )
             )
             registered += 1
@@ -594,10 +608,11 @@ class PolyglotUriCatalog:
 
     def resolve(self, uri_or_urn: str, *, strict: bool = False) -> ResolvedCapability:
         base = uri_or_urn.split("?", 1)[0]
-        if uri_or_urn in self._entries:
-            return self._entries[uri_or_urn]
-        if base in self._entries:
-            return self._entries[base]
+        capability = self._entries.get(uri_or_urn) or self._entries.get(base)
+        if capability is not None:
+            if capability.advisory_permissions is not None:
+                raise KeyError(f"advisory-only URI/URN capability: {uri_or_urn}")
+            return capability
         if strict:
             raise KeyError(f"unregistered URI/URN capability (strict): {uri_or_urn}")
         if base.startswith("urn:paxlet:"):

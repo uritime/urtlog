@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sqlite3
 import threading
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -339,7 +340,9 @@ def test_discovery_import_never_populates_poa_current(tmp_path: Path) -> None:
         srv.server_close()
 
 
-def test_bounded_loop_and_cli_entrypoint(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_bounded_loop_and_cli_entrypoint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     box = {
         "status": 200,
         "payload": {
@@ -357,6 +360,7 @@ def test_bounded_loop_and_cli_entrypoint(tmp_path: Path, capsys: pytest.CaptureF
     }
     srv, url = _serve_dynamic_registry(box)
     sleeps: list[float] = []
+    monkeypatch.setattr(poa_refresh, "time", SimpleNamespace(monotonic=lambda: 0.0))
     try:
         cfg = PoaRefreshConfig(refresh_catalog=False, source_urls=(url,), interval_seconds=5.0, max_cycles=2)
         reports = run_periodic_refresh(tmp_path, cfg, sleep_fn=sleeps.append)
@@ -473,3 +477,52 @@ def test_indefinite_refresh_retains_only_latest_report(tmp_path: Path, monkeypat
     )
     assert streamed == runs
     assert retained == [runs[-1]]
+
+
+
+@pytest.mark.parametrize(
+    ("interval", "source_timeout", "second_start", "waits"),
+    [(240, 60, 240, [120]), (60, 40, 80, [])],
+)
+def test_periodic_refresh_measures_interval_between_cycle_starts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interval: float,
+    source_timeout: float,
+    second_start: float,
+    waits: list[float],
+) -> None:
+    epoch = parse_utc_us("2026-11-21T18:00:00Z")
+    elapsed = 0.0
+    starts: list[float] = []
+    sleeps: list[float] = []
+    declaration = _catalog_decl("proc://heyasa/backlog/observe/v1")
+
+    def clock_us() -> int:
+        return epoch + round(elapsed * 1_000_000)
+
+    def fetch_catalog(_timeout: float) -> dict[str, Any]:
+        starts.append(elapsed)
+        return _catalog_payload(declaration, issued_us=clock_us())
+
+    def slow_discovery(_url: str, timeout: float) -> dict[str, Any]:
+        nonlocal elapsed
+        elapsed += timeout
+        raise TimeoutError("simulated discovery deadline")
+
+    def sleep(seconds: float) -> None:
+        nonlocal elapsed
+        sleeps.append(seconds)
+        elapsed += seconds
+
+    monkeypatch.setattr(poa_refresh, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(registry_module, "_utc_now_us", clock_us)
+    monkeypatch.setattr(registry_module, "fetch_poa_catalog", fetch_catalog)
+    config = PoaRefreshConfig(interval_seconds=interval, timeout_seconds=source_timeout, max_cycles=2)
+    reports = run_periodic_refresh(
+        tmp_path, config, sleep_fn=sleep, now_fn=clock_us, fetcher=slow_discovery
+    )
+
+    assert len(reports) == 2 and all(report.catalog.active_snapshot for report in reports)
+    assert starts == [0, second_start]
+    assert sleeps == waits

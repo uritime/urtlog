@@ -30,6 +30,23 @@ def _ctx_from_args(args: argparse.Namespace) -> AccessContext:
     return AccessContext(principal=args.principal, roles=roles, groups=groups, max_sensitivity=args.clearance)
 
 
+def _advisory_catalog(args: argparse.Namespace) -> PolyglotUriCatalog:
+    catalog = PolyglotUriCatalog()
+    for path in args.dockuri_registry:
+        catalog.load_dockuri_registry(path)
+    return catalog
+
+
+def _advisory_effects(args: argparse.Namespace) -> frozenset[str]:
+    return frozenset(effect.strip() for effect in args.advisory_effects.split(",") if effect.strip())
+
+
+def _add_advisory_catalog_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--refresh-poa-catalog", action="store_true", help="Refresh the trusted local POA snapshot")
+    parser.add_argument("--dockuri-registry", type=Path, action="append", default=[], help="Load operator-trusted local bindings")
+    parser.add_argument("--advisory-effects", default="pure,read", help="Comma-separated permitted read-only advisory effects")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="urtlog", description="URT/URI/URN temporal event DB & DSL CLI")
     parser.add_argument("--state", type=Path, default=Path(".urtlog"))
@@ -109,6 +126,7 @@ def main(argv: list[str] | None = None) -> int:
     p_reg.add_argument("--system")
     p_reg.add_argument("--query")
     p_reg.add_argument("--import-poa-url")
+    p_reg.add_argument("--refresh-poa-catalog", action="store_true")
     p_reg.add_argument("--limit", type=int, default=32)
 
     p_dec = sub.add_parser("decide-d1", help="Invoke local Liquid AI D1 (d1:3b/d1-ultra) over live URTLog + Registry")
@@ -119,12 +137,15 @@ def main(argv: list[str] | None = None) -> int:
     p_dec.add_argument("--repo")
     p_dec.add_argument("--op-prefix")
     p_dec.add_argument("--import-poa-url")
+    _add_advisory_catalog_options(p_dec)
 
     p_rest = sub.add_parser("serve-rest", help="Serve loopback REST API (/v1/poa/registry, /v1/logic-tree, /v1/decide)")
+    _add_advisory_catalog_options(p_rest)
     p_rest.add_argument("--host", default="127.0.0.1")
     p_rest.add_argument("--port", type=int, default=18799)
 
-    sub.add_parser("serve-mcp", help="Serve JSON-RPC 2.0 MCP over stdio (wellmanifest/mcp compatible)")
+    p_mcp = sub.add_parser("serve-mcp", help="Serve JSON-RPC 2.0 MCP over stdio (wellmanifest/mcp compatible)")
+    _add_advisory_catalog_options(p_mcp)
 
     args = parser.parse_args(argv)
     ctx = _ctx_from_args(args)
@@ -226,6 +247,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if report.get("ok") else 1
         if args.cmd == "registry-search":
             with UnifiedRegistry(args.state, policy=store.policy) as reg:
+                if args.refresh_poa_catalog:
+                    reg.refresh_poa_catalog()
                 if args.import_poa_url:
                     reg.import_poa_registry_url(args.import_poa_url)
                 reg.sync_from_store_and_vault(store, UrnVault(args.state / "vault", policy=store.policy))
@@ -237,13 +260,24 @@ def main(argv: list[str] | None = None) -> int:
                 if args.import_poa_url:
                     reg.import_poa_registry_url(args.import_poa_url)
                 reg.sync_from_store_and_vault(store, UrnVault(args.state / "vault", policy=store.policy))
-                advisor = UrtDecisionAdvisor(store, reg, model=args.model, transport=args.transport, base_url=args.base_url)
+                if args.refresh_poa_catalog:
+                    reg.refresh_poa_catalog()
+                advisor = UrtDecisionAdvisor(
+                    store, reg, catalog=_advisory_catalog(args), allowed_effects=_advisory_effects(args),
+                    model=args.model,
+                    transport=args.transport, base_url=args.base_url,
+                )
                 res = advisor.decide_next_operation(ctx, args.goal, repository=args.repo, op_prefix=args.op_prefix)
                 print(json.dumps(res, indent=2, ensure_ascii=False))
                 return 0
         if args.cmd == "serve-rest":
             with UnifiedRegistry(args.state, policy=store.policy) as reg:
-                facade = UrtServiceFacade(store, UrnVault(args.state / "vault", policy=store.policy), reg)
+                if args.refresh_poa_catalog:
+                    reg.refresh_poa_catalog()
+                facade = UrtServiceFacade(
+                    store, UrnVault(args.state / "vault", policy=store.policy), reg, _advisory_catalog(args),
+                    advisory_effects=_advisory_effects(args),
+                )
                 srv = build_rest_server(facade, host=args.host, port=args.port, default_ctx=ctx)
                 try:
                     srv.serve_forever()
@@ -254,7 +288,12 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
         if args.cmd == "serve-mcp":
             with UnifiedRegistry(args.state, policy=store.policy) as reg:
-                facade = UrtServiceFacade(store, UrnVault(args.state / "vault", policy=store.policy), reg)
+                if args.refresh_poa_catalog:
+                    reg.refresh_poa_catalog()
+                facade = UrtServiceFacade(
+                    store, UrnVault(args.state / "vault", policy=store.policy), reg, _advisory_catalog(args),
+                    advisory_effects=_advisory_effects(args),
+                )
                 UrtMcpServer(facade, ctx).serve_stdio()
                 return 0
     return 1

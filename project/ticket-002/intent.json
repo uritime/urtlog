@@ -1,0 +1,86 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-002",
+  "summary": "Qualify URTLog decisions from a trusted process catalog",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-002/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/adapters.py",
+    "src/urtlog/cli.py",
+    "src/urtlog/decision.py",
+    "src/urtlog/poa_catalog.py",
+    "src/urtlog/registry.py",
+    "src/urtlog/server.py",
+    "tests/test_urtlog.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "c4e03f2b5485dabf009c226a7b94e0ebfe087f3b",
+    "outcome": "Keep historical URI observations searchable and qualify advisory URI candidates only from a current verified POA catalog and an independently admitted local binding.",
+    "complexity": "M",
+    "estimatedMinutes": 45,
+    "budgets": {
+      "maxImplementationFiles": 7,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 2,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "nonGoals": [
+      "Change the execution verifier, allow model dispatch, or perform a live deployment."
+    ],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Store the fixed loopback publisher snapshot separately from observations and recheck its revision, expiry, local bindings, effect bounds and caller policy after model selection.",
+      "components": [
+        {
+          "name": "urtlog-advisory-registry",
+          "paths": [
+            "src/urtlog/adapters.py",
+            "src/urtlog/cli.py",
+            "src/urtlog/decision.py",
+            "src/urtlog/poa_catalog.py",
+            "src/urtlog/registry.py",
+            "src/urtlog/server.py",
+            "tests/test_urtlog.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "Add explicit CLI catalog refresh and bound runtime options.",
+        "Expose provenance on a valid advisory selection."
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the code change. Historical observations and the existing data schema remain readable."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "wellman run --root . -- python -m pytest -q"
+        ],
+        "evidence": "Test fixed source, valid snapshots, forged historical entries, effects, ambiguity, ACL, expiry, retired revisions, and revocation while the model responds."
+      }
+    ]
+  }
+}

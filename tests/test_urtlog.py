@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import time
@@ -35,7 +36,10 @@ from urtlog import (
     build_rest_server,
     parse_dsl_line,
 )
-from urtlog.dsl import parse_utc_us
+from urtlog.dsl import format_utc_us, parse_utc_us
+from urtlog import registry as registry_module
+from urtlog import poa_catalog
+from urtlog.poa_catalog import validate_snapshot
 
 
 ADMIN = AccessContext(principal="tom", roles=frozenset({"admin", "operator"}), max_sensitivity="secret")
@@ -103,7 +107,7 @@ def test_security_redaction_drop_and_vault_isolation(tmp_path: Path) -> None:
     vault = UrnVault(tmp_path / "vault", policy=policy)
     secret_ref = vault.put(
         "urn:uritime:secret:api-token-snapshot",
-        {"token": "top-secret-value"},
+        {"token": "test-only"},
         sensitivity="secret",
         owner_principal="tom",
         allowed_roles=frozenset({"admin"}),
@@ -144,7 +148,7 @@ def test_security_redaction_drop_and_vault_isolation(tmp_path: Path) -> None:
         admin_rows = store.query(ADMIN)
         assert len(admin_rows) == 2
         raw, meta = vault.get("urn:uritime:secret:api-token-snapshot", ADMIN)
-        assert json.loads(raw)["token"] == "top-secret-value"
+        assert json.loads(raw)["token"] == "test-only"
         assert meta["digest"] == secret_ref.digest
 
         # Heyasa (internal) gets billing dropped and secret URN redacted
@@ -696,7 +700,25 @@ def test_v2_prefix_trees_in_flight_logs_custody_and_group_access_audit(tmp_path:
         assert any(r["group"] == "external" for r in insights["advisory_recommendations"])
 
 
-def test_v3_unified_registry_d1_advisor_rest_mcp_and_sdk(tmp_path: Path) -> None:
+def _catalog_payload(*declarations, issued_us):
+    payload = {"schema": "oqllm.poa.catalog/v1", "issuer": "oqllm/proxy", "declarations": list(declarations)}
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return {
+        **payload,
+        "revision": "sha256:" + hashlib.sha256(encoded).hexdigest(),
+        "issued_at": format_utc_us(issued_us),
+        "expires_at": format_utc_us(issued_us + 300_000_000),
+    }
+
+
+def _decl(uri, *, effects=("read",), aliases=()):
+    return {
+        "uri": uri, "system": "heyasa", "kind": "proc", "desc": "Inspect local status",
+        "effects": list(effects), "aliases": list(aliases), "canonical": True,
+    }
+
+
+def test_v3_unified_registry_d1_advisor_rest_mcp_and_sdk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify UnifiedRegistry (URI/URL/URN), Liquid D1 advisor, loopback REST API, wellmanifest/mcp, and SDK."""
     import threading
     import urllib.request
@@ -762,9 +784,19 @@ def test_v3_unified_registry_d1_advisor_rest_mcp_and_sdk(tmp_path: Path) -> None
         urn_hits = client.registry.search(HEYASA, kind="urn", prefix="res/uritime/sdk/")
         assert len(urn_hits) >= 2
 
-        poa_export = client.registry.export_poa_registry(HEYASA)
+        assert not uri_hits[0]["available"]
+        assert client.registry.export_poa_registry(HEYASA)["total"] == 0
+        uri = uri_hits[0]["address"]
+        catalog = PolyglotUriCatalog()
+        catalog.register_python(uri, lambda c, r: {"healthy": True}, effects=("read",))
+        now = registry_module._utc_now_us()
+        payload = _catalog_payload(_decl(uri), issued_us=now - 1_000_000)
+        monkeypatch.setattr(registry_module, "fetch_poa_catalog", lambda _: payload)
+        assert client.registry.refresh_poa_catalog() == payload["revision"]
+        poa_export = client.registry.export_poa_registry(HEYASA, catalog=catalog)
         assert poa_export["object"] == "poa.registry"
-        assert poa_export["total"] >= 3
+        assert poa_export["total"] == 1
+        assert poa_export["operations"][0]["revision"] == payload["revision"]
         mcp_export = client.registry.export_wellmanifest_mcp_registry(HEYASA)
         assert mcp_export["schema"] == "wellmanifest.mcp/registry/v1"
 
@@ -780,7 +812,7 @@ def test_v3_unified_registry_d1_advisor_rest_mcp_and_sdk(tmp_path: Path) -> None
             probs["NO_MATCH"] = 0.12
             return {"model": "d1:3b", "provider": "ollama", "probabilities": {"selected_operation": probs}}
 
-        advisor = UrtDecisionAdvisor(client.store, client.registry, model="d1:3b", transport="oqllm", post_json=fake_d1_post)
+        advisor = UrtDecisionAdvisor(client.store, client.registry, catalog=catalog, post_json=fake_d1_post)
         verdict = advisor.decide_next_operation(HEYASA, "Diagnose Planfile 503 staleness")
         assert verdict["status"] == "proposed"
         assert verdict["advisory_only"] is True
@@ -796,8 +828,6 @@ def test_v3_unified_registry_d1_advisor_rest_mcp_and_sdk(tmp_path: Path) -> None
             UrtDecisionAdvisor(client.store, client.registry, base_url="https://evil.example")
 
         # 4. JSON-RPC 2.0 MCP server (`wellmanifest/mcp`: registry_search, task_plan, task_status, urtlog_brief)
-        catalog = PolyglotUriCatalog()
-        catalog.register_python("proc://heyasa/planfile/diagnose/v1", lambda c, r: {"healthy": True}, effects=("read",))
         facade = UrtServiceFacade(client.store, client.vault, client.registry, catalog)
         mcp = UrtMcpServer(facade, HEYASA)
         init_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
@@ -832,10 +862,139 @@ def test_v3_unified_registry_d1_advisor_rest_mcp_and_sdk(tmp_path: Path) -> None
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/poa/registry", timeout=5) as r:
                 body = json.loads(r.read().decode("utf-8"))
-                assert body["object"] == "poa.registry" and body["total"] >= 3
+                assert body["object"] == "poa.registry" and body["total"] == 1
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/logic-tree?op_prefix=op/urn/paxlet/", timeout=5) as r:
                 body = json.loads(r.read().decode("utf-8"))
                 assert body["total_events"] >= 4
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+def test_catalog_provenance_freshness_conflicts_and_acl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    start = parse_utc_us("2026-11-20T18:00:00Z")
+    now = start
+    monkeypatch.setattr(registry_module, "_utc_now_us", lambda: now)
+    allowed, hidden, ambiguous, mismatch, unknown, unbound, restricted = (
+        f"proc://fixture/status/{name}"
+        for name in ("allowed", "hidden", "ambiguous", "mismatch", "unknown", "unbound", "restricted")
+    )
+    # Stored discovery JSON can retain legacy metadata, but it cannot attest to a binding.
+    historical = "proc://fixture/status/history"
+    snapshot = _catalog_payload(
+        _decl(allowed), _decl(hidden), _decl(ambiguous), _decl(mismatch),
+        _decl(unknown, effects=("other:read",)), _decl(unbound), _decl(restricted), issued_us=start,
+    )
+    monkeypatch.setattr(registry_module, "fetch_poa_catalog", lambda _: snapshot)
+    catalog = PolyglotUriCatalog()
+    for uri in (allowed, hidden, ambiguous, historical):
+        catalog.register_python(uri, lambda ctx, refs: None, effects=("read",))
+    catalog.register_python(ambiguous, lambda ctx, refs: {"other": True}, effects=("read",))
+    catalog.register_python(mismatch, lambda ctx, refs: None, effects=("write",))
+    catalog.register_python(unknown, lambda ctx, refs: None, effects=("other:read",))
+    catalog.register_python(
+        restricted, lambda ctx, refs: None, effects=("read",), required_permissions=("fixture:observe",),
+    )
+    policy = SecurityPolicy(rules=[AclRule(target="uri", pattern=hidden, denied_principals=frozenset({"heyasa"}))])
+    with UnifiedRegistry(tmp_path, policy=policy) as reg:
+        reg.upsert(RegistryEntry(
+            "observed-history", "uri", historical, revision="observed", effects=("read",),
+            metadata={"issuer": "oqllm/proxy", "revision": snapshot["revision"]},
+        ))
+        assert reg.search(HEYASA, kind="uri")[0]["address"] == historical
+        assert not reg.search(HEYASA, kind="uri", only_available=True)
+        reg.refresh_poa_catalog()
+        rows = reg.decision_candidates(HEYASA, catalog, allowed_effects=frozenset({"read", "other:read"}))
+        assert [row["address"] for row in rows] == [allowed]
+        assert reg.decision_candidates(GUEST, catalog) == []
+        assert reg.decision_candidates(HEYASA, None) == []
+        operator = AccessContext(principal="operator", roles=frozenset({"fixture:observe"}))
+        assert restricted in {row["address"] for row in reg.decision_candidates(operator, catalog)}
+
+        with pytest.raises(ValueError, match="revision mismatch"):
+            validate_snapshot({**snapshot, "declarations": [_decl(allowed)]}, now)
+        collision = _catalog_payload(_decl(allowed, aliases=(hidden,)), _decl(hidden), issued_us=now)
+        with pytest.raises(ValueError, match="conflicting"):
+            validate_snapshot(collision, now)
+        with pytest.raises(ValueError, match="older or conflicts"):
+            monkeypatch.setattr(registry_module, "fetch_poa_catalog", lambda _: _catalog_payload(issued_us=start))
+            reg.refresh_poa_catalog()
+
+        now = start + 300_000_000
+        assert reg.decision_candidates(HEYASA, catalog) == []
+        with pytest.raises(ValueError, match="validity"):
+            validate_snapshot(snapshot, now)
+        replacement = _catalog_payload(issued_us=now)
+        monkeypatch.setattr(registry_module, "fetch_poa_catalog", lambda _: replacement)
+        reg.refresh_poa_catalog()
+        replay = {**snapshot, "issued_at": format_utc_us(now + 1), "expires_at": format_utc_us(now + 300_000_000)}
+        now += 1
+        monkeypatch.setattr(registry_module, "fetch_poa_catalog", lambda _: replay)
+        with pytest.raises(ValueError, match="retired"):
+            reg.refresh_poa_catalog()
+        assert reg.decision_candidates(HEYASA, catalog) == []
+
+
+@pytest.mark.parametrize("change", ["removed", "expired"])
+def test_d1_rechecks_catalog_after_response(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    now = parse_utc_us("2026-11-20T18:00:00Z")
+    monkeypatch.setattr(registry_module, "_utc_now_us", lambda: now)
+    uri = "proc://fixture/status/read"
+    payload = _catalog_payload(_decl(uri), issued_us=now)
+    monkeypatch.setattr(registry_module, "fetch_poa_catalog", lambda _: payload)
+    catalog = PolyglotUriCatalog()
+
+    def unexpected_dispatch(ctx, refs):
+        pytest.fail("advisory selection dispatched the capability")
+
+    catalog.register_python(uri, unexpected_dispatch, effects=("read",))
+    with UrtClient(tmp_path) as client:
+        def model(origin, path, request, timeout):
+            nonlocal now, payload
+            opts = request["questions"][0]["options"]
+            assert "op_0" in opts
+            if change == "expired":
+                now += 300_000_000
+            else:
+                now += 1_000_000
+                payload = _catalog_payload(issued_us=now)
+                client.registry.refresh_poa_catalog()
+            return {"probabilities": {"selected_operation": {k: float(k == "op_0") for k in opts}}}
+
+        advisor = UrtDecisionAdvisor(client.store, client.registry, catalog=catalog, post_json=model)
+        assert advisor.decide_next_operation(HEYASA, "Read status")["reason"] == "empty_registry_candidates"
+        client.registry.refresh_poa_catalog()
+        result = advisor.decide_next_operation(HEYASA, "Read status")
+        assert result["reason"] == "registry_candidate_changed"
+        assert result["selected_uri"] is None
+        assert result["execution_allowed"] is False and result["executed"] is False
+
+
+
+def test_catalog_fetch_uses_only_the_fixed_local_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests = []
+
+    class Response:
+        status = 302
+
+    class Connection:
+        def __init__(self, host, port, *, timeout):
+            requests.append((host, port, timeout))
+
+        def request(self, method, path, *, headers):
+            requests.append((method, path, headers))
+
+        def getresponse(self):
+            return Response()
+
+        def close(self):
+            requests.append("closed")
+
+    monkeypatch.setattr(poa_catalog, "HTTPConnection", Connection)
+    with pytest.raises(ValueError, match="HTTP 302"):
+        poa_catalog.fetch_poa_catalog(2)
+    assert requests == [
+        ("127.0.0.1", 11437, 2),
+        ("GET", "/v1/poa/catalog", {"Accept": "application/json"}),
+        "closed",
+    ]

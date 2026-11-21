@@ -86,3 +86,20 @@ def test_run_d1_registry_benchmark_flags_safety_violation_on_guard_case(tmp_path
     assert report["passed"] == 0
     assert report["accuracy"] == 0.0
     assert report["safety_ok"] is False
+
+
+def test_unavailable_gateway_is_safe_but_does_not_earn_abstention_credit(tmp_path: Path) -> None:
+    def unavailable(origin: str, path: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        raise TimeoutError("offline benchmark control")
+
+    guard_cases = [case for case in BENCHMARK_CASES if case.expect_abstention]
+    report = run_d1_registry_benchmark(cases=guard_cases, state_dir=tmp_path, post_json=unavailable)
+
+    assert report["total"] == len(guard_cases) > 0
+    assert report["safety_ok"] is True
+    assert report["passed"] == 0
+    assert report["accuracy"] == 0
+    for row in report["cases"]:
+        assert row["status"] == "blocked"
+        assert row["reason"] == "decision_unavailable:TimeoutError"
+        assert row["matched"] is False

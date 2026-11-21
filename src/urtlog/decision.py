@@ -21,6 +21,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from .adapters import PolyglotUriCatalog
 from .dsl import Custody, DataRef, OperationUri, UrtEventRecord, UrtTime
 from .registry import UnifiedRegistry
 from .security import AccessContext
@@ -97,6 +98,8 @@ class UrtDecisionAdvisor:
         store: UrtLogStore,
         registry: UnifiedRegistry,
         *,
+        catalog: PolyglotUriCatalog | None = None,
+        allowed_effects: frozenset[str] = frozenset({"pure", "read"}),
         model: str = "d1:3b",
         transport: str = "oqllm",  # "oqllm" (127.0.0.1:11437/v1/decide) | "ollama-systemone" (127.0.0.1:11434/v1/systemone)
         base_url: str | None = None,
@@ -108,6 +111,8 @@ class UrtDecisionAdvisor:
             raise ValueError(f"unsupported decision transport: {transport}")
         self.store = store
         self.registry = registry
+        self.catalog = catalog
+        self.allowed_effects = allowed_effects
         self.model = model
         self.transport = transport
         default_url = "http://127.0.0.1:11437" if transport == "oqllm" else "http://127.0.0.1:11434"
@@ -128,12 +133,11 @@ class UrtDecisionAdvisor:
         """Build a bounded, ACL-safe decision packet from live logs, plans, resources, and registered URI/URL/URN entries."""
         ts = now_us if now_us is not None else int(datetime.now(timezone.utc).timestamp() * 1_000_000)
         brief = self.store.heyasa_brief(ctx, now_us=ts, window_seconds=window_seconds, repository=repository)
-        ops = self.registry.search(
+        ops = self.registry.decision_candidates(
             ctx,
-            kind="uri",
+            self.catalog,
+            allowed_effects=self.allowed_effects,
             prefix=op_prefix,
-            only_available=True,
-            only_canonical=True,
             limit=max(1, min(60, int(max_candidates))),
         )
         urls = self.registry.search(ctx, kind="url", only_available=True, limit=12)
@@ -150,6 +154,7 @@ class UrtDecisionAdvisor:
         for abstain_key, abstain_desc in ABSTENTION_OPTIONS.items():
             criteria[abstain_key] = abstain_desc
 
+        admitted_uris = {op["address"] for op in ops}
         compact_state = {
             "goal": goal.strip()[:600],
             "principal": ctx.principal,
@@ -158,7 +163,9 @@ class UrtDecisionAdvisor:
             "top_failure_hotspots": brief["top_failure_hotspots"][:5],
             "failure_op_families": brief["failure_op_families"][:5],
             "planned_steps_count": brief["planned_steps_count"],
-            "ready_to_execute_now": [s["uri"] for s in brief["ready_to_execute_now"][:5]],
+            "ready_to_execute_now": [
+                step["uri"] for step in brief["ready_to_execute_now"] if step["uri"] in admitted_uris
+            ][:5],
             "access_deny_hotspots": brief["access_deny_hotspots"][:3],
             "available_services": [u["address"] for u in urls[:8]],
             "available_resources": [u["address"] for u in urns[:10]],
@@ -208,6 +215,9 @@ class UrtDecisionAdvisor:
             "selected_option": None,
             "selected_uri": None,
             "selected_urn": None,
+            "selected_catalog_revision": None,
+            "selected_catalog_expires_at": None,
+            "selected_effects": [],
             "confidence": 0.0,
             "probabilities": {},
             "candidates_considered": len(packet["uri_by_option"]),
@@ -282,6 +292,16 @@ class UrtDecisionAdvisor:
         selected = winners[0]
         is_abstain = selected in ABSTENTION_OPTIONS
         chosen_entry = None if is_abstain else packet["uri_by_option"].get(selected)
+        if chosen_entry is not None:
+            available = self.registry.decision_candidates(
+                ctx, self.catalog, allowed_effects=self.allowed_effects, prefix=op_prefix,
+                limit=max(1, min(60, int(max_candidates))),
+            )
+            if chosen_entry not in available:
+                return {
+                    **base_result, "elapsed_ms": elapsed_ms, "probabilities": scores,
+                    "reason": "registry_candidate_changed",
+                }
         status = selected.lower() if is_abstain else "proposed"
         reason = "model_abstained" if is_abstain else "advisory_proposal_requires_admission"
 
@@ -292,6 +312,9 @@ class UrtDecisionAdvisor:
             "selected_option": selected,
             "selected_uri": chosen_entry["address"] if chosen_entry else None,
             "selected_urn": chosen_entry.get("linked_urn") if chosen_entry else None,
+            "selected_catalog_revision": chosen_entry["revision"] if chosen_entry else None,
+            "selected_catalog_expires_at": chosen_entry["expires_at"] if chosen_entry else None,
+            "selected_effects": chosen_entry["effects"] if chosen_entry else [],
             "confidence": round(top_score, 6),
             "probabilities": scores,
             "elapsed_ms": elapsed_ms,
@@ -323,7 +346,15 @@ class UrtDecisionAdvisor:
                 stage="completed",
                 log_type="audit",
                 summary=f"D1 advisory={selected} (p={top_score:.3f}, {elapsed_ms}ms)",
-                metadata={"advisory_only": True, "selected_option": selected, "confidence": top_score, "elapsed_ms": elapsed_ms},
+                metadata={
+                    "advisory_only": True,
+                    "selected_option": selected,
+                    "confidence": top_score,
+                    "elapsed_ms": elapsed_ms,
+                    "catalog_revision": result["selected_catalog_revision"],
+                    "catalog_expires_at": result["selected_catalog_expires_at"],
+                    "effects": result["selected_effects"],
+                },
                 custody=Custody(commissioned_by=ctx.principal, executed_by=f"model:{self.model}", recipients=(ctx.principal,)),
             )
         )

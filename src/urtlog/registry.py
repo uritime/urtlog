@@ -7,6 +7,7 @@ Compatible with:
 """
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
@@ -17,7 +18,8 @@ from urllib.parse import urlsplit
 import urllib.request
 
 from .adapters import PolyglotUriCatalog
-from .dsl import OperationUri, format_utc_us, prefix_upper_bound, res_prefix_path
+from .dsl import OperationUri, format_utc_us, parse_utc_us, prefix_upper_bound, res_prefix_path
+from .poa_catalog import ADVISORY_EFFECTS, ISSUER, fetch_poa_catalog, validate_snapshot
 from .security import AccessContext, SecurityPolicy, UrnVault
 from .store import UrtLogStore
 
@@ -44,10 +46,26 @@ CREATE TABLE IF NOT EXISTS registry_entries (
     entry_json TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS poa_current (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    revision TEXT NOT NULL,
+    issued_us INTEGER NOT NULL,
+    expires_us INTEGER NOT NULL,
+    declarations_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS poa_retired (
+    revision TEXT PRIMARY KEY
+);
+
 CREATE INDEX IF NOT EXISTS idx_reg_kind_path ON registry_entries(kind, path_key);
 CREATE INDEX IF NOT EXISTS idx_reg_system_avail ON registry_entries(system, available, kind);
 CREATE INDEX IF NOT EXISTS idx_reg_path ON registry_entries(path_key);
 """
+
+
+def _utc_now_us() -> int:
+    return int(datetime.now(timezone.utc).timestamp() * 1_000_000)
 
 
 def url_prefix_path(url: str) -> str:
@@ -234,6 +252,83 @@ class UnifiedRegistry:
         self.upsert(entry)
         return entry
 
+    def refresh_poa_catalog(self, *, timeout: float = 5.0) -> str:
+        """Replace the trusted snapshot after validation of the fixed local publisher."""
+        snapshot = validate_snapshot(fetch_poa_catalog(timeout), _utc_now_us())
+        # A separate connection owns the full transaction even when REST threads
+        # share the discovery connection.
+        with closing(sqlite3.connect(self.db_path, timeout=10.0)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM poa_retired WHERE revision = ?", (snapshot.revision,)).fetchone():
+                raise ValueError("POA catalog revision was retired")
+            current = conn.execute("SELECT revision, issued_us, expires_us FROM poa_current").fetchone()
+            if current is not None:
+                revision, issued, expires = current
+                if snapshot.issued_at_us < issued or (
+                    snapshot.issued_at_us == issued
+                    and (snapshot.revision != revision or snapshot.expires_at_us != expires)
+                ):
+                    raise ValueError("POA catalog snapshot is older or conflicts with the current one")
+                if snapshot.revision != revision:
+                    conn.execute("INSERT INTO poa_retired VALUES (?)", (revision,))
+            conn.execute(
+                "INSERT OR REPLACE INTO poa_current VALUES (1, ?, ?, ?, ?)",
+                (snapshot.revision, snapshot.issued_at_us, snapshot.expires_at_us, json.dumps(snapshot.declarations)),
+            )
+        return snapshot.revision
+
+    def decision_candidates(
+        self,
+        ctx: AccessContext,
+        catalog: PolyglotUriCatalog | None,
+        *,
+        allowed_effects: frozenset[str] = frozenset({"pure", "read"}),
+        prefix: str | None = None,
+        limit: int = 64,
+    ) -> list[dict[str, Any]]:
+        """Return fresh declarations with an exact, permitted local binding."""
+        if catalog is None or limit <= 0:
+            return []
+        now = _utc_now_us()
+        snapshot = self.conn.execute(
+            "SELECT * FROM poa_current WHERE issued_us <= ? AND expires_us > ?", (now, now),
+        ).fetchone()
+        if snapshot is None:
+            return []
+        permitted = ADVISORY_EFFECTS & allowed_effects
+        out: list[dict[str, Any]] = []
+        for declaration in json.loads(snapshot["declarations_json"]):
+            uri = declaration["uri"]
+            path = OperationUri.parse(uri).op_path
+            if prefix and not path.startswith(prefix):
+                continue
+            effects = frozenset(declaration["effects"])
+            if not effects or not effects <= permitted:
+                continue
+            cap = catalog.advisory_binding(uri)
+            if (
+                cap is None or frozenset(cap.effects) != effects
+                or not set(cap.required_permissions) <= ctx.all_memberships
+                or cap.metadata.get("status") in ("disabled", "revoked", "unavailable")
+                or (cap.handler is None and (cap.entrypoint is None or not cap.entrypoint.is_file()))
+            ):
+                continue
+            if not self.policy.can_view_uri(uri, "internal", ctx, op_path=path)[0]:
+                continue
+            urn = declaration.get("urn")
+            if urn and not self.policy.can_view_urn(urn, "internal", ctx)[0]:
+                urn = None
+            out.append(RegistryEntry(
+                entry_id=f"{ISSUER}:{uri}",
+                kind="uri", address=uri, owner=ISSUER, system=declaration["system"],
+                description=declaration["desc"], effects=tuple(declaration["effects"]),
+                linked_urn=urn, revision=snapshot["revision"], expires_at=format_utc_us(snapshot["expires_us"]),
+                metadata={"kind": declaration["kind"], "binding_version": cap.version},
+            ).to_dict())
+            if len(out) >= limit:
+                break
+        return out
+
     def import_poa_registry(self, payload: dict[str, Any]) -> int:
         """Import live Heyasa/OQLLM `/v1/poa/registry` payload (`operations` list)."""
         ops = payload.get("operations") or payload.get("data") or ()
@@ -366,9 +461,9 @@ class UnifiedRegistry:
                     owner=str(row["repository"] or row["source"]),
                     system=str(row["source"]),
                     description=f"Observed {row['source']} operation ({row['cnt']} events)",
-                    effects=("read",),
-                    available=True,
-                    canonical=uri.startswith(("proc://", "task://", "subllm://", "urn:")),
+                    effects=(),
+                    available=False,
+                    canonical=False,
                     revision="observed",
                 )
             )
@@ -419,9 +514,9 @@ class UnifiedRegistry:
             clauses.append("system = ?")
             params.append(system)
         if only_available:
-            clauses.append("available = 1")
+            clauses.append("kind != 'uri' AND available = 1")
         if only_canonical:
-            clauses.append("canonical = 1")
+            clauses.append("kind != 'uri' AND canonical = 1")
         sql = "SELECT entry_json FROM registry_entries"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
@@ -429,9 +524,18 @@ class UnifiedRegistry:
         params.append(max(1, min(500, int(limit) * 3)))
 
         q_lower = text.strip().lower() if text else None
+        now = _utc_now_us()
         out: list[dict[str, Any]] = []
         for row in self.conn.execute(sql, params).fetchall():
             item = json.loads(row["entry_json"])
+            if item["kind"] == "uri":
+                item["available"] = item["canonical"] = False
+            if only_available and item.get("expires_at") is not None:
+                try:
+                    if parse_utc_us(item["expires_at"]) <= now:
+                        continue
+                except (ValueError, TypeError, AttributeError):
+                    continue
             if effect and effect.lower() not in [e.lower() for e in item.get("effects") or ()]:
                 continue
             if q_lower:
@@ -460,9 +564,12 @@ class UnifiedRegistry:
                 break
         return out
 
-    def export_poa_registry(self, ctx: AccessContext, *, limit: int = 64) -> dict[str, Any]:
+    def export_poa_registry(
+        self, ctx: AccessContext, *, catalog: PolyglotUriCatalog | None = None,
+        allowed_effects: frozenset[str] = frozenset({"pure", "read"}), limit: int = 64,
+    ) -> dict[str, Any]:
         """Export canonical URI operations in `/v1/poa/registry` format for Heyasa & Liquid AI D1."""
-        rows = self.search(ctx, kind="uri", only_available=True, only_canonical=True, limit=min(64, limit))
+        rows = self.decision_candidates(ctx, catalog, allowed_effects=allowed_effects, limit=min(64, limit))
         ops = [
             {
                 "id": r["entry_id"],
@@ -476,6 +583,8 @@ class UnifiedRegistry:
                 "aliases": r.get("aliases") or [],
                 "parameters": r.get("metadata", {}).get("parameters") or {},
                 "canonical": True,
+                "revision": r["revision"],
+                "expires_at": r["expires_at"],
             }
             for r in rows
             if r["address"].startswith(("proc://", "task://", "subllm://", "urn:"))

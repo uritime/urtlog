@@ -392,9 +392,19 @@ class PolyglotUriCatalog:
 
     def __init__(self) -> None:
         self._entries: dict[str, ResolvedCapability] = {}
+        self._conflicts: set[str] = set()
 
     def register(self, cap: ResolvedCapability) -> None:
+        previous = self._entries.get(cap.uri)
+        if previous is not None and previous != cap:
+            self._conflicts.add(cap.uri)
         self._entries[cap.uri] = cap
+
+    def advisory_binding(self, uri: str) -> ResolvedCapability | None:
+        """Return a single exact local binding for advisory qualification."""
+        if uri in self._conflicts:
+            return None
+        return self._entries.get(uri)
 
     def register_python(
         self,

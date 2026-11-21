@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import threading
 from typing import Any
 
@@ -397,3 +398,78 @@ def test_bounded_loop_and_cli_entrypoint(tmp_path: Path, capsys: pytest.CaptureF
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+
+@pytest.mark.parametrize("existing_state", [False, True])
+def test_catalog_dry_run_validates_without_mutating_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], existing_state: bool
+) -> None:
+    state = tmp_path / "state"
+    if existing_state:
+        state.mkdir()
+        db = state / "registry.sqlite3"
+        conn = sqlite3.connect(db)
+        try:
+            conn.execute("CREATE TABLE existing (value TEXT)")
+            conn.commit()
+        finally:
+            conn.close()
+    before = {path.name: path.read_bytes() for path in state.iterdir()} if state.exists() else None
+
+    now = parse_utc_us("2026-11-21T17:00:00Z")
+    payload = _catalog_payload(_catalog_decl("proc://heyasa/backlog/observe/v1"), issued_us=now)
+    calls = []
+    def fetch(timeout):
+        calls.append(timeout)
+        return payload
+
+    monkeypatch.setattr(poa_refresh, "_utc_now_us", lambda: now)
+    monkeypatch.setattr(poa_refresh, "fetch_poa_catalog", fetch)
+
+    assert poa_refresh_main(["--state", str(state), "--no-default-sources", "--dry-run"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    after = {path.name: path.read_bytes() for path in state.iterdir()} if state.exists() else None
+    assert after == before
+    assert calls == [5.0]
+    assert report["catalog"]["ok"] is True
+    assert report["catalog"]["revision"] == payload["revision"]
+    assert report["catalog"]["declarations"] == 1
+    assert report["catalog"]["active_snapshot"] is False
+
+
+@pytest.mark.parametrize("failure", ["outage", "invalid"])
+def test_catalog_dry_run_reports_publisher_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], failure: str
+) -> None:
+    def fetch(_timeout):
+        if failure == "outage":
+            raise OSError("publisher unavailable")
+        return {"schema": "invalid"}
+
+    state = tmp_path / "state"
+    monkeypatch.setattr(poa_refresh, "fetch_poa_catalog", fetch)
+    assert poa_refresh_main(["--state", str(state), "--no-default-sources", "--dry-run"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert not state.exists()
+    assert report["catalog"]["ok"] is False
+    assert report["catalog"]["error"] is not None
+
+
+def test_indefinite_refresh_retains_only_latest_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runs = list(range(64))
+    source = iter(runs)
+    streamed = []
+
+    def refresh(*_args, **_kwargs):
+        try:
+            return next(source)
+        except StopIteration:
+            raise KeyboardInterrupt from None
+
+    monkeypatch.setattr(poa_refresh, "refresh_state_dir", refresh)
+    retained = run_periodic_refresh(
+        tmp_path, PoaRefreshConfig(), sleep_fn=lambda _: None, on_report=streamed.append
+    )
+    assert streamed == runs
+    assert retained == [runs[-1]]

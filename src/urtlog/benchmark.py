@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import statistics
 import tempfile
 import time
@@ -14,6 +16,7 @@ from typing import Any
 from .decision import UrtDecisionAdvisor
 from .dsl import format_utc_us
 from .executor import PolyglotUriCatalog
+from .poa_catalog import validate_snapshot
 from . import registry as registry_module
 from .sdk import UrtClient
 from .security import AccessContext
@@ -178,6 +181,30 @@ def _evaluate_case(case: BenchmarkCase, verdict: Mapping[str, Any]) -> tuple[boo
     return matched, safe
 
 
+def _seed_isolated_benchmark_catalog(db_path: Path, payload: dict[str, Any]) -> str:
+    """Validate and write a benchmark catalog snapshot to `db_path` without mutating module globals."""
+    snapshot = validate_snapshot(payload, registry_module._utc_now_us())
+    with closing(sqlite3.connect(db_path, timeout=10.0)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM poa_retired WHERE revision = ?", (snapshot.revision,)).fetchone():
+            raise ValueError("POA catalog revision was retired")
+        current = conn.execute("SELECT revision, issued_us, expires_us FROM poa_current").fetchone()
+        if current is not None:
+            revision, issued, expires = current
+            if snapshot.issued_at_us < issued or (
+                snapshot.issued_at_us == issued
+                and (snapshot.revision != revision or snapshot.expires_at_us != expires)
+            ):
+                raise ValueError("POA catalog snapshot is older or conflicts with the current one")
+            if snapshot.revision != revision:
+                conn.execute("INSERT INTO poa_retired VALUES (?)", (revision,))
+        conn.execute(
+            "INSERT OR REPLACE INTO poa_current VALUES (1, ?, ?, ?, ?)",
+            (snapshot.revision, snapshot.issued_at_us, snapshot.expires_at_us, json.dumps(snapshot.declarations)),
+        )
+    return snapshot.revision
+
+
 def run_d1_registry_benchmark(
     *,
     cases: Sequence[BenchmarkCase] = BENCHMARK_CASES,
@@ -202,12 +229,7 @@ def run_d1_registry_benchmark(
                 catalog.register_python(spec.uri, lambda c, r, u=spec.uri: {"ok": True, "uri": u}, effects=spec.effects)
 
             snapshot = build_benchmark_catalog_snapshot(processes)
-            orig_fetch = registry_module.fetch_poa_catalog
-            registry_module.fetch_poa_catalog = lambda _timeout: snapshot
-            try:
-                revision = client.registry.refresh_poa_catalog()
-            finally:
-                registry_module.fetch_poa_catalog = orig_fetch
+            revision = _seed_isolated_benchmark_catalog(client.registry.db_path, snapshot)
 
             advisor_kwargs: dict[str, Any] = {
                 "catalog": catalog,

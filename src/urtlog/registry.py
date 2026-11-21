@@ -308,7 +308,7 @@ class UnifiedRegistry:
             cap = catalog.advisory_binding(uri)
             if (
                 cap is None or frozenset(cap.effects) != effects
-                or not set(cap.required_permissions) <= ctx.all_memberships
+                or not set(cap.advisory_permissions or cap.required_permissions) <= ctx.all_memberships
                 or cap.metadata.get("status") in ("disabled", "revoked", "unavailable")
                 or (cap.handler is None and (cap.entrypoint is None or not cap.entrypoint.is_file()))
             ):

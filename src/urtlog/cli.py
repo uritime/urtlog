@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
+from typing import Any
 
 from .adapters import (
     PolyglotUriCatalog,
@@ -18,6 +19,12 @@ from .adapters import (
 from .decision import UrtDecisionAdvisor
 from .dsl import parse_dsl_line, parse_utc_us
 from .executor import UrtExecutor
+from .poa_refresh import (
+    DEFAULT_POA_REGISTRY_URLS,
+    PoaRefreshConfig,
+    _report_succeeded,
+    refresh_poa_registry,
+)
 from .registry import UnifiedRegistry
 from .security import AccessContext, UrnVault
 from .server import UrtMcpServer, UrtServiceFacade, build_rest_server
@@ -50,6 +57,103 @@ def _add_advisory_catalog_options(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         default=False,
         help="Opt in to non-executing proposal-only mutating candidates bound to an admission owner",
+    )
+
+
+def _run_registry_import(args: argparse.Namespace, reg: UnifiedRegistry | None) -> tuple[dict[str, Any], int]:
+    """Import POA sources, local PolyglotUriCatalog files, and wellmanifest MCP manifests."""
+    poa_urls = [] if args.no_default_poa_urls else list(DEFAULT_POA_REGISTRY_URLS)
+    poa_urls.extend(args.poa_url)
+    run_poa = (not args.skip_catalog) or bool(poa_urls)
+    catalog_loaders = (
+        ("paxlet", args.paxlet_registry, lambda cat, p: cat.load_paxlet_registry(p)),
+        ("dockuri", args.dockuri_registry, lambda cat, p: cat.load_dockuri_registry(p)),
+        ("taskand", args.taskand_catalog, lambda cat, p: cat.load_taskand_catalog(p)),
+    )
+    has_local_catalog = any(paths for _, paths, _ in catalog_loaders)
+    has_mcp = bool(args.mcp_registry)
+
+    if not (run_poa or has_local_catalog or has_mcp):
+        return (
+            {
+                "schema": "uritime.urtlog.registry-import/v1",
+                "dry_run": bool(args.dry_run),
+                "ok": False,
+                "poa_refresh": None,
+                "catalog_imported": 0,
+                "mcp_imported": 0,
+                "total_imported": 0,
+                "errors": ["No import sources selected"],
+            },
+            1,
+        )
+
+    errors: list[str] = []
+    poa_report = None
+    poa_ok = True
+    poa_imported = 0
+
+    if run_poa:
+        try:
+            cfg = PoaRefreshConfig(
+                refresh_catalog=not args.skip_catalog,
+                source_urls=tuple(poa_urls),
+                ttl_seconds=args.ttl_seconds,
+                timeout_seconds=args.timeout,
+                strict=args.strict,
+                dry_run=args.dry_run,
+            )
+            poa_report = refresh_poa_registry(None if args.dry_run else reg, cfg)
+            poa_ok = _report_succeeded(poa_report, cfg)
+            poa_imported = sum(src.imported for src in poa_report.sources)
+        except ValueError as exc:
+            errors.append(str(exc))
+            poa_ok = False
+
+    catalog_imported = 0
+    if has_local_catalog:
+        catalog = PolyglotUriCatalog()
+        for _, paths, loader in catalog_loaders:
+            for path in paths:
+                try:
+                    loader(catalog, path)
+                except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+                    errors.append(f"{path}: {type(exc).__name__}: {exc}")
+        if catalog.list_uris():
+            if args.dry_run:
+                catalog_imported = len(catalog.list_uris())
+            else:
+                assert reg is not None
+                catalog_imported = reg.import_catalog(catalog)
+
+    mcp_imported = 0
+    for path in args.mcp_registry:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict) or not isinstance(payload.get("operations"), list):
+                raise ValueError("MCP registry payload must be a JSON object with an 'operations' list")
+            if args.dry_run:
+                mcp_imported += sum(1 for op in payload["operations"] if isinstance(op, dict) and op.get("uri"))
+            else:
+                assert reg is not None
+                mcp_imported += reg.import_wellmanifest_mcp_registry(payload)
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            errors.append(f"{path}: {type(exc).__name__}: {exc}")
+
+    total_imported = poa_imported + catalog_imported + mcp_imported
+    overall_ok = poa_ok and not errors
+    return (
+        {
+            "schema": "uritime.urtlog.registry-import/v1",
+            "dry_run": bool(args.dry_run),
+            "ok": overall_ok,
+            "poa_refresh": poa_report.to_dict() if poa_report is not None else None,
+            "catalog_imported": catalog_imported,
+            "mcp_imported": mcp_imported,
+            "total_imported": total_imported,
+            "errors": errors,
+        },
+        0 if overall_ok else 1,
     )
 
 
@@ -135,6 +239,22 @@ def main(argv: list[str] | None = None) -> int:
     p_reg.add_argument("--refresh-poa-catalog", action="store_true")
     p_reg.add_argument("--limit", type=int, default=32)
 
+    p_imp = sub.add_parser(
+        "registry-import",
+        help="Import POA registries, local catalogs, and wellmanifest MCP registries into UnifiedRegistry",
+    )
+    p_imp.add_argument("--poa-url", action="append", default=[], help="Loopback /v1/poa/registry source URL")
+    p_imp.add_argument("--no-default-poa-urls", action="store_true", help="Omit default :11437/:8780 POA URLs")
+    p_imp.add_argument("--skip-catalog", action="store_true", help="Skip verified /v1/poa/catalog snapshot refresh")
+    p_imp.add_argument("--paxlet-registry", type=Path, action="append", default=[], help="Local Paxlet registry JSON")
+    p_imp.add_argument("--dockuri-registry", type=Path, action="append", default=[], help="Local DockURI registry JSON/SQLite")
+    p_imp.add_argument("--taskand-catalog", type=Path, action="append", default=[], help="Local Taskand proc-catalog JSON")
+    p_imp.add_argument("--mcp-registry", type=Path, action="append", default=[], help="Local wellmanifest.mcp/registry/v1 JSON")
+    p_imp.add_argument("--ttl-seconds", type=int, default=300, help="Discovery entry TTL in seconds (30..3600)")
+    p_imp.add_argument("--timeout", type=float, default=5.0, help="Per-request HTTP timeout in seconds")
+    p_imp.add_argument("--dry-run", action="store_true", help="Validate and count sources without creating state files")
+    p_imp.add_argument("--strict", action="store_true", help="Fail if any POA source or catalog refresh fails")
+
     p_dec = sub.add_parser("decide-d1", help="Invoke local Liquid AI D1 (d1:3b/d1-ultra) over live URTLog + Registry")
     p_dec.add_argument("goal")
     p_dec.add_argument("--model", default="d1:3b")
@@ -163,6 +283,17 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     ctx = _ctx_from_args(args)
+
+    if args.cmd == "registry-import":
+        if args.dry_run:
+            report, code = _run_registry_import(args, None)
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            return code
+        with UrtLogStore(args.state) as store:
+            with UnifiedRegistry(args.state, policy=store.policy) as reg:
+                report, code = _run_registry_import(args, reg)
+                print(json.dumps(report, indent=2, ensure_ascii=False))
+                return code
 
     with UrtLogStore(args.state) as store:
         if args.cmd == "append-dsl":

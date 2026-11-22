@@ -100,6 +100,7 @@ class UrtDecisionAdvisor:
         *,
         catalog: PolyglotUriCatalog | None = None,
         allowed_effects: frozenset[str] = frozenset({"pure", "read"}),
+        include_mutating_proposals: bool = False,
         model: str = "d1:3b",
         transport: str = "oqllm",  # "oqllm" (127.0.0.1:11437/v1/decide) | "ollama-systemone" (127.0.0.1:11434/v1/systemone)
         base_url: str | None = None,
@@ -113,6 +114,7 @@ class UrtDecisionAdvisor:
         self.registry = registry
         self.catalog = catalog
         self.allowed_effects = allowed_effects
+        self.include_mutating_proposals = bool(include_mutating_proposals)
         self.model = model
         self.transport = transport
         default_url = "http://127.0.0.1:11437" if transport == "oqllm" else "http://127.0.0.1:11434"
@@ -137,6 +139,7 @@ class UrtDecisionAdvisor:
             ctx,
             self.catalog,
             allowed_effects=self.allowed_effects,
+            include_mutating_proposals=self.include_mutating_proposals,
             prefix=op_prefix,
             limit=max(1, min(60, int(max_candidates))),
         )
@@ -149,7 +152,12 @@ class UrtDecisionAdvisor:
             opt_key = f"op_{idx}"
             eff = ",".join(op.get("effects") or ("pure",))
             desc = (op.get("description") or op["address"])[:180]
-            criteria[opt_key] = f"{op['address']} [{op['system']} | effects={eff}]: {desc}"
+            op_meta = op.get("metadata") or {}
+            if op_meta.get("candidate_class") == "mutating_proposal":
+                owner = op_meta.get("admission_owner") or op["system"]
+                criteria[opt_key] = f"{op['address']} [{op['system']} | PROPOSAL-ONLY | owner={owner} | effects={eff}]: {desc}"
+            else:
+                criteria[opt_key] = f"{op['address']} [{op['system']} | effects={eff}]: {desc}"
             uri_by_option[opt_key] = op
         for abstain_key, abstain_desc in ABSTENTION_OPTIONS.items():
             criteria[abstain_key] = abstain_desc
@@ -218,6 +226,9 @@ class UrtDecisionAdvisor:
             "selected_catalog_revision": None,
             "selected_catalog_expires_at": None,
             "selected_effects": [],
+            "selected_candidate_class": None,
+            "selected_admission_owner": None,
+            "requires_owner_admission": False,
             "confidence": 0.0,
             "probabilities": {},
             "candidates_considered": len(packet["uri_by_option"]),
@@ -294,7 +305,8 @@ class UrtDecisionAdvisor:
         chosen_entry = None if is_abstain else packet["uri_by_option"].get(selected)
         if chosen_entry is not None:
             available = self.registry.decision_candidates(
-                ctx, self.catalog, allowed_effects=self.allowed_effects, prefix=op_prefix,
+                ctx, self.catalog, allowed_effects=self.allowed_effects,
+                include_mutating_proposals=self.include_mutating_proposals, prefix=op_prefix,
                 limit=max(1, min(60, int(max_candidates))),
             )
             if chosen_entry not in available:
@@ -304,6 +316,7 @@ class UrtDecisionAdvisor:
                 }
         status = selected.lower() if is_abstain else "proposed"
         reason = "model_abstained" if is_abstain else "advisory_proposal_requires_admission"
+        chosen_meta = chosen_entry.get("metadata") or {} if chosen_entry else {}
 
         result = {
             **base_result,
@@ -315,6 +328,9 @@ class UrtDecisionAdvisor:
             "selected_catalog_revision": chosen_entry["revision"] if chosen_entry else None,
             "selected_catalog_expires_at": chosen_entry["expires_at"] if chosen_entry else None,
             "selected_effects": chosen_entry["effects"] if chosen_entry else [],
+            "selected_candidate_class": chosen_meta.get("candidate_class") if chosen_entry else None,
+            "selected_admission_owner": chosen_meta.get("admission_owner") if chosen_entry else None,
+            "requires_owner_admission": bool(chosen_meta.get("requires_owner_admission", False)) if chosen_entry else False,
             "confidence": round(top_score, 6),
             "probabilities": scores,
             "elapsed_ms": elapsed_ms,
@@ -354,6 +370,8 @@ class UrtDecisionAdvisor:
                     "catalog_revision": result["selected_catalog_revision"],
                     "catalog_expires_at": result["selected_catalog_expires_at"],
                     "effects": result["selected_effects"],
+                    "candidate_class": result["selected_candidate_class"],
+                    "admission_owner": result["selected_admission_owner"],
                 },
                 custody=Custody(commissioned_by=ctx.principal, executed_by=f"model:{self.model}", recipients=(ctx.principal,)),
             )

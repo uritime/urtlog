@@ -360,6 +360,8 @@ class ResolvedCapability:
     version: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     advisory_permissions: tuple[str, ...] | None = None
+    proposal_only: bool = False
+    admission_owner: str | None = None
 
 
 def _normalize_effects(raw: Any) -> tuple[str, ...]:
@@ -535,6 +537,20 @@ class PolyglotUriCatalog:
                 ):
                     raise ValueError("Dockuri advisory_permissions must be a nonempty list of membership names")
                 advisory_permissions = tuple(memberships)
+            raw_proposal = op.get("proposal_only", False)
+            if not isinstance(raw_proposal, bool):
+                raise ValueError("Dockuri proposal_only must be a boolean")
+            proposal_only = raw_proposal
+            admission_owner: str | None = None
+            if "admission_owner" in op and op["admission_owner"] is not None:
+                raw_owner = op["admission_owner"]
+                if not isinstance(raw_owner, str) or not raw_owner.strip() or raw_owner != raw_owner.strip():
+                    raise ValueError("Dockuri admission_owner must be a nonempty trimmed string")
+                admission_owner = raw_owner
+            if proposal_only and (admission_owner is None or advisory_permissions is None):
+                raise ValueError("Dockuri proposal_only bindings require admission_owner and advisory_permissions")
+            if admission_owner is not None and not proposal_only:
+                raise ValueError("Dockuri admission_owner is only valid for proposal_only bindings")
             self.register(
                 ResolvedCapability(
                     uri=uri,
@@ -547,6 +563,8 @@ class PolyglotUriCatalog:
                     version=str(op.get("version") or "") or None,
                     metadata={"status": op.get("status", "declared")},
                     advisory_permissions=advisory_permissions,
+                    proposal_only=proposal_only,
+                    admission_owner=admission_owner,
                 )
             )
             registered += 1
@@ -610,7 +628,7 @@ class PolyglotUriCatalog:
         base = uri_or_urn.split("?", 1)[0]
         capability = self._entries.get(uri_or_urn) or self._entries.get(base)
         if capability is not None:
-            if capability.advisory_permissions is not None:
+            if capability.advisory_permissions is not None or capability.proposal_only:
                 raise KeyError(f"advisory-only URI/URN capability: {uri_or_urn}")
             return capability
         if strict:

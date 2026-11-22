@@ -35,6 +35,7 @@ class UrtServiceFacade:
         *,
         allowed_effects: frozenset[str] = frozenset({"pure", "read"}),
         advisory_effects: frozenset[str] | None = None,
+        include_mutating_proposals: bool = False,
         decision_model: str = "d1:3b",
         decision_transport: str = "oqllm",
         decision_url: str | None = None,
@@ -45,13 +46,15 @@ class UrtServiceFacade:
         self.catalog = catalog or PolyglotUriCatalog()
         self.allowed_effects = frozenset(allowed_effects)
         self.advisory_effects = self.allowed_effects if advisory_effects is None else advisory_effects
+        self.include_mutating_proposals = bool(include_mutating_proposals)
         self.decision_model = decision_model
         self.decision_transport = decision_transport
         self.decision_url = decision_url
 
     def poa_registry(self, ctx: AccessContext, *, limit: int = 64) -> dict[str, Any]:
         return self.registry.export_poa_registry(
-            ctx, catalog=self.catalog, allowed_effects=self.advisory_effects, limit=limit,
+            ctx, catalog=self.catalog, allowed_effects=self.advisory_effects,
+            include_mutating_proposals=self.include_mutating_proposals, limit=limit,
         )
 
     def registry_search(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
@@ -110,6 +113,7 @@ class UrtServiceFacade:
             self.registry,
             catalog=self.catalog,
             allowed_effects=self.advisory_effects,
+            include_mutating_proposals=self.include_mutating_proposals,
             model=str(params.get("model") or self.decision_model),
             transport=str(params.get("transport") or self.decision_transport),
             base_url=params.get("base_url") or self.decision_url,

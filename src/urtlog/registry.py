@@ -283,6 +283,7 @@ class UnifiedRegistry:
         catalog: PolyglotUriCatalog | None,
         *,
         allowed_effects: frozenset[str] = frozenset({"pure", "read"}),
+        include_mutating_proposals: bool = False,
         prefix: str | None = None,
         limit: int = 64,
     ) -> list[dict[str, Any]]:
@@ -303,27 +304,54 @@ class UnifiedRegistry:
             if prefix and not path.startswith(prefix):
                 continue
             effects = frozenset(declaration["effects"])
-            if not effects or not effects <= permitted:
+            if not effects:
+                continue
+            is_advisory_read = effects <= ADVISORY_EFFECTS
+            if is_advisory_read:
+                if not effects <= permitted:
+                    continue
+            elif not (include_mutating_proposals and effects <= allowed_effects):
                 continue
             cap = catalog.advisory_binding(uri)
             if (
                 cap is None or frozenset(cap.effects) != effects
-                or not set(cap.advisory_permissions or cap.required_permissions) <= ctx.all_memberships
                 or cap.metadata.get("status") in ("disabled", "revoked", "unavailable")
                 or (cap.handler is None and (cap.entrypoint is None or not cap.entrypoint.is_file()))
             ):
                 continue
+            if is_advisory_read:
+                if not set(cap.advisory_permissions or cap.required_permissions) <= ctx.all_memberships:
+                    continue
+            else:
+                if (
+                    cap.proposal_only is not True
+                    or not isinstance(cap.admission_owner, str)
+                    or not cap.admission_owner.strip()
+                    or not cap.advisory_permissions
+                    or not set(cap.advisory_permissions) <= ctx.all_memberships
+                ):
+                    continue
             if not self.policy.can_view_uri(uri, "internal", ctx, op_path=path)[0]:
                 continue
             urn = declaration.get("urn")
             if urn and not self.policy.can_view_urn(urn, "internal", ctx)[0]:
                 urn = None
+            entry_meta: dict[str, Any] = {
+                "kind": declaration["kind"],
+                "binding_version": cap.version,
+                "candidate_class": "advisory_read" if is_advisory_read else "mutating_proposal",
+                "proposal_only": True if not is_advisory_read else bool(cap.proposal_only),
+                "execution_allowed": False,
+                "requires_owner_admission": not is_advisory_read,
+            }
+            if cap.admission_owner:
+                entry_meta["admission_owner"] = cap.admission_owner
             out.append(RegistryEntry(
                 entry_id=f"{ISSUER}:{uri}",
                 kind="uri", address=uri, owner=ISSUER, system=declaration["system"],
                 description=declaration["desc"], effects=tuple(declaration["effects"]),
                 linked_urn=urn, revision=snapshot["revision"], expires_at=format_utc_us(snapshot["expires_us"]),
-                metadata={"kind": declaration["kind"], "binding_version": cap.version},
+                metadata=entry_meta,
             ).to_dict())
             if len(out) >= limit:
                 break
@@ -566,10 +594,15 @@ class UnifiedRegistry:
 
     def export_poa_registry(
         self, ctx: AccessContext, *, catalog: PolyglotUriCatalog | None = None,
-        allowed_effects: frozenset[str] = frozenset({"pure", "read"}), limit: int = 64,
+        allowed_effects: frozenset[str] = frozenset({"pure", "read"}),
+        include_mutating_proposals: bool = False,
+        limit: int = 64,
     ) -> dict[str, Any]:
         """Export canonical URI operations in `/v1/poa/registry` format for Heyasa & Liquid AI D1."""
-        rows = self.decision_candidates(ctx, catalog, allowed_effects=allowed_effects, limit=min(64, limit))
+        rows = self.decision_candidates(
+            ctx, catalog, allowed_effects=allowed_effects,
+            include_mutating_proposals=include_mutating_proposals, limit=min(64, limit),
+        )
         ops = [
             {
                 "id": r["entry_id"],
@@ -585,6 +618,10 @@ class UnifiedRegistry:
                 "canonical": True,
                 "revision": r["revision"],
                 "expires_at": r["expires_at"],
+                "candidate_class": r.get("metadata", {}).get("candidate_class", "advisory_read"),
+                "proposal_only": bool(r.get("metadata", {}).get("proposal_only", False)),
+                "requires_owner_admission": bool(r.get("metadata", {}).get("requires_owner_admission", False)),
+                "admission_owner": r.get("metadata", {}).get("admission_owner"),
             }
             for r in rows
             if r["address"].startswith(("proc://", "task://", "subllm://", "urn:"))

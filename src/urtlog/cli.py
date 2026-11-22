@@ -45,6 +45,12 @@ def _add_advisory_catalog_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--refresh-poa-catalog", action="store_true", help="Refresh the trusted local POA snapshot")
     parser.add_argument("--dockuri-registry", type=Path, action="append", default=[], help="Load operator-trusted local bindings")
     parser.add_argument("--advisory-effects", default="pure,read", help="Comma-separated permitted read-only advisory effects")
+    parser.add_argument(
+        "--include-mutating-proposals",
+        action="store_true",
+        default=False,
+        help="Opt in to non-executing proposal-only mutating candidates bound to an admission owner",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -278,6 +284,7 @@ def main(argv: list[str] | None = None) -> int:
                     reg.refresh_poa_catalog()
                 advisor = UrtDecisionAdvisor(
                     store, reg, catalog=_advisory_catalog(args), allowed_effects=_advisory_effects(args),
+                    include_mutating_proposals=args.include_mutating_proposals,
                     model=args.model,
                     transport=args.transport, base_url=args.base_url,
                 )
@@ -291,6 +298,7 @@ def main(argv: list[str] | None = None) -> int:
                 facade = UrtServiceFacade(
                     store, UrnVault(args.state / "vault", policy=store.policy), reg, _advisory_catalog(args),
                     advisory_effects=_advisory_effects(args),
+                    include_mutating_proposals=args.include_mutating_proposals,
                 )
                 srv = build_rest_server(facade, host=args.host, port=args.port, default_ctx=ctx)
                 try:
@@ -307,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
                 facade = UrtServiceFacade(
                     store, UrnVault(args.state / "vault", policy=store.policy), reg, _advisory_catalog(args),
                     advisory_effects=_advisory_effects(args),
+                    include_mutating_proposals=args.include_mutating_proposals,
                 )
                 UrtMcpServer(facade, ctx).serve_stdio()
                 return 0

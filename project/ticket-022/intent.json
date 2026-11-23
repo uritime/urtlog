@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-022",
+  "summary": "Release uritime-urtlog 0.4.0 with instrument adapters and bridge kernel",
+  "workstream": "integration",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P2",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-022/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "VERSION",
+    "pyproject.toml"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "273342795c7aca36e5a30db96ecf065a950a481b",
+    "outcome": "Publishable uritime-urtlog 0.4.0 metadata so Heyasa-family projects can require urtlog.instrument and urtlog.bridge_kernel.",
+    "complexity": "S",
+    "estimatedMinutes": 15,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "nonGoals": [
+      "Creating or pushing the v0.4.0 tag or uploading to PyPI (requires explicit owner approval).",
+      "Changing package source code, serverInfo.version or CHANGELOG.md."
+    ],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Bump VERSION and pyproject.toml project.version from 0.3.0 to 0.4.0; publication stays with publish-pypi.yml on a v0.4.0 tag.",
+      "components": [
+        {
+          "name": "package version metadata",
+          "paths": [
+            "VERSION",
+            "pyproject.toml"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert VERSION and pyproject.toml to 0.3.0 before any v0.4.0 tag is pushed."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 -m pip wheel --no-deps -w dist .",
+          "python3 -c \"import zipfile,glob; n=zipfile.ZipFile(glob.glob('dist/uritime_urtlog-0.4.0-*.whl')[0]).namelist(); assert 'urtlog/instrument.py' in n and 'urtlog/bridge_kernel.py' in n\""
+        ],
+        "evidence": "Wheel uritime_urtlog-0.4.0 contains urtlog/instrument.py and urtlog/bridge_kernel.py."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "PYTHONPATH=src python3 -m pytest -q",
+          "./project/governance-check.sh",
+          "wellman check"
+        ],
+        "evidence": "Tests and governance checks pass."
+      }
+    ]
+  }
+}

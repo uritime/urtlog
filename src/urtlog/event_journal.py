@@ -76,6 +76,10 @@ def _adopt_existing(conn: sqlite3.Connection, path: Path) -> None:
     conn.execute("INSERT INTO event_journal(singleton) VALUES (1)")
 
 
+class _TailConflict(ValueError):
+    pass
+
+
 def _finish_append(path: Path, offset: int, line: bytes) -> None:
     if _size(path) < offset:
         raise ValueError("Event journal is shorter than its committed prefix")
@@ -83,11 +87,51 @@ def _finish_append(path: Path, offset: int, line: bytes) -> None:
         stream.seek(offset)
         tail = stream.read(len(line) + 1)
         if not line.startswith(tail):
-            raise ValueError("Event journal tail conflicts with its pending record")
+            raise _TailConflict("Event journal tail conflicts with its pending record")
         stream.write(line[len(tail):])
         stream.flush()
         os.fsync(stream.fileno())
     _sync_directory(path)
+
+
+def _finish_mixed_append(conn: sqlite3.Connection, path: Path, offset: int, pending: bytes) -> None:
+    """An older writer can publish its committed rows between our two transactions."""
+    message = "Event journal tail conflicts with its pending record"
+    tail_ids: set[str] = set()
+    pending_written = False
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        while True:
+            end = stream.tell()
+            raw = stream.readline()
+            if not raw.endswith(b"\n"):
+                if not pending.startswith(raw) or (pending_written and raw):
+                    raise ValueError(message)
+                break
+            try:
+                event_id = json.loads(raw)["event_id"]
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(message) from error
+            if not isinstance(event_id, str) or event_id in tail_ids:
+                raise ValueError(message)
+            row = conn.execute("SELECT record_json FROM events WHERE event_id = ?", (event_id,)).fetchone()
+            if not row or _line(row[0]) != raw:
+                raise ValueError(message)
+            tail_ids.add(event_id)
+            pending_written |= raw == pending
+
+        # Never bless a duplicate of a committed prefix entry, including the pending ID.
+        tail_ids.add(json.loads(pending)["event_id"])
+        stream.seek(0)
+        while stream.tell() < offset:
+            raw = stream.readline()
+            try:
+                event_id = json.loads(raw)["event_id"]
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(message) from error
+            if not isinstance(event_id, str) or event_id in tail_ids or stream.tell() > offset:
+                raise ValueError(message)
+    _finish_append(path, end, b"" if pending_written else pending)
 
 
 def needs_recovery(conn: sqlite3.Connection) -> bool:
@@ -108,7 +152,11 @@ def recover(conn: sqlite3.Connection, path: Path) -> None:
         stored = conn.execute("SELECT record_json FROM events WHERE event_id = ?", (event_id,)).fetchone()
         if stored is None or offset is None:
             raise ValueError("Missing authoritative pending event")
-        _finish_append(path, offset, _line(stored[0]))
+        line = _line(stored[0])
+        try:
+            _finish_append(path, offset, line)
+        except _TailConflict:
+            _finish_mixed_append(conn, path, offset, line)
     else:
         rows = conn.execute("SELECT record_json FROM events ORDER BY at_us, seq")
         _replace(path, (_line(record[0]) for record in rows))

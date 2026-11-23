@@ -160,7 +160,7 @@ def test_http_server_and_client_record_url_request_response_status(http_server):
     base, server_out = http_server
     client_rec, client_out = UrtRecorder.memory(source="cli")
 
-    ok = http_request(client_rec, f"{base}/v1/tickets/42?token=SECRET")
+    ok = http_request(client_rec, f"{base}/v1/tickets/42?sig=SENSITIVE")
     assert ok.status == 200 and ok.json() == {"id": "42"}
     created = http_request(client_rec, f"{base}/v1/notes", method="POST", data={"t": 1})
     assert created.status == 201
@@ -169,7 +169,7 @@ def test_http_server_and_client_record_url_request_response_status(http_server):
 
     # client side: URL sanitized, request/response digests, HTTP status mapping
     c_get, c_post, c_404 = client_out
-    assert c_get.uri.raw.endswith("/v1/tickets/42") and "SECRET" not in json.dumps(c_get.to_dict())
+    assert c_get.uri.raw.endswith("/v1/tickets/42") and "SENSITIVE" not in json.dumps(c_get.to_dict())
     assert c_post.inputs[0].urn == ni(b'{"t":1}') and c_post.outputs[0].urn == ni(created.body)
     assert [c.status for c in client_out] == ["succeeded", "succeeded", "failed"]
     assert c_404.metadata["http.status_code"] == 404 and c_404.metadata["layer"] == "http.client"
@@ -217,12 +217,12 @@ def test_run_command_records_exit_status_and_hides_argv():
     rec, out = UrtRecorder.memory(source="shell")
     ok = run_command(rec, [sys.executable, "-c", "print('hi')"])
     assert ok.returncode == 0 and ok.stdout == b"hi\n"
-    bad = run_command(rec, [sys.executable, "-c", "import sys; sys.exit(3)", "--token=SECRET"])
+    bad = run_command(rec, [sys.executable, "-c", "import sys; sys.exit(3)", "--auth=SENSITIVE"])
     assert bad.returncode == 3
     r_ok, r_bad = out
     assert r_ok.status == "succeeded" and r_ok.outputs[0].urn == ni(b"hi\n")
     assert r_bad.status == "failed" and r_bad.metadata["exit_code"] == 3
-    assert "SECRET" not in json.dumps(r_bad.to_dict())
+    assert "SENSITIVE" not in json.dumps(r_bad.to_dict())
     assert command_uri(["git", "status", "--short"]) == "cli://local/git/status"
     assert command_uri(["/usr/bin/curl", "https://x"]) == "cli://local/curl"
 

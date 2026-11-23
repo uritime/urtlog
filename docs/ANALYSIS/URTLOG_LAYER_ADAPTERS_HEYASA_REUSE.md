@@ -40,7 +40,7 @@ Krotka `LOG` (`URT`, `URI`, `URN_IN`, `URN_OUT`, `STATUS`) opisuje dowolną gran
 
 Domyślnie zapisywane są tylko digesty RFC 6920; query, userinfo, nagłówki, treść wyjątków i argv poza tokenem podkomendy nie trafiają do rekordu. Treść trafia do `UrnVault` wyłącznie przy `capture_payloads=True`. Zagnieżdżone wywołania dziedziczą `parent_run_id` (`ContextVar`), więc żądanie HTTP → komenda → funkcja tworzą jedno drzewo. Błąd sinka nigdy nie przerywa hosta; `from_env` bez `URTLOG_STATE_DIR` jest no-op.
 
-Ustalenia w `/home/tom/github/heyasa`:
+Ustalenia w repozytoriach `heyasa/*`:
 - Cztery kopie `urtlog_bridge.py` (`heyasa`, `willcore`, `willgui`, `willmux`) powielają `resolve_state_dir`, `_load_urtlog`, `bridge_health_summary`, `_clamp_slice_budget`, `_json_utf8_size`; pętla `fetch_decision_slice` jest identyczna w trzech. Właścicielem staje się `bridge_kernel`.
 - `heyasa/mesh_semcod.py` ręcznie deklaruje `uritime.urtlog.record/v2`, ale zapisuje `urt` jako tekst, bez `URN_IN/URN_OUT`; `jsonl_sink` daje zgodny rekord.
 - Miejsca wywołań (bez testów i plików governance): `subprocess` — willman `198`, heyasa `100`, willmux `89`, forge `53`; `urlopen` — willmux `44`, heyasa `28`, willman `21`; serwery `BaseHTTPRequestHandler` — heyasa, willman, willgui, proxy-llm.

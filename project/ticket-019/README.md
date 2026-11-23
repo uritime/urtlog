@@ -10,8 +10,9 @@
 
 Requested by the owner in the session: assess whether the urtlog `LOG` 4-tuple can be
 reused for API requests, CLI/shell commands and function/class calls, propose further
-uses and adapters, and map reuse across `/home/tom/github/heyasa`. Code lives in
-ticket-018 (`dependsOn`); this ticket records the analysis only.
+uses and adapters, and map reuse across the `heyasa/*` repositories. Code lives in
+ticket-018; merge ticket-018 first so the evidence commit is on `main`. This ticket
+records the analysis only.
 
 ## Acceptance criteria
 

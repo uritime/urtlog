@@ -19,9 +19,7 @@
     "project/ticket-*/user-*.md"
   ],
   "stacks": [],
-  "dependsOn": [
-    "ticket-018"
-  ],
+  "dependsOn": [],
   "conflictsWith": [],
   "integrationTicket": null
 }

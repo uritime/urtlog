@@ -21,6 +21,16 @@ from .dsl import (
 )
 from .decision import ABSTENTION_OPTIONS, DECISION_MODELS, UrtDecisionAdvisor
 from .executor import UrtExecutor
+from .instrument import (
+    CallScope,
+    UrtRecorder,
+    UrtWsgiMiddleware,
+    http_request,
+    instrument_http_handler,
+    run_command,
+    trace_methods,
+    traced,
+)
 from .registry import RegistryEntry, UnifiedRegistry, url_prefix_path
 from .sdk import UrtClient, UrtSpan
 from .security import (
@@ -36,6 +46,14 @@ from .server import UrtMcpServer, UrtServiceFacade, build_rest_server
 from .store import UrtLogStore
 
 __all__ = [
+    "CallScope",
+    "UrtRecorder",
+    "UrtWsgiMiddleware",
+    "http_request",
+    "instrument_http_handler",
+    "run_command",
+    "trace_methods",
+    "traced",
     "ABSTENTION_OPTIONS",
     "AccessAuditEntry",
     "AccessContext",

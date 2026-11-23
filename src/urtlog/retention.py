@@ -7,14 +7,15 @@ and content-addressed ``vault/`` untouched while bounding ``events.jsonl`` and
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
 import math
-import os
 from pathlib import Path
-import tempfile
 from typing import TYPE_CHECKING, Any
+
+from . import event_journal
 
 if TYPE_CHECKING:
     from .store import UrtLogStore
@@ -82,44 +83,6 @@ def _sqlite_total_size(db_path: Path) -> int:
     )
 
 
-def _sync_dir(directory: Path) -> None:
-    try:
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
-
-
-def _atomic_write_lines(path: Path, lines: list[str]) -> None:
-    if path.is_symlink():
-        raise ValueError(f"Refusing to overwrite symlinked log path: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=path.parent,
-        prefix=".events.jsonl.compact.",
-        delete=False,
-    ) as handle:
-        tmp_path = Path(handle.name)
-        try:
-            for line in lines:
-                handle.write(line)
-                handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
-    os.replace(tmp_path, path)
-    _sync_dir(path.parent)
-
-
 def _now_utc_us() -> int:
     return int(datetime.now(timezone.utc).timestamp() * 1_000_000)
 
@@ -147,23 +110,29 @@ def compact_store(
     jsonl_before = _file_size(store.jsonl_path)
     sqlite_before = _sqlite_total_size(store.db_path)
 
-    rows = store.conn.execute(
-        "SELECT seq, event_id, at_us, record_json FROM events ORDER BY at_us ASC, seq ASC"
-    ).fetchall()
-    events_before = len(rows)
+    transaction = nullcontext(store.conn) if policy.dry_run else store._event_transaction()
+    with transaction as conn:
+        rows = conn.execute("SELECT event_id, at_us FROM events ORDER BY at_us, seq").fetchall()
+        events_before = len(rows)
+        kept = rows
+        if policy.keep_days is not None:
+            reference_us = policy.now_us if policy.now_us is not None else _now_utc_us()
+            cutoff_us = reference_us - int(policy.keep_days * _US_PER_DAY)
+            kept = [row for row in kept if row["at_us"] >= cutoff_us]
+        if policy.max_events is not None:
+            kept = kept[-policy.max_events :] if policy.max_events > 0 else []
+        kept_ids = {row["event_id"] for row in kept}
+        removed_ids = [row["event_id"] for row in rows if row["event_id"] not in kept_ids]
+        events_after = len(kept)
+        removed_count = len(removed_ids)
 
-    kept = list(rows)
-    if policy.keep_days is not None:
-        reference_us = policy.now_us if policy.now_us is not None else _now_utc_us()
-        cutoff_us = reference_us - int(policy.keep_days * _US_PER_DAY)
-        kept = [row for row in kept if int(row["at_us"]) >= cutoff_us]
-    if policy.max_events is not None:
-        kept = kept[-policy.max_events :] if policy.max_events > 0 else []
-
-    kept_ids = {str(row["event_id"]) for row in kept}
-    removed_ids = [str(row["event_id"]) for row in rows if str(row["event_id"]) not in kept_ids]
-    events_after = len(kept)
-    removed_count = len(removed_ids)
+        if removed_ids and not policy.dry_run:
+            for offset in range(0, len(removed_ids), _BATCH_SIZE):
+                batch = removed_ids[offset : offset + _BATCH_SIZE]
+                placeholders = ",".join("?" for _ in batch)
+                conn.execute(f"DELETE FROM events WHERE event_id IN ({placeholders})", batch)
+                conn.execute(f"DELETE FROM events_fts WHERE event_id IN ({placeholders})", batch)
+            event_journal.stage_rebuild(conn)
 
     if policy.dry_run:
         return RetentionReport(
@@ -180,13 +149,7 @@ def compact_store(
         )
 
     if removed_ids:
-        with store.conn:
-            for offset in range(0, len(removed_ids), _BATCH_SIZE):
-                batch = removed_ids[offset : offset + _BATCH_SIZE]
-                placeholders = ",".join("?" for _ in batch)
-                store.conn.execute(f"DELETE FROM events WHERE event_id IN ({placeholders})", batch)
-                store.conn.execute(f"DELETE FROM events_fts WHERE event_id IN ({placeholders})", batch)
-        _atomic_write_lines(store.jsonl_path, [str(row["record_json"]) for row in kept])
+        store._recover_event_journal()
 
     vacuumed = False
     if policy.vacuum and (removed_ids or _file_size(Path(f"{store.db_path}-wal")) > 0):
@@ -221,7 +184,7 @@ def compact_state_dir(
     """Open an URTLog state directory and run bounded atomic retention compaction."""
     from .store import UrtLogStore
 
-    with UrtLogStore(state_dir, wire_audit_sink=False) as store:
+    with UrtLogStore(state_dir, wire_audit_sink=False, recover_journal=not dry_run) as store:
         return compact_store(
             store,
             keep_days=keep_days,

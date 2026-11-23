@@ -1,0 +1,177 @@
+"""Recovery of the SQLite event transaction and its JSONL journal."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+import json
+from pathlib import Path
+
+import pytest
+
+from urtlog import event_journal
+from urtlog.dsl import OperationUri, UrtEventRecord, UrtTime
+from urtlog.retention import compact_state_dir
+from urtlog.store import UrtLogStore
+
+
+def _event(number: int) -> UrtEventRecord:
+    return UrtEventRecord(
+        event_id=f"evt-{number}",
+        kind="log",
+        source="fixture",
+        urt=UrtTime(at_us=1_760_000_000_000_000 + number),
+        uri=OperationUri.parse("proc://heyasa/backlog/observe/v1"),
+        status="succeeded",
+        summary="Obserwacja kolejki",
+    )
+
+
+def _journal_ids(path: Path) -> list[str]:
+    return [json.loads(line)["event_id"] for line in path.read_bytes().splitlines()]
+
+
+def test_aborted_event_transaction_leaves_no_journal_entry(tmp_path: Path, monkeypatch) -> None:
+    def interrupt(*args):
+        raise OSError("event transaction interrupted")
+
+    with UrtLogStore(tmp_path) as store:
+        with monkeypatch.context() as patch:
+            patch.setattr(event_journal, "stage_append", interrupt)
+            with pytest.raises(OSError, match="interrupted"):
+                store.append(_event(1))
+        assert store.get_record("evt-1") is None
+        assert not store.jsonl_path.exists()
+    with UrtLogStore(tmp_path) as restarted:
+        assert restarted.append(_event(1))
+        assert _journal_ids(restarted.jsonl_path) == ["evt-1"]
+
+
+@pytest.mark.parametrize("fault", ["before", "partial", "after"])
+def test_append_restart_finishes_only_missing_bytes(tmp_path: Path, monkeypatch, fault: str) -> None:
+    pending = _event(2)
+    finish = event_journal._finish_append
+    with UrtLogStore(tmp_path) as store:
+        assert store.append(_event(1))
+        prefix = store.jsonl_path.read_bytes()
+
+        def interrupt(path: Path, offset: int, line: bytes) -> None:
+            assert offset == len(prefix)
+            if fault == "partial":
+                with path.open("ab") as stream:
+                    stream.write(line[: len(line) // 2])
+            if fault == "after":
+                finish(path, offset, line)
+            raise OSError("event publishing interrupted")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(event_journal, "_finish_append", interrupt)
+            with pytest.raises(OSError, match="interrupted"):
+                store.append(pending)
+
+        saved = store.conn.execute(
+            "SELECT record_json FROM events WHERE event_id = ?", (pending.event_id,)
+        ).fetchone()
+        assert saved is not None
+        expected = prefix + saved[0].encode("utf-8") + b"\n"
+
+    with UrtLogStore(tmp_path) as restarted:
+        assert restarted.jsonl_path.read_bytes() == expected
+        assert restarted.append(pending) is False
+        assert restarted.append(replace(pending, summary="different")) is False
+        recovered = restarted.get_record(pending.event_id)
+        assert recovered is not None and recovered.summary == pending.summary
+        assert restarted.jsonl_path.read_bytes() == expected
+        assert _journal_ids(restarted.jsonl_path) == ["evt-1", "evt-2"]
+
+
+def test_legacy_missing_event_is_recovered_without_changing_existing_bytes(tmp_path: Path) -> None:
+    with UrtLogStore(tmp_path) as store:
+        assert store.append(_event(1))
+        historical = store.jsonl_path.read_bytes().replace(b"\n", b"\r\n")
+        assert store.append(_event(2))
+        store.conn.execute("DROP TABLE event_journal")
+        store.jsonl_path.write_bytes(historical)
+
+    with UrtLogStore(tmp_path) as reopened:
+        assert reopened.jsonl_path.read_bytes().startswith(historical)
+        assert _journal_ids(reopened.jsonl_path) == ["evt-1", "evt-2"]
+        assert reopened.append(_event(2)) is False
+
+
+def test_unmatched_legacy_journal_fails_closed(tmp_path: Path) -> None:
+    with UrtLogStore(tmp_path) as store:
+        assert store.append(_event(1))
+        store.conn.execute("DROP TABLE event_journal")
+        path = store.jsonl_path
+        history = path.read_bytes().replace(b'"evt-1"', b'"evt-other"')
+        path.write_bytes(history)
+    with pytest.raises(ValueError, match="existing event journal"):
+        UrtLogStore(tmp_path)
+    assert path.read_bytes() == history
+
+
+def test_conflicting_pending_tail_is_preserved(tmp_path: Path, monkeypatch) -> None:
+    def interrupt(path: Path, offset: int, line: bytes) -> None:
+        path.write_bytes(b"unrelated")
+        raise OSError("event publishing interrupted")
+
+    with UrtLogStore(tmp_path) as store:
+        path = store.jsonl_path
+        with monkeypatch.context() as patch:
+            patch.setattr(event_journal, "_finish_append", interrupt)
+            with pytest.raises(OSError, match="interrupted"):
+                store.append(_event(1))
+    with pytest.raises(ValueError, match="tail conflicts"):
+        UrtLogStore(tmp_path)
+    assert path.read_bytes() == b"unrelated"
+
+
+@pytest.mark.parametrize("written", [False, True])
+def test_retention_recovers_interrupted_rebuild(tmp_path: Path, monkeypatch, written: bool) -> None:
+    original_replace = event_journal._replace
+    with UrtLogStore(tmp_path) as store:
+        assert store.append_many([_event(1), _event(2)]) == 2
+        path = store.jsonl_path
+
+        def interrupt(target: Path, rows: list[bytes]) -> None:
+            if written:
+                original_replace(target, rows)
+            raise OSError("retention publishing interrupted")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(event_journal, "_replace", interrupt)
+            with pytest.raises(OSError, match="interrupted"):
+                store.compact(max_events=1, vacuum=False)
+        assert store.get_record("evt-1") is None
+        assert store.get_record("evt-2") is not None
+        observed = path.read_bytes()
+
+    report = compact_state_dir(tmp_path, max_events=1, dry_run=True)
+    assert report.events_before == 1
+    assert path.read_bytes() == observed
+    with UrtLogStore(tmp_path) as restarted:
+        assert _journal_ids(restarted.jsonl_path) == ["evt-2"]
+        assert restarted.append(_event(3))
+        assert _journal_ids(restarted.jsonl_path) == ["evt-2", "evt-3"]
+
+
+def test_independent_event_writers_and_retention_share_one_journal_boundary(tmp_path: Path) -> None:
+    with UrtLogStore(tmp_path) as store:
+        assert store.append(_event(0))
+
+    def append(number: int) -> bool:
+        with UrtLogStore(tmp_path) as writer:
+            return writer.append(_event(number))
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        futures = [workers.submit(append, number) for number in range(1, 17)]
+        # Compaction can run between any two appends, so compare the final
+        # journal with its SQLite source rather than imposing an order.
+        retention = workers.submit(compact_state_dir, tmp_path, max_events=2, vacuum=False)
+        assert all(f.result(timeout=10) for f in futures)
+        assert retention.result(timeout=10).events_after == 2
+
+    with UrtLogStore(tmp_path) as reopened:
+        journal = _journal_ids(reopened.jsonl_path)
+        rows = reopened.conn.execute("SELECT event_id FROM events").fetchall()
+        assert sorted(journal) == sorted(row[0] for row in rows)

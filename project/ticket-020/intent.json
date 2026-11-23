@@ -1,0 +1,72 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-020",
+  "summary": "Add PyPI release publish workflow for uritime-urtlog",
+  "workstream": "infrastructure",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-020/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    ".github/workflows/publish-pypi.yml"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "004fc0803e6a222be9b0bc3cc277a0b1abb2d325",
+    "outcome": "Enable repeatable, test-gated PyPI publication of uritime-urtlog via Trusted Publishing on v* tags.",
+    "complexity": "S",
+    "estimatedMinutes": 15,
+    "budgets": {
+      "maxImplementationFiles": 1,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "nonGoals": [
+      "Modifying package source code, pyproject.toml version, or creating git tags."
+    ],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Add .github/workflows/publish-pypi.yml with separate build-and-verify and OIDC publish-pypi jobs.",
+      "components": [
+        {
+          "name": "pypi release workflow",
+          "paths": [
+            ".github/workflows/publish-pypi.yml"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Remove .github/workflows/publish-pypi.yml."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 -c \"import yaml; yaml.safe_load(open('.github/workflows/publish-pypi.yml'))\"",
+          "./project/governance-check.sh"
+        ],
+        "evidence": "Workflow YAML parses cleanly and passes governance checks."
+      }
+    ]
+  }
+}

@@ -175,3 +175,41 @@ def test_independent_event_writers_and_retention_share_one_journal_boundary(tmp_
         journal = _journal_ids(reopened.jsonl_path)
         rows = reopened.conn.execute("SELECT event_id FROM events").fetchall()
         assert sorted(journal) == sorted(row[0] for row in rows)
+
+
+@pytest.mark.parametrize("state", ["absent", "partial", "present", "before-legacy"])
+def test_recover_around_verified_legacy_appends(tmp_path: Path, state: str) -> None:
+    with UrtLogStore(tmp_path) as store:
+        assert store.append_many([_event(i) for i in (1, 2, 3)]) == 3
+        path = store.jsonl_path
+        prefix, pending, foreign = path.read_bytes().splitlines(keepends=True)
+        tails = {"absent": foreign, "partial": foreign + pending[:20],
+                 "present": foreign + pending, "before-legacy": pending + foreign}
+        original = prefix + tails[state]
+        path.write_bytes(original)
+        store.conn.execute("UPDATE event_journal SET pending_kind='append', event_id='evt-2', byte_offset=?",
+                           (len(prefix),))
+        store.conn.commit()
+    with UrtLogStore(tmp_path) as reopened:
+        assert reopened.append(_event(2)) is False
+        assert path.read_bytes().startswith(original)
+        assert sorted(_journal_ids(path)) == ["evt-1", "evt-2", "evt-3"]
+
+
+@pytest.mark.parametrize("fault", ["altered", "duplicate", "prefix", "truncated", "unknown"])
+def test_refuse_unverified_mixed_writer_tail(tmp_path: Path, fault: str) -> None:
+    with UrtLogStore(tmp_path) as store:
+        assert store.append_many([_event(i) for i in (1, 2, 3)]) == 3
+        path = store.jsonl_path
+        prefix, pending, foreign = path.read_bytes().splitlines(keepends=True)
+        tails = {"altered": foreign.replace(b"fixture", b"altered"), "duplicate": foreign + foreign,
+                 "prefix": foreign + prefix, "truncated": foreign + b"broken",
+                 "unknown": foreign.replace(b"evt-3", b"evt-x")}
+        original = prefix + tails[fault]
+        path.write_bytes(original)
+        store.conn.execute("UPDATE event_journal SET pending_kind='append', event_id='evt-2', byte_offset=?",
+                           (len(prefix),))
+        store.conn.commit()
+    with pytest.raises(ValueError, match="tail conflicts"):
+        UrtLogStore(tmp_path)
+    assert path.read_bytes() == original

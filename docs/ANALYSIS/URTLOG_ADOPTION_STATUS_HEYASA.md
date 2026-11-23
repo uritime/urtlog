@@ -27,15 +27,15 @@
 <!-- docs:section summary -->
 ## Cel i rezultat
 
-Realizacja planu z [analizy adapterów warstw](URTLOG_LAYER_ADAPTERS_HEYASA_REUSE.md). Wydanie `0.4.0` (`uritime/urtlog#23`) zawiera `urtlog.instrument` i `urtlog.bridge_kernel`. Trzy repozytoria używają już wspólnego jądra wycinka decyzyjnego zamiast własnych kopii, a cztery mogą opcjonalnie zapisywać wywołania REST jako URL / skróty żądania i odpowiedzi / status.
+Realizacja planu z [analizy adapterów warstw](URTLOG_LAYER_ADAPTERS_HEYASA_REUSE.md). Wydanie `0.4.0` (`uritime/urtlog#23`) zawiera `urtlog.instrument` i `urtlog.bridge_kernel`. Wszystkie pięć migracji jest scalonych: trzy repozytoria używają wspólnego jądra wycinka decyzyjnego zamiast własnych kopii, a cztery mogą opcjonalnie zapisywać wywołania REST jako URL / skróty żądania i odpowiedzi / status.
 
 | Repozytorium | Zmiana | PR |
 | --- | --- | --- |
 | `heyasa` | jądro wycinka + zapis REST (`HEYASA_URTLOG_HTTP=1`) | `#1057` scalony |
 | `willmux` | jądro wycinka | `#1024` scalony |
 | `willgui` | jądro wycinka + zapis konsoli (`WILLGUI_URTLOG_HTTP=1`) | `#23` scalony |
-| `willman` | zapis REST z szablonami tras (`WILLMAN_URTLOG_HTTP=1`) | `#779` w weryfikacji |
-| `proxy-llm` | zapis żądań i zagnieżdżonego `dispatch` (`PROXY_LLM_URTLOG_HTTP=1`) | `#16` w weryfikacji |
+| `willman` | zapis REST z szablonami tras (`WILLMAN_URTLOG_HTTP=1`) | `#779` scalony |
+| `proxy-llm` | zapis żądań i zagnieżdżonego `dispatch` (`PROXY_LLM_URTLOG_HTTP=1`) | `#16` scalony |
 | `willcore` | bez zmian (ticket-027) | — |
 
 <!-- docs:section details -->

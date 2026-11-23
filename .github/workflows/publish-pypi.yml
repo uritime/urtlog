@@ -21,6 +21,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # The governance pytest gate (wellmanifest_governance.py) needs origin/main
+          # to resolve its base; a shallow tag checkout fails with GOV-PACKAGING-003.
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5

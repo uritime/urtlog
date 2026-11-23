@@ -12,8 +12,10 @@
   "source_revision": "01f78f9e9a67aaddbb3e4e4a7a332b7266f7e038",
   "priority": "P2",
   "evidence": [
-    "git://uritime/urtlog@01f78f9e9a67aaddbb3e4e4a7a332b7266f7e038",
-    "git://heyasa/heyasa@ca251f765a1067888f0ca89c5a6e1b1598df54f2"
+    "github://uritime/urtlog/commit/01f78f9e9a67aaddbb3e4e4a7a332b7266f7e038",
+    "repo://uritime/urtlog/src/urtlog/instrument.py",
+    "repo://uritime/urtlog/tests/test_instrument.py",
+    "github://heyasa/heyasa/commit/ca251f765a1067888f0ca89c5a6e1b1598df54f2"
   ]
 }
 ---

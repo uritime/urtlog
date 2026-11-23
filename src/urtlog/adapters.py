@@ -59,11 +59,18 @@ def adapt_reflex_analysis(
         status = {"success": "succeeded", "ok": "succeeded", "failure": "failed", "failed": "failed"}.get(outcome, "unknown")
         fp = _slug(evt.get("fingerprint") or evt.get("key") or _stable_id("fp", evt), "fp")
         digest = evt.get("evidence_digest")
+        source_id = evt.get("source_event_id")
+        if isinstance(source_id, str) and source_id:
+            identity = {"repo": repo, "op": op_uri.raw, "source_id": source_id}
+        elif not evt.get("occurred_at") and digest:
+            identity = {"repo": repo, "op": op_uri.raw, "digest": digest}
+        else:
+            identity = {"fp": fp, "at": at_us, "op": op_uri.raw}
         in_urn = f"urn:uritime:reflex:source:{_slug(evt.get('source'), 'unknown')}:{int(evt.get('line') or 0)}"
         out_urn = f"urn:uritime:reflex:fingerprint:{fp}"
         records.append(
             UrtEventRecord(
-                event_id=_stable_id("rfx", {"fp": fp, "at": at_us, "op": op_uri.raw}),
+                event_id=_stable_id("rfx", identity),
                 kind="log",
                 source="reflex",
                 urt=UrtTime(at_us=at_us),
@@ -75,7 +82,8 @@ def adapt_reflex_analysis(
                 actor=str(evt.get("actor") or "subactor/reflex"),
                 sensitivity=sensitivity,
                 summary=str(evt.get("summary") or f"{evt.get('event_type')} ({outcome}, occurrences={evt.get('occurrences', 1)})"),
-                metadata={"occurrences": evt.get("occurrences", 1), "fingerprint": fp},
+                metadata={"occurrences": evt.get("occurrences", 1), "fingerprint": fp,
+                          "source_event_id": source_id, "failure_code": evt.get("failure_code")},
             )
         )
 

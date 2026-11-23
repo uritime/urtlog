@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+from pathlib import Path
 import sys
 import threading
 from typing import Any, TextIO
@@ -17,6 +18,23 @@ from .executor import UrtExecutor
 from .registry import UnifiedRegistry
 from .security import AccessContext, UrnVault
 from .store import UrtLogStore
+
+
+def package_version() -> str:
+    """Version of this urtlog build: source-tree ``VERSION``, else installed metadata."""
+    version_file = Path(__file__).resolve().parents[2] / "VERSION"
+    try:
+        text = version_file.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    except OSError:
+        pass
+    try:
+        from importlib.metadata import PackageNotFoundError, version
+
+        return version("uritime-urtlog")
+    except PackageNotFoundError:
+        return "0.0.0+unknown"
 
 
 def _now_us() -> int:
@@ -329,7 +347,7 @@ class UrtMcpServer:
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}, "resources": {}},
-                    "serverInfo": {"name": "uritime-urtlog", "version": "0.3.0"},
+                    "serverInfo": {"name": "uritime-urtlog", "version": package_version()},
                 },
             }
         if method == "tools/list":

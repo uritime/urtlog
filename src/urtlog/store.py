@@ -1,12 +1,14 @@
-"""Dual-layer canonical JSONL + SQLite WAL/FTS5 temporal event store, prefix-tree logic index, and access audit."""
+"""Temporal event store with a recoverable JSONL journal, SQLite indexes and access audit."""
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from contextlib import closing, contextmanager
 import json
 from pathlib import Path
 import sqlite3
 from typing import Any, Iterable
 
+from . import event_journal
 from .dsl import (
     Custody,
     DataRef,
@@ -193,9 +195,12 @@ def _record_from_json(raw: str) -> UrtEventRecord:
 
 
 class UrtLogStore:
-    """Append-only JSONL log + disposable SQLite WAL/FTS5 prefix-tree projection + non-recursive access audit."""
+    """Commit events and pending journal work in SQLite, then durably export JSONL."""
 
-    def __init__(self, state_dir: Path | str, policy: SecurityPolicy | None = None, *, wire_audit_sink: bool = True) -> None:
+    def __init__(
+        self, state_dir: Path | str, policy: SecurityPolicy | None = None, *,
+        wire_audit_sink: bool = True, recover_journal: bool = True,
+    ) -> None:
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.jsonl_path = self.state_dir / "events.jsonl"
@@ -204,7 +209,13 @@ class UrtLogStore:
         self.policy = policy or SecurityPolicy()
         self.conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
-        self.conn.executescript(_SCHEMA_SQL)
+        try:
+            self.conn.executescript(_SCHEMA_SQL + event_journal.SCHEMA)
+            if recover_journal and event_journal.needs_recovery(self.conn):
+                self._recover_event_journal()
+        except BaseException:
+            self.conn.close()
+            raise
         if wire_audit_sink and self.policy.audit_sink is None:
             self.policy.audit_sink = self.record_audit
 
@@ -217,20 +228,36 @@ class UrtLogStore:
     def __exit__(self, *_: Any) -> None:
         self.close()
 
+    @contextmanager
+    def _event_transaction(self):
+        # Keep event writer transactions separate from audit/query connections.
+        with closing(sqlite3.connect(self.db_path, timeout=10.0)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("BEGIN IMMEDIATE")
+            event_journal.recover(conn, self.jsonl_path)
+            yield conn
+
+    def _recover_event_journal(self) -> None:
+        with self._event_transaction():
+            pass
+
     def append(self, record: UrtEventRecord) -> bool:
-        """Append one record idempotently to JSONL + SQLite prefix-tree projection."""
+        """Append a record to SQLite and JSONL, preserving the first record for each event ID."""
         serialized = json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         cust = record.effective_custody
-        with self.conn:
-            cur = self.conn.execute(
+        with self._event_transaction() as conn:
+            cur = conn.execute(
                 """
-                INSERT OR IGNORE INTO events(
+                INSERT INTO events(
                     event_id, kind, source, urt_kind, at_us, range_start_us, range_end_us,
                     step_seconds, anchor, tzid, time_path, uri_raw, op_path, uri_scheme,
                     uri_service, uri_process, uri_action, status, stage, log_type, log_urn,
                     run_id, parent_run_id, call_path, commissioned_by, executed_by,
                     repository, actor, sensitivity, owner_principal, causation_id, summary, record_json
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(event_id) DO NOTHING
                 """,
                 (
                     record.event_id,
@@ -278,18 +305,18 @@ class UrtLogStore:
                 for ref in record.outputs
             ]
             if urn_rows:
-                self.conn.executemany(
+                conn.executemany(
                     "INSERT OR IGNORE INTO event_urns(event_id, direction, urn, res_path, role, digest, sensitivity, planned) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     urn_rows,
                 )
             all_urns = " ".join([*(r.urn for r in record.inputs), *(r.urn for r in record.outputs)])
-            self.conn.execute(
+            conn.execute(
                 "INSERT INTO events_fts(event_id, uri_raw, summary, repository, source, urns) VALUES (?, ?, ?, ?, ?, ?)",
                 (record.event_id, record.uri.raw, record.summary, record.repository or "", record.source, all_urns),
             )
-        with self.jsonl_path.open("a", encoding="utf-8") as fh:
-            fh.write(serialized + "\n")
+            event_journal.stage_append(conn, self.jsonl_path, record.event_id)
+        self._recover_event_journal()
         return True
 
     def append_many(self, records: Iterable[UrtEventRecord]) -> int:

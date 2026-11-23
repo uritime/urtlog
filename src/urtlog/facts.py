@@ -1,0 +1,201 @@
+"""Route evidence-bearing Reflex checks to local OQLLM and correlate their advisories."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import re
+import time
+from typing import TextIO
+
+from .adapters import adapt_reflex_analysis
+from .decision import ABSTENTION_OPTIONS, _post_loopback_json, _validate_probabilities
+from .dsl import DataRef, OperationUri, UrtEventRecord, UrtTime, parse_utc_us
+from .store import UrtLogStore
+
+SOURCE = "reflex-check"
+TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}")
+OPTIONS = {
+    "CHECK_ENVIRONMENT": "Inspect the project's declared dependencies and the actual development environment.",
+    "CHECK_PRODUCER": "Inspect the service, writer and artifact receipt at the failing operations boundary.",
+    "CHECK_VERIFICATION": "Inspect the verification result and the exact source revision with the owning project.",
+    **ABSTENTION_OPTIONS,
+}
+
+
+def _id(*parts: str) -> str:
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+@contextmanager
+def _locked(store: UrtLogStore, scope: str):
+    # Bound the number of locks. A crash releases flock before the next attempt.
+    with (store.state_dir / f".fact-{scope[:2]}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _latest(store: UrtLogStore, scope: str) -> UrtEventRecord | None:
+    row = store.conn.execute(
+        "SELECT event_id FROM events WHERE source=? AND run_id=? ORDER BY at_us DESC, seq DESC LIMIT 1",
+        (SOURCE, scope),
+    ).fetchone()
+    return store.get_record(row[0]) if row else None
+
+
+def _advise(store, first, post_json):
+    receipt_id = "fact-advice-" + first.event_id
+    existing = store.get_record(receipt_id)
+    if existing:
+        return {"advice": "recorded", "receipt": receipt_id, "choice": existing.metadata["choice"]}
+    now = time.time_ns() // 1000
+    last = store.conn.execute(
+        "SELECT MAX(at_us) FROM events WHERE source='oqllm-fact-attempt' AND run_id=?", (first.event_id,)
+    ).fetchone()[0]
+    if last is not None and now - last < 60_000_000:
+        return {"advice": "pending", "reason": "retry_backoff"}
+    store.append(UrtEventRecord(
+        event_id=f"fact-attempt-{_id(first.event_id, str(now))}", kind="log", source="oqllm-fact-attempt",
+        urt=UrtTime(at_us=now), uri=OperationUri.parse("subllm://decision/d1_3b/fact-review"),
+        repository=first.repository, actor=first.actor, owner_principal=first.owner_principal,
+        status="started", causation_id=first.event_id, run_id=first.event_id, inputs=first.outputs,
+    ))
+    fields = first.metadata
+    packet = {
+        "model": "d1:3b", "offline": True, "timeout": 35,
+        "state": {"repository": first.repository, "check": fields["check"], "cause": fields["code"]},
+        "questions": [{"id": "diagnosis", "type": "choice", "options": OPTIONS,
+                       "question": "Which diagnostic should the owner perform first for this observed failure?"}],
+    }
+    started = time.monotonic()
+    try:
+        reply = post_json("http://127.0.0.1:11437", "/v1/decide", packet, 35)
+        scores = _validate_probabilities(reply.get("probabilities", {}).get("diagnosis"), set(OPTIONS))
+    except (ValueError, AttributeError, TypeError, OSError) as exc:
+        return {"advice": "pending", "reason": type(exc).__name__}
+    winners = [key for key, prob in scores.items() if prob == max(scores.values())]
+    choice = winners[0] if len(winners) == 1 else "CLARIFY"
+    elapsed_ms = round(1000 * (time.monotonic() - started), 2)
+    store.append(UrtEventRecord(
+        event_id=receipt_id, kind="log", source="oqllm-fact-advice", urt=UrtTime(at_us=time.time_ns() // 1000),
+        uri=OperationUri.parse("subllm://decision/d1_3b/fact-review"), status="succeeded",
+        repository=first.repository, actor="model:d1:3b", owner_principal=first.owner_principal,
+        causation_id=first.event_id, log_type="audit", inputs=first.outputs,
+        outputs=(DataRef(urn=f"urn:uritime:fact-advice:{first.event_id}", role="verdict"),),
+        summary=choice, metadata={"choice": choice, "probabilities": scores, "elapsed_ms": elapsed_ms,
+                                  "advisory_only": True, "execution_allowed": False},
+    ))
+    return {"advice": "received", "receipt": receipt_id, "choice": choice, "elapsed_ms": elapsed_ms}
+
+
+def _transition(status, active, late):
+    if late:
+        return "historical"
+    if status == "failed":
+        return "repeat" if active else "opened"
+    return "recovered" if active else "healthy"
+
+
+def observe_check(store, event, *, principal, post_json=_post_loopback_json):
+    """A producer must name the same check, target and cause on a verified recovery."""
+    if event.get("event_type") != "check.fact":
+        return None
+    check, code = event.get("operation"), event.get("failure_code")
+    repo, target = event.get("repository"), event.get("task_id") or "repository"
+    source_id, digest = event.get("source_event_id"), event.get("evidence_digest")
+    outcome, at = event.get("outcome"), event.get("occurred_at")
+    if (not all(isinstance(v, str) and TOKEN.fullmatch(v) for v in (code, target, check))
+        or not check.startswith(("dev.", "ops.")) or not isinstance(repo, str)
+        or len(repo.split("/")) != 2 or not all(TOKEN.fullmatch(p) for p in repo.split("/"))
+        or not isinstance(source_id, str) or not 0 < len(source_id) <= 256
+        or not isinstance(digest, str) or not re.fullmatch("[0-9a-fA-F]{64}", digest)
+        or outcome not in ("failure", "success") or not isinstance(at, str) or not at):
+        raise ValueError("incomplete check.fact evidence, check identity or outcome")
+    at_us = parse_utc_us(at)
+    scope = _id(principal, repo, check, target, code)
+    eid = "fact-" + _id(scope, source_id)
+    status = "failed" if outcome == "failure" else "succeeded"
+    with _locked(store, scope):
+        latest = _latest(store, scope)
+        existing = store.get_record(eid)
+        if existing:
+            if (existing.status, existing.urt.at_us, existing.inputs[0].digest) != (
+                status, at_us, "ni:///sha-256;" + digest.lower()
+            ):
+                raise ValueError("source event id reused with conflicting evidence")
+            observation = existing
+        else:
+            if latest and latest.urt.at_us == at_us and latest.status != status:
+                raise ValueError("conflicting check outcomes at the same timestamp")
+            late = latest is not None and at_us < latest.urt.at_us
+            active = latest is not None and latest.status == "failed"
+            transition = _transition(status, active, late)
+            episode = latest.metadata["episode"] if active and not late else None
+            if transition == "opened":
+                episode = eid
+            reflex = adapt_reflex_analysis({"events": [event]})[0]
+            store.append(reflex)
+            observation = UrtEventRecord(
+                event_id=eid, kind="log", source=SOURCE, urt=UrtTime(at_us=at_us),
+                uri=OperationUri.parse(f"check://reflex/{check}/{code}"), repository=repo,
+                actor="subactor/reflex", owner_principal=principal, run_id=scope, status=status,
+                causation_id=episode if episode != eid else None, summary=transition,
+                inputs=(DataRef(urn=f"urn:uritime:evidence:{_id(source_id)}", role="evidence",
+                                digest="ni:///sha-256;" + digest.lower()), *reflex.outputs),
+                outputs=(DataRef(urn=f"urn:uritime:check:{eid}", role="observation"),),
+                metadata={"transition": transition, "check": check, "code": code, "target": target,
+                          "episode": episode, "source_event_id": source_id, "reflex_event_id": reflex.event_id},
+            )
+            store.append(observation)
+            if not late:
+                latest = observation
+        result = {"event_id": eid, "transition": observation.metadata["transition"],
+                  "episode": observation.metadata["episode"], "replay": bool(existing)}
+        if (latest and latest.status == "failed" and result["episode"] == latest.metadata["episode"]):
+            first = store.get_record(result["episode"])
+            result.update(_advise(store, first, post_json))
+        return result
+
+
+def retry_facts(store, *, principal, limit=20, post_json=_post_loopback_json):
+    """Retry current pending failures, including a crash after persisting the observation."""
+    rows = store.conn.execute(
+        """SELECT e.event_id, e.run_id FROM events e
+           WHERE e.source=? AND e.owner_principal=? AND e.summary='opened'
+             AND NOT EXISTS (SELECT 1 FROM events a WHERE a.event_id='fact-advice-' || e.event_id)
+             AND NOT EXISTS (SELECT 1 FROM events r WHERE r.causation_id=e.event_id AND r.summary='recovered'
+                             AND r.source=e.source)
+             AND NOT EXISTS (SELECT 1 FROM events t WHERE t.run_id=e.event_id
+                             AND t.source='oqllm-fact-attempt' AND t.at_us>?)
+           ORDER BY COALESCE((SELECT MAX(t.at_us) FROM events t
+                              WHERE t.run_id=e.event_id AND t.source='oqllm-fact-attempt'), 0), e.seq
+           LIMIT ?""", (SOURCE, principal, time.time_ns() // 1000 - 60_000_000, limit),
+    ).fetchall()
+    results = []
+    for eid, scope in rows:
+        with _locked(store, scope):
+            latest = _latest(store, scope)
+            if latest and latest.status == "failed" and latest.metadata["episode"] == eid:
+                results.append({"episode": eid, **_advise(store, store.get_record(eid), post_json)})
+    return results
+
+
+def stream_facts(store, stream: TextIO, output: TextIO, *, principal):
+    """Consume one Reflex observation per line and flush its receipt immediately."""
+    failed = False
+    for line in stream:
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+            if not isinstance(event, dict) or event.get("schema") != "reflex.observation/v1":
+                raise ValueError("expected reflex.observation/v1")
+            result = observe_check(store, event, principal=principal)
+            if result is None:
+                continue
+        except ValueError as exc:
+            result = {"error": str(exc)}
+        print(json.dumps(result), file=output, flush=True)
+        failed |= "error" in result or result.get("advice") == "pending"
+    return int(failed)

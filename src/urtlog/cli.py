@@ -170,6 +170,11 @@ def main(argv: list[str] | None = None) -> int:
     p_parse.add_argument("line")
 
     p_ing = sub.add_parser("ingest", help="Ingest native JSON/SQLite from reflex, diagit, monag, heyasa, or willman")
+    p_ing.add_argument("--advise-facts", action="store_true",
+                       help="Ask local OQLLM on first evidenced dev/ops check.fact failure in a Reflex analysis")
+    sub.add_parser("ingest-facts", help="Read Reflex check observations (JSONL) from stdin and emit each OQLLM receipt immediately")
+    p_retry = sub.add_parser("retry-facts", help="Retry pending OQLLM advisories for open check facts")
+    p_retry.add_argument("--limit", type=int, choices=range(1, 101), metavar="1..100", default=20)
     p_ing.add_argument("--source", required=True, choices=("reflex", "diagit", "monag", "heyasa", "willman"))
     p_ing.add_argument("--file", type=Path, required=True)
     p_ing.add_argument("--limit", type=int, default=1000)
@@ -301,7 +306,18 @@ def main(argv: list[str] | None = None) -> int:
             inserted = store.append(rec)
             print(json.dumps({"inserted": inserted, "event_id": rec.event_id, "dsl": rec.to_dsl()}, indent=2))
             return 0
+        if args.cmd == "ingest-facts":
+            from .facts import stream_facts
+            return stream_facts(store, sys.stdin, sys.stdout, principal=ctx.principal)
+        if args.cmd == "retry-facts":
+            from .facts import retry_facts
+            results = retry_facts(store, principal=ctx.principal, limit=args.limit)
+            print(json.dumps({"facts": results}, indent=2))
+            return int(any("error" in r or r.get("advice") == "pending" for r in results))
         if args.cmd == "ingest":
+            if args.advise_facts and args.source != "reflex":
+                parser.error("--advise-facts requires --source reflex")
+            results = []
             if args.source == "heyasa":
                 count = store.append_many(adapt_heyasa_urievents_sqlite(args.file, limit=args.limit))
             elif args.source == "willman":
@@ -309,9 +325,28 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 payload = json.loads(args.file.read_text(encoding="utf-8"))
                 adapter = {"reflex": adapt_reflex_analysis, "diagit": adapt_diagit_findings, "monag": adapt_monag_snapshot}[args.source]
+                if args.advise_facts and payload.get("schema") != "reflex.analysis/v1":
+                    parser.error("--advise-facts requires reflex.analysis/v1")
                 count = store.append_many(adapter(payload))
-            print(json.dumps({"source": args.source, "inserted": count}, indent=2))
-            return 0
+                if args.advise_facts:
+                    from .facts import observe_check
+                    events = [e for e in payload.get("events", []) if isinstance(e, dict) and e.get("event_type") == "check.fact"]
+                    timed = []
+                    for event in events:
+                        try:
+                            timed.append((parse_utc_us(str(event.get("occurred_at") or "")), event))
+                        except ValueError:
+                            results.append({"error": "invalid occurred_at"})
+                    for _, event in sorted(timed, key=lambda pair: pair[0]):
+                        try:
+                            results.append(observe_check(store, event, principal=ctx.principal))
+                        except ValueError as exc:
+                            results.append({"error": str(exc)})
+            report = {"source": args.source, "inserted": count}
+            if args.advise_facts:
+                report["facts"] = results
+            print(json.dumps(report, indent=2))
+            return int(any("error" in r or r.get("advice") == "pending" for r in results))
         if args.cmd == "query":
             rows = store.query(
                 ctx,

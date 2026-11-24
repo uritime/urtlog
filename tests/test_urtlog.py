@@ -338,6 +338,47 @@ def test_adapters_polyglot_catalog_and_heyasa_brief_benchmark(tmp_path: Path) ->
         assert elapsed_ms < 250.0  # comfortably fast even under host load
 
 
+def test_failure_brief_matches_full_brief_without_plan_or_audit_queries(tmp_path: Path, monkeypatch) -> None:
+    now_us = parse_utc_us("2026-11-25T00:00:00Z")
+    records = [
+        UrtEventRecord(
+            event_id=event_id,
+            kind="log",
+            source="canary",
+            urt=UrtTime(at_us=now_us - offset_us),
+            uri=OperationUri.parse(f"proc://taskand/queue/{event_id}"),
+            repository=repository,
+            status=status,
+        )
+        for event_id, repository, offset_us, status in (
+            ("recent-error", "heyasa/taskand", 1, "failed"),
+            ("recent-ok", "heyasa/taskand", 2, "succeeded"),
+            ("old-error", "heyasa/taskand", 61_000_000, "failed"),
+            ("other-repo", "heyasa/examples", 1, "failed"),
+        )
+    ]
+    with UrtLogStore(tmp_path / "store") as store:
+        store.append_many(records)
+        bounds = {"now_us": now_us, "window_seconds": 60, "repository": "heyasa/taskand"}
+        full = store.heyasa_brief(HEYASA, **bounds)
+
+        def unexpected(*args, **kwargs):
+            raise AssertionError("Failure context must not query plans or access audit.")
+
+        monkeypatch.setattr(store, "plan_dag", unexpected)
+        monkeypatch.setattr(store, "access_insights", unexpected)
+        brief = store.failure_brief(HEYASA, **bounds)
+
+    assert brief["schema"] == "uritime.urtlog.failure-brief/v1"
+    assert brief["recent_log_count"] == 2
+    assert brief["failure_count"] == 1
+    assert brief["failure_op_families"] == [{"op_family": "op/proc/taskand/queue", "failures": 1}]
+    assert {**brief, "schema": full["schema"]} == {
+        key: full[key] for key in ("schema", "principal", "window", "recent_log_count",
+                                   "failure_count", "failure_op_families", "top_failure_hotspots")
+    }
+
+
 def test_dual_mode_plan_and_log_execution_pipeline_with_frameworks(tmp_path: Path) -> None:
     """Prove the exact same UrtEventRecord schema handles both temporal logging and scheduled execution."""
     # Create a real local Paxlet package (`paxlet/0.1` registry + paxlet.json + Python entrypoint)

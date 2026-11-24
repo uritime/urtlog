@@ -819,7 +819,7 @@ class UrtLogStore:
             "cycle_event_ids": cycle_ids,
         }
 
-    def heyasa_brief(
+    def failure_brief(
         self,
         ctx: AccessContext,
         *,
@@ -827,7 +827,7 @@ class UrtLogStore:
         window_seconds: int = 7200,
         repository: str | None = None,
     ) -> dict[str, Any]:
-        """Compact, high-signal temporal + logic-tree + access brief so Heyasa never loses context."""
+        """Summarize recent ACL-projected logs without querying plans or access audit."""
         since_us = now_us - int(window_seconds) * 1_000_000
         recent_logs = self.query(ctx, kind="log", repository=repository, since_us=since_us, until_us=now_us, limit=250)
         failures = [e for e in recent_logs if e["status"] in {"failed", "unknown"}]
@@ -841,14 +841,8 @@ class UrtLogStore:
             {"uri": uri, "failures": count}
             for uri, count in sorted(by_uri.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
         ]
-        dag = self.plan_dag(ctx, repository=repository)
-        due_now = [
-            step for step in dag["steps"]
-            if not step["depends_on"] and parse_utc_us(step["at"]) <= now_us
-        ]
-        insights = self.access_insights(ctx, since_us=since_us, until_us=now_us)
         return {
-            "schema": "uritime.urtlog.heyasa-brief/v2",
+            "schema": "uritime.urtlog.failure-brief/v1",
             "principal": ctx.principal,
             "window": {"since": format_utc_us(since_us), "until": format_utc_us(now_us)},
             "recent_log_count": len(recent_logs),
@@ -858,6 +852,28 @@ class UrtLogStore:
                 {"op_family": fam, "failures": cnt}
                 for fam, cnt in sorted(by_op_family.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
             ],
+        }
+
+    def heyasa_brief(
+        self,
+        ctx: AccessContext,
+        *,
+        now_us: int,
+        window_seconds: int = 7200,
+        repository: str | None = None,
+    ) -> dict[str, Any]:
+        """Summarize recent failures together with plans and access insights."""
+        brief = self.failure_brief(ctx, now_us=now_us, window_seconds=window_seconds, repository=repository)
+        dag = self.plan_dag(ctx, repository=repository)
+        due_now = [
+            step for step in dag["steps"]
+            if not step["depends_on"] and parse_utc_us(step["at"]) <= now_us
+        ]
+        since_us = now_us - int(window_seconds) * 1_000_000
+        insights = self.access_insights(ctx, since_us=since_us, until_us=now_us)
+        return {
+            **brief,
+            "schema": "uritime.urtlog.heyasa-brief/v2",
             "planned_dag_ok": dag["ok"],
             "planned_steps_count": len(dag["steps"]),
             "ready_to_execute_now": due_now[:10],

@@ -1,5 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
+from http.client import IncompleteRead
 import json
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -21,6 +23,81 @@ def decisions(calls):
         assert origin == "http://127.0.0.1:11437" and path == "/v1/decide"
         return {"probabilities": {"diagnosis": {k: int(k == "CHECK_PRODUCER") for k in OPTIONS}}}
     return post
+
+
+def test_timeout_is_durable_and_successful_retry_keeps_the_episode(tmp_path, monkeypatch):
+    wall_ns = 1_800_000_000_000_000_000
+    now = [wall_ns]
+    monotonic = [0]
+    monkeypatch.setattr("urtlog.facts.time.time_ns", lambda: now[0])
+    monkeypatch.setattr("urtlog.facts.time.monotonic_ns", lambda: monotonic[0])
+
+    def timeout(origin, path, packet, limit):
+        assert limit == packet["timeout"] == 35
+        monotonic[0] += 35_000_000_000
+        now[0] += 35_000_000_000
+        raise TimeoutError("private provider message")
+
+    with UrtLogStore(tmp_path) as store:
+        first = observe_check(store, sample(), principal="ops", post_json=timeout)
+        assert first["advice"] == "pending" and first["reason"] == "TimeoutError"
+        assert first["elapsed_ms"] == 35000
+
+    with UrtLogStore(tmp_path) as store:
+        started = store.get_record(first["attempt_id"])
+        failed = store.get_record(first["error_event_id"])
+        assert (started.status, failed.status, failed.stage) == ("started", "failed", "completed")
+        assert started.run_id == failed.run_id == first["episode"] == started.causation_id
+        assert failed.causation_id == started.event_id == failed.metadata["attempt_id"]
+        assert (failed.repository, failed.owner_principal) == ("semcod/monag", "ops")
+        assert failed.metadata["failure_kind"] == "timeout"
+        assert failed.metadata["error_type"] == "TimeoutError"
+        assert failed.metadata["elapsed_ms"] == (failed.urt.end_us - failed.urt.start_us) / 1000 == 35000
+        assert failed.urt.at_us == failed.urt.end_us
+        assert failed.metadata["timeout_seconds"] == started.metadata["timeout_seconds"] == 35
+        assert failed.metadata["retry_not_before_us"] == wall_ns // 1000 + 60_000_000
+        before = store.conn.execute("SELECT count(*) FROM events").fetchone()[0]
+        assert observe_check(store, sample(), principal="ops", post_json=timeout)["reason"] == "retry_backoff"
+        assert retry_facts(store, principal="ops", post_json=timeout) == []
+        assert store.conn.execute("SELECT count(*) FROM events").fetchone()[0] == before
+
+        now[0] = wall_ns + 60_000_000_000
+        calls = []
+        def reply(*args):
+            monotonic[0] += 100_000_000
+            return decisions(calls)(*args)
+        retried, = retry_facts(store, principal="ops", post_json=reply)
+        receipt = store.get_record(retried["receipt"])
+        assert receipt.run_id == receipt.causation_id == first["episode"]
+        assert receipt.metadata["attempt_id"] != started.event_id
+        assert store.get_record(receipt.metadata["attempt_id"]).run_id == first["episode"]
+        assert receipt.metadata["elapsed_ms"] == (receipt.urt.end_us - receipt.urt.start_us) / 1000 == 100
+        assert observe_check(store, sample(), principal="ops", post_json=reply)["receipt"] == receipt.event_id
+        assert len(calls) == 1
+    assert "private provider message" not in (tmp_path / "events.jsonl").read_text()
+
+
+@pytest.mark.parametrize(("error", "kind", "http_status"), [
+    (HTTPError("http://private-host/", 503, "private provider message", {}, None), "http_error", 503),
+    (URLError(TimeoutError("private provider message")), "timeout", None),
+    (URLError(ConnectionRefusedError("private provider message")), "transport_error", None),
+    (IncompleteRead(b"private provider message"), "transport_error", None),
+    (None, "invalid_response", None),
+])
+def test_provider_failure_records_only_diagnostic_fields(tmp_path, error, kind, http_status):
+    def respond(*args):
+        if error:
+            raise error
+        return {"probabilities": {"diagnosis": "private provider message"}}
+
+    with UrtLogStore(tmp_path) as store:
+        result = observe_check(store, sample(), principal="ops", post_json=respond)
+        failed = store.get_record(result["error_event_id"])
+        assert failed.metadata["failure_kind"] == kind
+        assert failed.metadata.get("http_status") == http_status
+        assert failed.urt.urt_kind == "interval"
+    journal = (tmp_path / "events.jsonl").read_text()
+    assert "private provider message" not in journal and "private-host" not in journal
 
 
 def test_native_replay_and_source_scope():

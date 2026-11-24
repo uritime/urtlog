@@ -9,8 +9,10 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 GOVERNANCE = ROOT / ".governance"
-CI_BACKED_PACKS = ("wellmanifest/new-project", "wellmanifest/git-lifecycle")
-PACKS_AWAITING_PROTECTION = (*CI_BACKED_PACKS, "wellmanifest/merge", "wellmanifest/validation-attestation")
+PACKS_AWAITING_PROTECTION = (
+    "wellmanifest/new-project", "wellmanifest/git-lifecycle",
+    "wellmanifest/merge", "wellmanifest/validation-attestation",
+)
 
 
 def test_baseline_has_only_documented_hosted_protection_gaps():
@@ -28,8 +30,17 @@ def test_baseline_has_only_documented_hosted_protection_gaps():
     assert not unexpected, unexpected
 
 
-@pytest.mark.parametrize("pack", CI_BACKED_PACKS)
-def test_pack_keeps_its_measured_ci_level(pack):
+# Update an expectation only alongside independent evidence for a new level.
+@pytest.mark.parametrize(("pack", "measured_level"), [
+    ("wellmanifest/docs", "S2"),
+    ("wellmanifest/git-lifecycle", "S3"),
+    ("wellmanifest/merge", "S0"),
+    ("wellmanifest/new-project", "S3"),
+    ("wellmanifest/ticket-lifecycle", "S3"),
+    ("wellmanifest/validation-attestation", "S0"),
+    ("wellmanifest/worktrees", "S2"),
+])
+def test_pack_matches_its_reviewed_evidence_level(pack, measured_level):
     adoption = json.loads((GOVERNANCE / "standard-adoption.json").read_text())
     levels = {item["id"]: item["level"] for item in adoption["adoptions"]}
-    assert levels[pack] in {"S3", "S4", "S5"}
+    assert levels[pack] == measured_level

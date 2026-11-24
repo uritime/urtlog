@@ -13,7 +13,7 @@ Exercise the actual repository standard-pack checker from the ordinary pytest en
 ## Acceptance criteria
 
 - Detect a removed declaration or a mismatched local projection.
-- Preserve evidence for already measured levels while reporting the four outstanding S4 requirements.
+- Assert all seven independently measured levels exactly. Update the expectation when the adoption record has newly reviewed evidence, and keep the four outstanding S4 requirements visible.
 
 ## Tracking boundary
 

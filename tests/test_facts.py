@@ -110,3 +110,32 @@ def test_stream_recovers_from_malformed_input_and_flushes_receipt(tmp_path):
         observation = store.get_record(result["event_id"])
         native = store.get_record(observation.metadata["reflex_event_id"])
         assert native.outputs[0] in observation.inputs
+
+
+def test_moved_envelope_preserves_producer_evidence(tmp_path):
+    proof = "sha256:" + "c" * 64
+    calls = []
+    event = sample(exemplar_ref=proof)
+    archived = dict(event, evidence_digest="b" * 64, source="archive.jsonl", line=8)
+    with UrtLogStore(tmp_path) as store:
+        first = observe_check(store, event, principal="ops", post_json=decisions(calls))
+        replay = observe_check(store, archived, principal="ops", post_json=decisions(calls))
+        assert replay["receipt"] == first["receipt"] and replay["replay"] and len(calls) == 1
+        for changed in (dict(archived, exemplar_ref="sha256:" + "d"*64), dict(event, exemplar_ref=None)):
+            with pytest.raises(ValueError, match="conflicting evidence"):
+                observe_check(store, changed, principal="ops", post_json=decisions(calls))
+
+
+def test_pre_upgrade_record_binds_only_from_original_envelope(tmp_path):
+    calls = []
+    original = sample()
+    marked = dict(original, exemplar_ref="sha256:" + "c" * 64)
+    moved = dict(marked, evidence_digest="e" * 64)
+    with UrtLogStore(tmp_path) as store:
+        first = observe_check(store, original, principal="ops", post_json=decisions(calls))
+        with pytest.raises(ValueError, match="conflicting evidence"):
+            observe_check(store, moved, principal="ops", post_json=decisions(calls))
+        assert observe_check(store, marked, principal="ops", post_json=decisions(calls))["receipt"] == first["receipt"]
+    with UrtLogStore(tmp_path) as store:
+        assert observe_check(store, moved, principal="ops", post_json=decisions(calls))["replay"]
+    assert len(calls) == 1

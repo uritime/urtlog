@@ -97,6 +97,39 @@ def _transition(status, active, late):
     return "recovered" if active else "healthy"
 
 
+def _producer_digest(event):
+    ref = event.get("exemplar_ref")
+    if isinstance(ref, str) and re.fullmatch(r"sha256:[0-9a-fA-F]{64}", ref):
+        return ref.lower()
+    return None
+
+
+def _verify_replay(store, observation, status, at_us, digest, proof):
+    if observation.status != status or observation.urt.at_us != at_us:
+        raise ValueError("source event id reused with conflicting evidence")
+    first_digest = observation.inputs[0].digest
+    same_envelope = first_digest == "ni:///sha-256;" + digest.lower()
+    binding_id = "fact-proof-" + observation.event_id
+    expected = observation.metadata.get("producer_digest")
+    if expected is None:
+        binding = store.get_record(binding_id)
+        if binding:
+            expected = binding.metadata["producer_digest"]
+    if expected:
+        if expected != proof:
+            raise ValueError("source event id reused with conflicting evidence")
+    elif not same_envelope:
+        raise ValueError("source event id reused with conflicting evidence")
+    elif proof:
+        # An original envelope can bind a pre-upgrade receipt without rewriting its history.
+        store.append(UrtEventRecord(
+            event_id=binding_id, kind="log", source="reflex-check-proof", urt=observation.urt,
+            uri=observation.uri, inputs=observation.inputs, repository=observation.repository,
+            actor=observation.actor, owner_principal=observation.owner_principal,
+            causation_id=observation.event_id, metadata={"producer_digest": proof},
+        ))
+
+
 def observe_check(store, event, *, principal, post_json=_post_loopback_json):
     """A producer must name the same check, target and cause on a verified recovery."""
     if event.get("event_type") != "check.fact":
@@ -116,14 +149,12 @@ def observe_check(store, event, *, principal, post_json=_post_loopback_json):
     scope = _id(principal, repo, check, target, code)
     eid = "fact-" + _id(scope, source_id)
     status = "failed" if outcome == "failure" else "succeeded"
+    proof = _producer_digest(event)
     with _locked(store, scope):
         latest = _latest(store, scope)
         existing = store.get_record(eid)
         if existing:
-            if (existing.status, existing.urt.at_us, existing.inputs[0].digest) != (
-                status, at_us, "ni:///sha-256;" + digest.lower()
-            ):
-                raise ValueError("source event id reused with conflicting evidence")
+            _verify_replay(store, existing, status, at_us, digest, proof)
             observation = existing
         else:
             if latest and latest.urt.at_us == at_us and latest.status != status:
@@ -145,7 +176,8 @@ def observe_check(store, event, *, principal, post_json=_post_loopback_json):
                                 digest="ni:///sha-256;" + digest.lower()), *reflex.outputs),
                 outputs=(DataRef(urn=f"urn:uritime:check:{eid}", role="observation"),),
                 metadata={"transition": transition, "check": check, "code": code, "target": target,
-                          "episode": episode, "source_event_id": source_id, "reflex_event_id": reflex.event_id},
+                          "episode": episode, "source_event_id": source_id, "reflex_event_id": reflex.event_id,
+                          "producer_digest": proof},
             )
             store.append(observation)
             if not late:

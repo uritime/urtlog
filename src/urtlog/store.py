@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import json
 from pathlib import Path
 import sqlite3
@@ -229,25 +229,35 @@ class UrtLogStore:
         self.close()
 
     @contextmanager
-    def _event_transaction(self):
-        # Keep event writer transactions separate from audit/query connections.
-        with closing(sqlite3.connect(self.db_path, timeout=10.0)) as conn, conn:
+    def _event_connection(self):
+        with closing(sqlite3.connect(self.db_path, timeout=10.0)) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA synchronous=FULL")
+            yield conn
+
+    @contextmanager
+    def _event_transaction(self, connection: sqlite3.Connection | None = None):
+        # Event writes are isolated from audit/query work. A caller can reuse
+        # its connection without holding a transaction between records.
+        writer = self._event_connection() if connection is None else nullcontext(connection)
+        with writer as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             event_journal.recover(conn, self.jsonl_path)
             yield conn
 
-    def _recover_event_journal(self) -> None:
-        with self._event_transaction():
+    def _recover_event_journal(self, connection: sqlite3.Connection | None = None) -> None:
+        with self._event_transaction(connection):
             pass
 
     def append(self, record: UrtEventRecord) -> bool:
         """Append a record to SQLite and JSONL, preserving the first record for each event ID."""
+        return self._append_record(record, None)
+
+    def _append_record(self, record: UrtEventRecord, connection: sqlite3.Connection | None) -> bool:
         serialized = json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         cust = record.effective_custody
-        with self._event_transaction() as conn:
+        with self._event_transaction(connection) as conn:
             cur = conn.execute(
                 """
                 INSERT INTO events(
@@ -316,11 +326,19 @@ class UrtLogStore:
                 (record.event_id, record.uri.raw, record.summary, record.repository or "", record.source, all_urns),
             )
             event_journal.stage_append(conn, self.jsonl_path, record.event_id)
-        self._recover_event_journal()
+        self._recover_event_journal(connection)
         return True
 
     def append_many(self, records: Iterable[UrtEventRecord]) -> int:
-        return sum(1 for rec in records if self.append(rec))
+        """Append a stream using one connection and independent record commits."""
+        iterator = iter(records)
+        try:
+            first = next(iterator)
+        except StopIteration:
+            return 0
+        with self._event_connection() as connection:
+            inserted = int(self._append_record(first, connection))
+            return inserted + sum(1 for record in iterator if self._append_record(record, connection))
 
     def record_audit(self, entry: AccessAuditEntry) -> bool:
         """Append a non-recursive SOA/POA/URN access audit record to `access_audit` + `audit.jsonl`."""

@@ -5,6 +5,7 @@ from collections import defaultdict, deque
 from contextlib import closing, contextmanager, nullcontext
 import json
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any, Iterable
 
@@ -516,7 +517,9 @@ class UrtLogStore:
         if text_query:
             joins.append("JOIN events_fts f ON f.event_id = e.event_id")
             clauses.append("events_fts MATCH ?")
-            params.append(text_query)
+            # FTS5 interprets a bare hyphen outside a phrase as query syntax.
+            term = text_query.strip()
+            params.append(f'"{term}"' if re.fullmatch(r"\w+(?:-\w+)+", term) else text_query)
 
         order_dir = "ASC" if order_asc else "DESC"
         sql = "SELECT DISTINCT e.record_json, e.at_us, e.seq FROM events e " + " ".join(joins)

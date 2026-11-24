@@ -170,6 +170,26 @@ def test_security_redaction_drop_and_vault_isolation(tmp_path: Path) -> None:
         assert store.query(GUEST, text_query="validator") == []
 
 
+def test_full_text_query_accepts_hyphenated_identifiers(tmp_path: Path) -> None:
+    with UrtLogStore(tmp_path / "store") as store:
+        for event_id, summary in (
+            ("matching-ticket", "Discovery failed for PLF-30356"),
+            ("other-event", "Discovery reopened before PLF assigned 30356"),
+        ):
+            store.append(UrtEventRecord(
+                event_id=event_id,
+                kind="log",
+                source="validator-agent",
+                urt=UrtTime(at_us=parse_utc_us("2026-11-24T20:00:00Z")),
+                uri=OperationUri.parse("proc://test/planfile/discovery/v1"),
+                summary=summary,
+            ))
+
+        for text_query in (" PLF-30356 ", '"PLF-30356"', "discovery NOT reopened"):
+            rows = store.query(ADMIN, text_query=text_query)
+            assert [row["event_id"] for row in rows] == ["matching-ticket"]
+
+
 def test_lineage_and_future_dsl_plan_dag_with_cycle_detection(tmp_path: Path) -> None:
     with UrtLogStore(tmp_path / "store") as store:
         step2 = parse_dsl_line(

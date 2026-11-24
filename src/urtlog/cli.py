@@ -174,7 +174,9 @@ def main(argv: list[str] | None = None) -> int:
     p_ing = sub.add_parser("ingest", help="Ingest native JSON/SQLite from reflex, diagit, monag, heyasa, or willman")
     p_ing.add_argument("--advise-facts", action="store_true",
                        help="Ask local OQLLM on first evidenced dev/ops check.fact failure in a Reflex analysis")
-    sub.add_parser("ingest-facts", help="Read Reflex check observations (JSONL) from stdin and emit each OQLLM receipt immediately")
+    facts = sub.add_parser("ingest-facts", help="Read Reflex check observations (JSONL) from stdin and emit each receipt")
+    facts.add_argument("--defer-advice", action="store_true",
+                       help="Persist facts immediately and leave active failures for retry-facts under the same principal")
     p_retry = sub.add_parser("retry-facts", help="Retry pending OQLLM advisories for open check facts")
     p_retry.add_argument("--limit", type=int, choices=range(1, 101), metavar="1..100", default=20)
     p_ing.add_argument("--source", required=True, choices=("reflex", "diagit", "monag", "heyasa", "willman"))
@@ -310,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.cmd == "ingest-facts":
             from .facts import stream_facts
-            return stream_facts(store, sys.stdin, sys.stdout, principal=ctx.principal)
+            return stream_facts(store, sys.stdin, sys.stdout, principal=ctx.principal, defer_advice=args.defer_advice)
         if args.cmd == "retry-facts":
             from .facts import retry_facts
             results = retry_facts(store, principal=ctx.principal, limit=args.limit)

@@ -288,3 +288,65 @@ def test_reflex_evidence_keeps_supported_source_line_forms(line, expected):
 def test_reflex_rejects_unusable_source_lines_without_echoing_input(line):
     with pytest.raises(ValueError, match="^invalid Reflex source line$"):
         adapt_reflex_analysis({"events": [sample(line=line)]})
+
+
+def test_deferred_cli_persists_independent_checks_and_retry_after_restart(tmp_path, monkeypatch, capsys):
+    from io import StringIO
+
+    first = sample(1, schema="reflex.observation/v1")
+    second = sample(2, schema="reflex.observation/v1", operation="dev.build")
+    recovered = dict(first, source_event_id="healthy", occurred_at="2026-11-23T19:00:03Z", outcome="success")
+    context = ["--state", str(tmp_path), "--principal", "ops"]
+    monkeypatch.setattr("urtlog.facts._advise", lambda *args: pytest.fail("ingest waited on the model"))
+    def ingest(*events):
+        monkeypatch.setattr("sys.stdin", StringIO("".join(json.dumps(event) + "\n" for event in events)))
+        assert main(context + ["ingest-facts", "--defer-advice"]) == 0
+        return [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+
+    opened, other, repeat, closed = ingest(first, second, second, recovered)
+    assert opened["advice"] == other["advice"] == repeat["advice"] == "queued"
+    assert repeat["replay"] and repeat["episode"] == other["episode"]
+    assert closed["transition"] == "recovered" and closed["episode"] == opened["episode"]
+    monkeypatch.undo()
+    calls = []
+    with UrtLogStore(tmp_path) as store:
+        assert retry_facts(store, principal="different-owner", post_json=decisions(calls)) == []
+        result, = retry_facts(store, principal="ops", post_json=decisions(calls))
+        assert result["episode"] == other["episode"]
+        assert retry_facts(store, principal="ops", post_json=decisions(calls)) == []
+    replay, = ingest(second)
+    assert replay["advice"] == "recorded" and replay["receipt"] == result["receipt"]
+    assert len(calls) == 1
+
+
+def test_deferred_input_continues_while_worker_is_waiting_on_model(tmp_path):
+    from threading import Event
+
+    entered, release = Event(), Event()
+    def blocked_model(*args):
+        entered.set()
+        assert release.wait(10)
+        return decisions([])(*args)
+
+    with UrtLogStore(tmp_path) as store:
+        opened = observe_check(store, sample(), principal="ops", defer_advice=True)
+    def worker():
+        with UrtLogStore(tmp_path) as store:
+            return retry_facts(store, principal="ops", post_json=blocked_model)
+    def ingest():
+        with UrtLogStore(tmp_path) as store:
+            # The same check must be accepted even while its first advice is in flight.
+            repeat = observe_check(store, sample(2), principal="ops", defer_advice=True)
+            independent = observe_check(store, sample(3, operation="dev.build"), principal="ops", defer_advice=True)
+            return repeat, independent
+    with ThreadPoolExecutor(2) as pool:
+        pending = pool.submit(worker)
+        try:
+            assert entered.wait(5)
+            repeat, other = pool.submit(ingest).result(timeout=3)
+            assert repeat["episode"] == opened["episode"] and other["episode"] != opened["episode"]
+            assert repeat["advice"] == other["advice"] == "queued"
+        finally:
+            release.set()
+        advice, = pending.result()
+    assert advice["episode"] == opened["episode"]

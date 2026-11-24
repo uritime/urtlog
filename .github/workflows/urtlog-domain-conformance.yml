@@ -1,0 +1,40 @@
+name: URTLog domain conformance
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  conformance:
+    name: URTLog / ${{ matrix.domain }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - domain: merge
+            revision: a0cefaf5b9a184cd993d23c8d0d9ad50ec419624
+          - domain: validation-attestation
+            revision: 0a71849427b9618e17933375c050532b7c4752dc
+    steps:
+      - name: Check out URTLog
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: urtlog
+          persist-credentials: false
+      - name: Check out the domain verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: wellmanifest/${{ matrix.domain }}
+          ref: ${{ matrix.revision }}
+          path: domain
+          persist-credentials: false
+      - name: Verify the adopted schema and run the domain suite
+        run: python3 urtlog/infra/check_standard_domains.py "${{ matrix.domain }}" domain

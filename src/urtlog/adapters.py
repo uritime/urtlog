@@ -36,6 +36,22 @@ def _stable_id(prefix: str, payload: dict[str, Any]) -> str:
     return f"{prefix}-{hashlib.sha256(raw).hexdigest()[:16]}"
 
 
+def _reflex_source_line(value: Any) -> int:
+    if value is None or value == "":
+        return 0
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError("invalid Reflex source line")
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError("invalid Reflex source line")
+    try:
+        line = int(value)
+    except ValueError:
+        raise ValueError("invalid Reflex source line") from None
+    if line < 0:
+        raise ValueError("invalid Reflex source line")
+    return line
+
+
 def adapt_reflex_analysis(
     analysis: dict[str, Any],
     *,
@@ -66,7 +82,7 @@ def adapt_reflex_analysis(
             identity = {"repo": repo, "op": op_uri.raw, "digest": digest}
         else:
             identity = {"fp": fp, "at": at_us, "op": op_uri.raw}
-        in_urn = f"urn:uritime:reflex:source:{_slug(evt.get('source'), 'unknown')}:{int(evt.get('line') or 0)}"
+        in_urn = f"urn:uritime:reflex:source:{_slug(evt.get('source'), 'unknown')}:{_reflex_source_line(evt.get('line'))}"
         out_urn = f"urn:uritime:reflex:fingerprint:{fp}"
         records.append(
             UrtEventRecord(

@@ -176,6 +176,12 @@ def observe_check(store, event, *, principal, post_json=_post_loopback_json):
     """A producer must name the same check, target and cause on a verified recovery."""
     if event.get("event_type") != "check.fact":
         return None
+    result, _ = _record_check(store, event, principal, post_json)
+    return result
+
+
+def _record_check(store, event, principal, post_json):
+    """Return the fact receipt and whether its native Reflex record was inserted."""
     check, code = event.get("operation"), event.get("failure_code")
     repo, target = event.get("repository"), event.get("task_id") or "repository"
     source_id, digest = event.get("source_event_id"), event.get("evidence_digest")
@@ -192,6 +198,8 @@ def observe_check(store, event, *, principal, post_json=_post_loopback_json):
     eid = "fact-" + _id(scope, source_id)
     status = "failed" if outcome == "failure" else "succeeded"
     proof = _producer_digest(event)
+    reflex = adapt_reflex_analysis({"events": [event]})[0]
+    inserted = False
     with _locked(store, scope):
         latest = _latest(store, scope)
         existing = store.get_record(eid)
@@ -207,8 +215,7 @@ def observe_check(store, event, *, principal, post_json=_post_loopback_json):
             episode = latest.metadata["episode"] if active and not late else None
             if transition == "opened":
                 episode = eid
-            reflex = adapt_reflex_analysis({"events": [event]})[0]
-            store.append(reflex)
+            inserted = store.append(reflex)
             metadata = {"transition": transition, "check": check, "code": code, "target": target,
                         "episode": episode, "source_event_id": source_id, "reflex_event_id": reflex.event_id,
                         "producer_digest": proof}
@@ -233,7 +240,44 @@ def observe_check(store, event, *, principal, post_json=_post_loopback_json):
         if (latest and latest.status == "failed" and result["episode"] == latest.metadata["episode"]):
             first = store.get_record(result["episode"])
             result.update(_advise(store, first, post_json))
-        return result
+        return result, inserted
+
+
+def ingest_analysis_facts(store, analysis, *, principal):
+    """Ingest a mixed Reflex analysis and advise on valid facts in event-time order."""
+    now_us = time.time_ns() // 1000
+    inserted = 0
+    results = []
+    timed = []
+    for index, event in enumerate(analysis.get("events") or ()):
+        if not isinstance(event, dict):
+            continue
+        if event.get("event_type") == "check.fact":
+            try:
+                at_us = parse_utc_us(str(event.get("occurred_at") or ""))
+            except (ValueError, OverflowError):
+                results.append({"error": "invalid occurred_at", "event_index": index})
+                continue
+            timed.append((at_us, index, event))
+        else:
+            try:
+                native = adapt_reflex_analysis({"events": [event]}, fallback_ts_us=now_us)
+            except ValueError as exc:
+                results.append({"error": str(exc), "event_index": index})
+                continue
+            inserted += store.append_many(native)
+
+    proposals = adapt_reflex_analysis({"proposals": analysis.get("proposals")}, fallback_ts_us=now_us)
+    inserted += store.append_many(proposals)
+    for _, index, event in sorted(timed, key=lambda entry: entry[0]):
+        try:
+            receipt, added = _record_check(store, event, principal, _post_loopback_json)
+        except ValueError as exc:
+            results.append({"error": str(exc), "event_index": index})
+            continue
+        inserted += added
+        results.append(receipt)
+    return inserted, results
 
 
 def retry_facts(store, *, principal, limit=20, post_json=_post_loopback_json):

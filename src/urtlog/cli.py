@@ -326,24 +326,15 @@ def main(argv: list[str] | None = None) -> int:
                 count = store.append_many(adapt_willman_events_sqlite(args.file, limit=args.limit))
             else:
                 payload = json.loads(args.file.read_text(encoding="utf-8"))
-                adapter = {"reflex": adapt_reflex_analysis, "diagit": adapt_diagit_findings, "monag": adapt_monag_snapshot}[args.source]
-                if args.advise_facts and payload.get("schema") != "reflex.analysis/v1":
-                    parser.error("--advise-facts requires reflex.analysis/v1")
-                count = store.append_many(adapter(payload))
                 if args.advise_facts:
-                    from .facts import observe_check
-                    events = [e for e in payload.get("events", []) if isinstance(e, dict) and e.get("event_type") == "check.fact"]
-                    timed = []
-                    for event in events:
-                        try:
-                            timed.append((parse_utc_us(str(event.get("occurred_at") or "")), event))
-                        except ValueError:
-                            results.append({"error": "invalid occurred_at"})
-                    for _, event in sorted(timed, key=lambda pair: pair[0]):
-                        try:
-                            results.append(observe_check(store, event, principal=ctx.principal))
-                        except ValueError as exc:
-                            results.append({"error": str(exc)})
+                    from .facts import ingest_analysis_facts
+                    if not isinstance(payload, dict) or payload.get("schema") != "reflex.analysis/v1":
+                        parser.error("--advise-facts requires reflex.analysis/v1")
+                    count, results = ingest_analysis_facts(store, payload, principal=ctx.principal)
+                else:
+                    adapter = {"reflex": adapt_reflex_analysis, "diagit": adapt_diagit_findings,
+                               "monag": adapt_monag_snapshot}[args.source]
+                    count = store.append_many(adapter(payload))
             report = {"source": args.source, "inserted": count}
             if args.advise_facts:
                 report["facts"] = results

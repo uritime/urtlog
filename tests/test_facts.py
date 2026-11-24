@@ -234,3 +234,57 @@ def test_pre_upgrade_record_binds_only_from_original_envelope(tmp_path):
     with UrtLogStore(tmp_path) as store:
         assert observe_check(store, moved, principal="ops", post_json=decisions(calls))["replay"]
     assert len(calls) == 1
+
+
+def test_malformed_source_location_preserves_later_stream_receipts(tmp_path, monkeypatch, capsys):
+    from io import StringIO
+
+    valid = sample(outcome="success", schema="reflex.observation/v1")
+    invalid = dict(valid, source_event_id="invalid", line={"position": 7})
+    stream = [invalid, valid, valid]
+    monkeypatch.setattr("sys.stdin", StringIO("".join(json.dumps(row) + "\n" for row in stream)))
+    assert main(["--state", str(tmp_path), "ingest-facts"]) == 1
+    error, healthy, replay = map(json.loads, capsys.readouterr().out.splitlines())
+    assert "source line" in error["error"]
+    assert healthy["transition"] == "healthy"
+    assert replay["event_id"] == healthy["event_id"] and replay["replay"]
+    with UrtLogStore(tmp_path) as store:
+        assert store.conn.execute("SELECT COUNT(*) FROM events WHERE source='reflex'").fetchone()[0] == 1
+
+
+def test_mixed_analysis_keeps_receipts_order_counts_and_proposals(tmp_path, monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr("urtlog.facts._post_loopback_json", decisions(calls))
+    opened = sample(1)
+    recovery = sample(2, outcome="success")
+    invalid = dict(opened, source_event_id="invalid", line=["private input"])
+    plain = sample(3, event_type="delivery.observation")
+    proposal = {"proposal_id": "proposal-1", "title": "Inspect source lines"}
+    analysis = tmp_path / "mixed.json"
+    analysis.write_text(json.dumps({"schema": "reflex.analysis/v1", "events": [recovery, invalid, plain, opened],
+                                    "proposals": [proposal]}))
+    args = ["--state", str(tmp_path), "ingest", "--source", "reflex", "--file", str(analysis), "--advise-facts"]
+    for expected_count in (4, 0):
+        assert main(args) == 1
+        report = json.loads(capsys.readouterr().out)
+        assert report["inserted"] == expected_count
+        errors = [row for row in report["facts"] if "error" in row]
+        assert len(errors) == 1 and "source line" in errors[0]["error"]
+        assert "private input" not in errors[0]["error"]
+        success, recovered = [row for row in report["facts"] if "error" not in row]
+        assert success["transition"] == "opened" and recovered["transition"] == "recovered"
+        assert success["episode"] == recovered["episode"]
+        assert success["replay"] == recovered["replay"] == (expected_count == 0)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(("line", "expected"), [(None, 0), ("", 0), ("07", 7), (7, 7), (7.0, 7)])
+def test_reflex_evidence_keeps_supported_source_line_forms(line, expected):
+    record, = adapt_reflex_analysis({"events": [sample(line=line)]})
+    assert record.inputs[0].urn.endswith(f":{expected}")
+
+
+@pytest.mark.parametrize("line", [False, -1, 1.5, [], {}, "unknown", float("inf")])
+def test_reflex_rejects_unusable_source_lines_without_echoing_input(line):
+    with pytest.raises(ValueError, match="^invalid Reflex source line$"):
+        adapt_reflex_analysis({"events": [sample(line=line)]})

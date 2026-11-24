@@ -33,9 +33,9 @@ def _id(*parts: str) -> str:
 
 
 @contextmanager
-def _locked(store: UrtLogStore, scope: str):
+def _locked(store: UrtLogStore, scope: str, *, purpose: str = "fact"):
     # Bound the number of locks. A crash releases flock before the next attempt.
-    with (store.state_dir / f".fact-{scope[:2]}.lock").open("a") as lock:
+    with (store.state_dir / f".{purpose}-{scope[:2]}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
@@ -172,11 +172,11 @@ def _verify_replay(store, observation, status, at_us, digest, proof):
         ))
 
 
-def observe_check(store, event, *, principal, post_json=_post_loopback_json):
+def observe_check(store, event, *, principal, post_json=_post_loopback_json, defer_advice=False):
     """A producer must name the same check, target and cause on a verified recovery."""
     if event.get("event_type") != "check.fact":
         return None
-    result, _ = _record_check(store, event, principal, post_json)
+    result, _ = _record_check(store, event, principal, None if defer_advice else post_json)
     return result
 
 
@@ -237,10 +237,26 @@ def _record_check(store, event, principal, post_json):
                 latest = observation
         result = {"event_id": eid, "transition": observation.metadata["transition"],
                   "episode": observation.metadata["episode"], "replay": bool(existing)}
-        if (latest and latest.status == "failed" and result["episode"] == latest.metadata["episode"]):
-            first = store.get_record(result["episode"])
-            result.update(_advise(store, first, post_json))
-        return result, inserted
+        active = latest and latest.status == "failed" and result["episode"] == latest.metadata["episode"]
+    if active:
+        if post_json is None:
+            advice = store.get_record("fact-advice-" + result["episode"])
+            if advice is None:
+                result["advice"] = "queued"
+            else:
+                result.update(advice="recorded", receipt=advice.event_id, choice=advice.metadata["choice"])
+        else:
+            result.update(_advise_active(store, scope, result["episode"], post_json))
+    return result, inserted
+
+
+def _advise_active(store, scope, episode, post_json):
+    # Inference may take seconds. Keep it off the lock used to record observations.
+    with _locked(store, scope, purpose="fact-advice"):
+        latest = _latest(store, scope)
+        if latest and latest.status == "failed" and latest.metadata["episode"] == episode:
+            return _advise(store, store.get_record(episode), post_json)
+        return {}
 
 
 def ingest_analysis_facts(store, analysis, *, principal):
@@ -296,14 +312,13 @@ def retry_facts(store, *, principal, limit=20, post_json=_post_loopback_json):
     ).fetchall()
     results = []
     for eid, scope in rows:
-        with _locked(store, scope):
-            latest = _latest(store, scope)
-            if latest and latest.status == "failed" and latest.metadata["episode"] == eid:
-                results.append({"episode": eid, **_advise(store, store.get_record(eid), post_json)})
+        advice = _advise_active(store, scope, eid, post_json)
+        if advice:
+            results.append({"episode": eid, **advice})
     return results
 
 
-def stream_facts(store, stream: TextIO, output: TextIO, *, principal):
+def stream_facts(store, stream: TextIO, output: TextIO, *, principal, defer_advice=False):
     """Consume one Reflex observation per line and flush its receipt immediately."""
     failed = False
     for line in stream:
@@ -313,7 +328,7 @@ def stream_facts(store, stream: TextIO, output: TextIO, *, principal):
             event = json.loads(line)
             if not isinstance(event, dict) or event.get("schema") != "reflex.observation/v1":
                 raise ValueError("expected reflex.observation/v1")
-            result = observe_check(store, event, principal=principal)
+            result = observe_check(store, event, principal=principal, defer_advice=defer_advice)
             if result is None:
                 continue
         except ValueError as exc:

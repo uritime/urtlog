@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
 from pathlib import Path
+import sqlite3
 
 import pytest
 
@@ -28,6 +29,65 @@ def _event(number: int) -> UrtEventRecord:
 
 def _journal_ids(path: Path) -> list[str]:
     return [json.loads(line)["event_id"] for line in path.read_bytes().splitlines()]
+
+
+def test_append_many_reuses_and_closes_one_writer_connection(tmp_path: Path, monkeypatch) -> None:
+    original = sqlite3.connect
+    connections = []
+
+    def connect(*args, **kwargs):
+        conn = original(*args, **kwargs)
+        connections.append(conn)
+        return conn
+
+    with UrtLogStore(tmp_path) as store:
+        monkeypatch.setattr(sqlite3, "connect", connect)
+        assert store.append_many(iter(())) == 0
+        assert connections == []
+        assert store.append_many(_event(i) for i in (1, 2, 2, 3)) == 3
+        assert len(connections) == 1
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            connections[0].execute("SELECT 1")
+        assert _journal_ids(store.jsonl_path) == ["evt-1", "evt-2", "evt-3"]
+
+
+def test_append_many_commits_before_resuming_iterator_and_preserves_its_prefix(tmp_path: Path) -> None:
+    with UrtLogStore(tmp_path) as store, UrtLogStore(tmp_path) as other:
+        def records():
+            yield _event(1)
+            assert other.get_record("evt-1") == _event(1)
+            assert other.append(_event(2))
+            yield _event(3)
+            raise OSError("source iterator interrupted")
+
+        with pytest.raises(OSError, match="source iterator interrupted"):
+            store.append_many(records())
+        assert _journal_ids(store.jsonl_path) == ["evt-1", "evt-2", "evt-3"]
+        assert store.append_many([_event(1), _event(3), _event(4)]) == 1
+
+
+def test_append_many_recovers_a_partially_published_event(tmp_path: Path, monkeypatch) -> None:
+    finish = event_journal._finish_append
+
+    def interrupt_second(path: Path, offset: int, line: bytes) -> None:
+        if json.loads(line)["event_id"] == "evt-2":
+            with path.open("ab") as stream:
+                stream.write(line[:20])
+            raise OSError("event publishing interrupted")
+        finish(path, offset, line)
+
+    batch = [_event(1), _event(2), _event(3)]
+    with UrtLogStore(tmp_path) as store, monkeypatch.context() as patch:
+        patch.setattr(event_journal, "_finish_append", interrupt_second)
+        with pytest.raises(OSError, match="event publishing interrupted"):
+            store.append_many(iter(batch))
+        assert store.get_record("evt-2") is not None
+        assert store.get_record("evt-3") is None
+
+    with UrtLogStore(tmp_path) as recovered:
+        assert _journal_ids(recovered.jsonl_path) == ["evt-1", "evt-2"]
+        assert recovered.append_many(iter(batch)) == 1
+        assert _journal_ids(recovered.jsonl_path) == ["evt-1", "evt-2", "evt-3"]
 
 
 def test_aborted_event_transaction_leaves_no_journal_entry(tmp_path: Path, monkeypatch) -> None:

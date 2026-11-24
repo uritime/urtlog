@@ -1,21 +1,19 @@
-"""Keep the application's measured WellManifest baseline from silently regressing."""
+"""Check the application's measured adoption while hosted S4 protection is pending."""
 import json
 from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
+
 ROOT = Path(__file__).resolve().parents[1]
 GOVERNANCE = ROOT / ".governance"
-# PLF-29785 tracks the hosted S4 requirement for these four packs.
-BELOW_S4 = {
-    "wellmanifest/new-project": "S3",
-    "wellmanifest/git-lifecycle": "S3",
-    "wellmanifest/merge": "S0",
-    "wellmanifest/validation-attestation": "S0",
-}
+CI_BACKED_PACKS = ("wellmanifest/new-project", "wellmanifest/git-lifecycle")
+PACKS_AWAITING_PROTECTION = (*CI_BACKED_PACKS, "wellmanifest/merge", "wellmanifest/validation-attestation")
 
 
-def test_baseline_retains_adoption_evidence():
+def test_baseline_has_only_documented_hosted_protection_gaps():
     result = subprocess.run(
         [sys.executable, str(GOVERNANCE / "standard_pack_check.py"),
          "--root", str(ROOT), "--strict", "--format", "json"],
@@ -24,11 +22,14 @@ def test_baseline_retains_adoption_evidence():
     assert result.returncode in (0, 1), result.stderr or result.stdout
     audit = json.loads(result.stdout)
     assert audit["profile"] == "baseline"
-    allowed = {("STD-PACK-LEVEL", f"profile requires {pack} at S4") for pack in BELOW_S4}
+    # PLF-29785 tracks these four requirements. Every other finding is a regression.
+    allowed = {("STD-PACK-LEVEL", f"profile requires {pack} at S4") for pack in PACKS_AWAITING_PROTECTION}
     unexpected = [f for f in audit["findings"] if (f["code"], f["message"]) not in allowed]
     assert not unexpected, unexpected
 
+
+@pytest.mark.parametrize("pack", CI_BACKED_PACKS)
+def test_pack_keeps_its_measured_ci_level(pack):
     adoption = json.loads((GOVERNANCE / "standard-adoption.json").read_text())
     levels = {item["id"]: item["level"] for item in adoption["adoptions"]}
-    for pack, floor in BELOW_S4.items():
-        assert int(levels[pack][1:]) >= int(floor[1:]), (pack, levels[pack], floor)
+    assert levels[pack] in {"S3", "S4", "S5"}

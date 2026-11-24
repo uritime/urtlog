@@ -252,10 +252,9 @@ class UrtLogStore:
 
     def append(self, record: UrtEventRecord) -> bool:
         """Append a record to SQLite and JSONL, preserving the first record for each event ID."""
-        with self._event_connection() as connection:
-            return self._append_record(record, connection)
+        return self._append_record(record, None)
 
-    def _append_record(self, record: UrtEventRecord, connection: sqlite3.Connection) -> bool:
+    def _append_record(self, record: UrtEventRecord, connection: sqlite3.Connection | None) -> bool:
         serialized = json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         cust = record.effective_custody
         with self._event_transaction(connection) as conn:

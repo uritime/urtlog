@@ -16,6 +16,7 @@ from .adapters import (
     adapt_reflex_analysis,
     adapt_willman_events_sqlite,
 )
+from .bridge_kernel import resolve_state_dir
 from .decision import UrtDecisionAdvisor
 from .dsl import parse_dsl_line, parse_utc_us
 from .executor import UrtExecutor
@@ -159,7 +160,8 @@ def _run_registry_import(args: argparse.Namespace, reg: UnifiedRegistry | None) 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="urtlog", description="URT/URI/URN temporal event DB & DSL CLI")
-    parser.add_argument("--state", type=Path, default=Path(".urtlog"))
+    parser.add_argument("--state", type=Path, default=resolve_state_dir() or Path(".urtlog"),
+                        help="Journal directory (defaults to URTLOG_STATE_DIR, then .urtlog)")
     parser.add_argument("--principal", default="heyasa")
     parser.add_argument("--role", action="append", default=[])
     parser.add_argument("--group", action="append", default=[])

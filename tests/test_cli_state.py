@@ -1,0 +1,53 @@
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from urtlog import cli
+
+
+def test_cli_reads_same_configured_journal_across_working_directories(tmp_path, monkeypatch, capsys):
+    state = tmp_path / "shared journal"
+    monkeypatch.setenv("URTLOG_STATE_DIR", str(state))
+    monkeypatch.chdir(tmp_path)
+    line = ("LOG URT(at=2026-11-24T07:00:00Z) URI(check://reflex/ci/status) "
+            "URN_IN(urn:uritime:check:source) URN_OUT(urn:uritime:check:result) STATUS(succeeded)")
+    assert cli.main(["append-dsl", line]) == 0
+    event_id = json.loads(capsys.readouterr().out)["event_id"]
+    reader = tmp_path / "reader"
+    reader.mkdir()
+    monkeypatch.chdir(reader)
+    assert cli.main(["query"]) == 0
+    assert [row["event_id"] for row in json.loads(capsys.readouterr().out)] == [event_id]
+    assert not (reader / ".urtlog").exists()
+    assert not (tmp_path / ".urtlog").exists()
+    assert cli.main(["--state", str(tmp_path / "explicit"), "query"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_cli_falls_back_to_local_directory(tmp_path, monkeypatch, value):
+    monkeypatch.chdir(tmp_path)
+    if value is None:
+        monkeypatch.delenv("URTLOG_STATE_DIR", raising=False)
+    else:
+        monkeypatch.setenv("URTLOG_STATE_DIR", value)
+    assert cli.main(["query"]) == 0
+    assert (tmp_path / ".urtlog" / "urilog.sqlite3").is_file()
+
+
+def test_service_entry_points_use_configured_state(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "service"
+    monkeypatch.setenv("URTLOG_STATE_DIR", str(state))
+    opened = []
+
+    def rest(facade, **kwargs):
+        opened.append(facade.store.state_dir)
+        return Mock()
+
+    monkeypatch.setattr(cli, "build_rest_server", rest)
+    monkeypatch.setattr(cli.UrtMcpServer, "serve_stdio", lambda server: opened.append(server.facade.store.state_dir))
+    assert cli.main_rest() == cli.main_mcp() == 0
+    assert opened == [state, state]
+    assert not (tmp_path / ".urtlog").exists()

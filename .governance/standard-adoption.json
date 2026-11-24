@@ -79,14 +79,34 @@
       "id": "wellmanifest/merge",
       "version": "0.1.0-dev",
       "revision": "a0cefaf5b9a184cd993d23c8d0d9ad50ec419624",
-      "model": "reference-only",
-      "level": "S0",
-      "artifacts": [],
+      "model": "protected-conformance",
+      "level": "S3",
+      "artifacts": [
+        {
+          "target": "infra/check_standard_domains.py",
+          "sha256": "a508a24fb7e0c07cc1bcc1d45a1342f67bd51786472bdace06f11abe56c88ae7"
+        }
+      ],
       "evidence": [
         {
           "level": "S0",
           "uri": "https://github.com/wellmanifest/merge/blob/a0cefaf5b9a184cd993d23c8d0d9ad50ec419624/standard/merge-decision.schema.json",
           "sha256": "1c3987d5fea15628d1953b2db1f9eaaeab43604ba4d331fc817b7ccdf31469af"
+        },
+        {
+          "level": "S1",
+          "uri": "https://github.com/wellmanifest/merge/blob/a0cefaf5b9a184cd993d23c8d0d9ad50ec419624/standard/conformance.py",
+          "sha256": "3b8b4655975204769190691dc6e74b5946c7ca6ad74ba9660417dc3773b2edff"
+        },
+        {
+          "level": "S2",
+          "uri": "infra/check_standard_domains.py",
+          "sha256": "a508a24fb7e0c07cc1bcc1d45a1342f67bd51786472bdace06f11abe56c88ae7"
+        },
+        {
+          "level": "S3",
+          "uri": ".github/workflows/urtlog-domain-conformance.yml",
+          "sha256": "3f1ee5870de76fcbff1c79b4a2b829b789dddb3c47db95e830b8990105c55289"
         }
       ]
     },
@@ -164,14 +184,34 @@
       "id": "wellmanifest/validation-attestation",
       "version": "0.1.0-dev",
       "revision": "0a71849427b9618e17933375c050532b7c4752dc",
-      "model": "reference-only",
-      "level": "S0",
-      "artifacts": [],
+      "model": "protected-conformance",
+      "level": "S3",
+      "artifacts": [
+        {
+          "target": "infra/check_standard_domains.py",
+          "sha256": "a508a24fb7e0c07cc1bcc1d45a1342f67bd51786472bdace06f11abe56c88ae7"
+        }
+      ],
       "evidence": [
         {
           "level": "S0",
           "uri": "https://github.com/wellmanifest/validation-attestation/blob/0a71849427b9618e17933375c050532b7c4752dc/schemas/validation-attestation.schema.json",
           "sha256": "38a8e2c3609849bd05a79f99f42e9e27e41592b31d04c5eb5e9b85669a991d50"
+        },
+        {
+          "level": "S1",
+          "uri": "https://github.com/wellmanifest/validation-attestation/blob/0a71849427b9618e17933375c050532b7c4752dc/src/attestation_check.py",
+          "sha256": "66fccd5797d2189d85bf4b86aecd2feb450f8b35054a8d9351efb6caa1a1e2fe"
+        },
+        {
+          "level": "S2",
+          "uri": "infra/check_standard_domains.py",
+          "sha256": "a508a24fb7e0c07cc1bcc1d45a1342f67bd51786472bdace06f11abe56c88ae7"
+        },
+        {
+          "level": "S3",
+          "uri": ".github/workflows/urtlog-domain-conformance.yml",
+          "sha256": "3f1ee5870de76fcbff1c79b4a2b829b789dddb3c47db95e830b8990105c55289"
         }
       ]
     },

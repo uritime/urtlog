@@ -4,10 +4,12 @@ from __future__ import annotations
 from contextlib import contextmanager
 import fcntl
 import hashlib
+from http.client import HTTPException
 import json
 import re
 import time
 from typing import TextIO
+from urllib.error import HTTPError, URLError
 
 from .adapters import adapt_reflex_analysis
 from .decision import ABSTENTION_OPTIONS, _post_loopback_json, _validate_probabilities
@@ -15,6 +17,8 @@ from .dsl import DataRef, OperationUri, UrtEventRecord, UrtTime, parse_utc_us
 from .store import UrtLogStore
 
 SOURCE = "reflex-check"
+ADVICE_TIMEOUT_SECONDS = 35
+ADVICE_BACKOFF_US = 60_000_000
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}")
 OPTIONS = {
     "CHECK_ENVIRONMENT": "Inspect the project's declared dependencies and the actual development environment.",
@@ -44,6 +48,20 @@ def _latest(store: UrtLogStore, scope: str) -> UrtEventRecord | None:
     return store.get_record(row[0]) if row else None
 
 
+def _advice_failure(exc):
+    """Retain bounded diagnostics without persisting response bodies or exception messages."""
+    details = {"error_type": type(exc).__name__}
+    if isinstance(exc, HTTPError):
+        details.update(failure_kind="http_error", http_status=exc.code)
+    elif isinstance(exc.reason if isinstance(exc, URLError) else exc, TimeoutError):
+        details["failure_kind"] = "timeout"
+    elif isinstance(exc, (OSError, HTTPException)):
+        details["failure_kind"] = "transport_error"
+    else:
+        details["failure_kind"] = "invalid_response"
+    return details
+
+
 def _advise(store, first, post_json):
     receipt_id = "fact-advice-" + first.event_id
     existing = store.get_record(receipt_id)
@@ -51,42 +69,63 @@ def _advise(store, first, post_json):
         return {"advice": "recorded", "receipt": receipt_id, "choice": existing.metadata["choice"]}
     now = time.time_ns() // 1000
     last = store.conn.execute(
-        "SELECT MAX(at_us) FROM events WHERE source='oqllm-fact-attempt' AND run_id=?", (first.event_id,)
+        "SELECT MAX(at_us) FROM events WHERE source='oqllm-fact-attempt' AND status='started' AND run_id=?",
+        (first.event_id,),
     ).fetchone()[0]
-    if last is not None and now - last < 60_000_000:
+    if last is not None and now - last < ADVICE_BACKOFF_US:
         return {"advice": "pending", "reason": "retry_backoff"}
+    attempt_id = f"fact-attempt-{_id(first.event_id, str(now))}"
+    uri = OperationUri.parse("subllm://decision/d1_3b/fact-review")
     store.append(UrtEventRecord(
-        event_id=f"fact-attempt-{_id(first.event_id, str(now))}", kind="log", source="oqllm-fact-attempt",
-        urt=UrtTime(at_us=now), uri=OperationUri.parse("subllm://decision/d1_3b/fact-review"),
+        event_id=attempt_id, kind="log", source="oqllm-fact-attempt",
+        urt=UrtTime(at_us=now), uri=uri,
         repository=first.repository, actor=first.actor, owner_principal=first.owner_principal,
         status="started", causation_id=first.event_id, run_id=first.event_id, inputs=first.outputs,
+        metadata={"timeout_seconds": ADVICE_TIMEOUT_SECONDS},
     ))
     fields = first.metadata
     state = {"repository": first.repository, "check": fields["check"], "cause": fields["code"]}
     if "failure_category" in fields:
         state["failure_category"] = fields["failure_category"]
     packet = {
-        "model": "d1:3b", "offline": True, "timeout": 35,
+        "model": "d1:3b", "offline": True, "timeout": ADVICE_TIMEOUT_SECONDS,
         "state": state,
         "questions": [{"id": "diagnosis", "type": "choice", "options": OPTIONS,
                        "question": "Which diagnostic should the owner perform first for this observed failure?"}],
     }
-    started = time.monotonic()
+    start_us = time.time_ns() // 1000
+    started_ns = time.monotonic_ns()
+    failure = None
     try:
-        reply = post_json("http://127.0.0.1:11437", "/v1/decide", packet, 35)
+        reply = post_json("http://127.0.0.1:11437", "/v1/decide", packet, ADVICE_TIMEOUT_SECONDS)
         scores = _validate_probabilities(reply.get("probabilities", {}).get("diagnosis"), set(OPTIONS))
-    except (ValueError, AttributeError, TypeError, OSError) as exc:
-        return {"advice": "pending", "reason": type(exc).__name__}
+    except (ValueError, AttributeError, TypeError, OverflowError, OSError, HTTPException) as exc:
+        failure = _advice_failure(exc)
+    duration_us = (time.monotonic_ns() - started_ns) // 1000
+    end_us = start_us + duration_us
+    interval = UrtTime(at_us=end_us, start_us=start_us, end_us=end_us)
+    elapsed_ms = round(duration_us / 1000, 2)
+    timing = {"attempt_id": attempt_id, "elapsed_ms": elapsed_ms, "timeout_seconds": ADVICE_TIMEOUT_SECONDS}
+    if failure is not None:
+        error_id = attempt_id + "-failed"
+        store.append(UrtEventRecord(
+            event_id=error_id, kind="log", source="oqllm-fact-attempt", urt=interval, uri=uri,
+            repository=first.repository, actor=first.actor, owner_principal=first.owner_principal,
+            status="failed", causation_id=attempt_id, run_id=first.event_id, inputs=first.outputs,
+            summary=failure["failure_kind"],
+            metadata={**timing, **failure, "retry_not_before_us": now + ADVICE_BACKOFF_US},
+        ))
+        return {"advice": "pending", "reason": failure["error_type"], "error_event_id": error_id,
+                "attempt_id": attempt_id, "elapsed_ms": elapsed_ms}
     winners = [key for key, prob in scores.items() if prob == max(scores.values())]
     choice = winners[0] if len(winners) == 1 else "CLARIFY"
-    elapsed_ms = round(1000 * (time.monotonic() - started), 2)
     store.append(UrtEventRecord(
-        event_id=receipt_id, kind="log", source="oqllm-fact-advice", urt=UrtTime(at_us=time.time_ns() // 1000),
-        uri=OperationUri.parse("subllm://decision/d1_3b/fact-review"), status="succeeded",
+        event_id=receipt_id, kind="log", source="oqllm-fact-advice", urt=interval,
+        uri=uri, status="succeeded", run_id=first.event_id,
         repository=first.repository, actor="model:d1:3b", owner_principal=first.owner_principal,
         causation_id=first.event_id, log_type="audit", inputs=first.outputs,
         outputs=(DataRef(urn=f"urn:uritime:fact-advice:{first.event_id}", role="verdict"),),
-        summary=choice, metadata={"choice": choice, "probabilities": scores, "elapsed_ms": elapsed_ms,
+        summary=choice, metadata={**timing, "choice": choice, "probabilities": scores,
                                   "advisory_only": True, "execution_allowed": False},
     ))
     return {"advice": "received", "receipt": receipt_id, "choice": choice, "elapsed_ms": elapsed_ms}
@@ -206,10 +245,10 @@ def retry_facts(store, *, principal, limit=20, post_json=_post_loopback_json):
              AND NOT EXISTS (SELECT 1 FROM events r WHERE r.causation_id=e.event_id AND r.summary='recovered'
                              AND r.source=e.source)
              AND NOT EXISTS (SELECT 1 FROM events t WHERE t.run_id=e.event_id
-                             AND t.source='oqllm-fact-attempt' AND t.at_us>?)
+                             AND t.source='oqllm-fact-attempt' AND t.status='started' AND t.at_us>?)
            ORDER BY COALESCE((SELECT MAX(t.at_us) FROM events t
-                              WHERE t.run_id=e.event_id AND t.source='oqllm-fact-attempt'), 0), e.seq
-           LIMIT ?""", (SOURCE, principal, time.time_ns() // 1000 - 60_000_000, limit),
+                              WHERE t.run_id=e.event_id AND t.source='oqllm-fact-attempt' AND t.status='started'), 0), e.seq
+           LIMIT ?""", (SOURCE, principal, time.time_ns() // 1000 - ADVICE_BACKOFF_US, limit),
     ).fetchall()
     results = []
     for eid, scope in rows:

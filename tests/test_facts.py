@@ -32,6 +32,24 @@ def test_native_replay_and_source_scope():
     assert ident(e, 1) != ident(dict(e, source_event_id="different"), 1)
 
 
+@pytest.mark.parametrize("category", ["transport-unavailable", None, ["unexpected"], "a" * 65, "raw log text"])
+def test_advisory_uses_only_the_bounded_first_category(tmp_path, category):
+    calls = []
+    with UrtLogStore(tmp_path) as store:
+        event = sample(failure_code="github-name-resolution", failure_category=category)
+        first = observe_check(store, event, principal="ops", post_json=decisions(calls))
+        record = store.get_record(first["event_id"])
+        state, = calls
+        assert state["cause"] == "github-name-resolution"
+        if category == "transport-unavailable":
+            assert state["failure_category"] == record.metadata["failure_category"] == category
+        else:
+            assert "failure_category" not in state and "failure_category" not in record.metadata
+        replay = observe_check(store, dict(event, failure_category="different"), principal="ops", post_json=decisions(calls))
+        assert replay["replay"] and replay["receipt"] == first["receipt"]
+        assert len(calls) == 1
+
+
 def test_first_repeat_recovery_regression_and_late_record(tmp_path):
     calls = []
     with UrtLogStore(tmp_path) as store:

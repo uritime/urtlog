@@ -62,9 +62,12 @@ def _advise(store, first, post_json):
         status="started", causation_id=first.event_id, run_id=first.event_id, inputs=first.outputs,
     ))
     fields = first.metadata
+    state = {"repository": first.repository, "check": fields["check"], "cause": fields["code"]}
+    if "failure_category" in fields:
+        state["failure_category"] = fields["failure_category"]
     packet = {
         "model": "d1:3b", "offline": True, "timeout": 35,
-        "state": {"repository": first.repository, "check": fields["check"], "cause": fields["code"]},
+        "state": state,
         "questions": [{"id": "diagnosis", "type": "choice", "options": OPTIONS,
                        "question": "Which diagnostic should the owner perform first for this observed failure?"}],
     }
@@ -167,6 +170,12 @@ def observe_check(store, event, *, principal, post_json=_post_loopback_json):
                 episode = eid
             reflex = adapt_reflex_analysis({"events": [event]})[0]
             store.append(reflex)
+            metadata = {"transition": transition, "check": check, "code": code, "target": target,
+                        "episode": episode, "source_event_id": source_id, "reflex_event_id": reflex.event_id,
+                        "producer_digest": proof}
+            category = event.get("failure_category")
+            if transition == "opened" and isinstance(category, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,63}", category):
+                metadata["failure_category"] = category
             observation = UrtEventRecord(
                 event_id=eid, kind="log", source=SOURCE, urt=UrtTime(at_us=at_us),
                 uri=OperationUri.parse(f"check://reflex/{check}/{code}"), repository=repo,
@@ -175,9 +184,7 @@ def observe_check(store, event, *, principal, post_json=_post_loopback_json):
                 inputs=(DataRef(urn=f"urn:uritime:evidence:{_id(source_id)}", role="evidence",
                                 digest="ni:///sha-256;" + digest.lower()), *reflex.outputs),
                 outputs=(DataRef(urn=f"urn:uritime:check:{eid}", role="observation"),),
-                metadata={"transition": transition, "check": check, "code": code, "target": target,
-                          "episode": episode, "source_event_id": source_id, "reflex_event_id": reflex.event_id,
-                          "producer_digest": proof},
+                metadata=metadata,
             )
             store.append(observation)
             if not late:

@@ -2,12 +2,212 @@
   "schema": "wellmanifest.standard-adoption/v1",
   "mode": "audit",
   "profile": "baseline",
-  "repositoryRole": "unclassified",
+  "repositoryRole": "standalone-application",
   "updates": {
     "enabled": true,
     "trigger": "pre-commit",
     "action": "prepare-and-abort",
     "executor": "goal"
   },
-  "adoptions": []
+  "adoptions": [
+    {
+      "id": "wellmanifest/docs",
+      "version": "0.6.0",
+      "revision": "b536d012cde20a27fbc9ff2b3dfc8c80bfc075a0",
+      "model": "local-conformance",
+      "level": "S2",
+      "artifacts": [
+        {
+          "target": ".governance/docs.json",
+          "sha256": "d9c9ff1f3032bc3dbddf18636b4c5a4c2395d3f56bebdc10f7280eaf26df5f52"
+        }
+      ],
+      "evidence": [
+        {
+          "level": "S0",
+          "uri": "https://github.com/wellmanifest/docs/blob/b536d012cde20a27fbc9ff2b3dfc8c80bfc075a0/docs/standard/policy.json",
+          "sha256": "fac05e720ec49370ba393e817a4a03b895d7ed33828e09b3420f9fcfb09264b0"
+        },
+        {
+          "level": "S1",
+          "uri": "https://github.com/wellmanifest/docs/blob/b536d012cde20a27fbc9ff2b3dfc8c80bfc075a0/docs/standard/check.py",
+          "sha256": "6f531dab51b0e760649c3c33d7f4b99119a8cb397e1a7e3caaec5bc77b215121"
+        },
+        {
+          "level": "S2",
+          "uri": ".governance/docs.json",
+          "sha256": "d9c9ff1f3032bc3dbddf18636b4c5a4c2395d3f56bebdc10f7280eaf26df5f52"
+        }
+      ]
+    },
+    {
+      "id": "wellmanifest/git-lifecycle",
+      "version": "0.2.0-dev",
+      "revision": "99b65b90fce83cf75d41d93e9b43bb54ed5159e0",
+      "model": "protected-conformance",
+      "level": "S3",
+      "artifacts": [
+        {
+          "target": ".governance/branch_lifecycle_check.py",
+          "sha256": "faf18a9449ed13f805f5442174c3f7b6cf4077e8891670e81800d586b1622daa"
+        }
+      ],
+      "evidence": [
+        {
+          "level": "S0",
+          "uri": "https://github.com/wellmanifest/git-lifecycle/blob/99b65b90fce83cf75d41d93e9b43bb54ed5159e0/standard/git-lifecycle.schema.json",
+          "sha256": "de3bb3711cb96e90e916253bfddb211b9abba2d0666af061ae6b316a5a689268"
+        },
+        {
+          "level": "S1",
+          "uri": ".governance/branch_lifecycle_check.py",
+          "sha256": "faf18a9449ed13f805f5442174c3f7b6cf4077e8891670e81800d586b1622daa"
+        },
+        {
+          "level": "S2",
+          "uri": ".governance/manifest.lock.json",
+          "sha256": "0573c1e29da0027333845c776948d6a435145b0af832229c7efa50a20192950f"
+        },
+        {
+          "level": "S3",
+          "uri": ".github/workflows/new-project-governance.yml",
+          "sha256": "297606a400885f0a0d131de6df8d6fd6870940bdb5ecdd7f2f746fe77da033b9"
+        }
+      ]
+    },
+    {
+      "id": "wellmanifest/merge",
+      "version": "0.1.0-dev",
+      "revision": "a0cefaf5b9a184cd993d23c8d0d9ad50ec419624",
+      "model": "reference-only",
+      "level": "S0",
+      "artifacts": [],
+      "evidence": [
+        {
+          "level": "S0",
+          "uri": "https://github.com/wellmanifest/merge/blob/a0cefaf5b9a184cd993d23c8d0d9ad50ec419624/standard/merge-decision.schema.json",
+          "sha256": "1c3987d5fea15628d1953b2db1f9eaaeab43604ba4d331fc817b7ccdf31469af"
+        }
+      ]
+    },
+    {
+      "id": "wellmanifest/new-project",
+      "version": "0.20.166",
+      "revision": "c9bb73ce5ce861e78c26619e36e5b016fda56e2d",
+      "model": "protected-conformance",
+      "level": "S3",
+      "artifacts": [
+        {
+          "target": ".governance/governance_check.py",
+          "sha256": "8cbdb88c44a8dd1cee1d54cbd90f43c05fa857bdc8db7936780921e9082dd267"
+        }
+      ],
+      "evidence": [
+        {
+          "level": "S0",
+          "uri": "https://github.com/wellmanifest/new-project/blob/c9bb73ce5ce861e78c26619e36e5b016fda56e2d/governance/manifest.schema.json",
+          "sha256": "2194aa771caa7d84d2f4b5b8bdd5b7c06182ffcd0cb910a86a8228326967a9da"
+        },
+        {
+          "level": "S1",
+          "uri": ".governance/governance_check.py",
+          "sha256": "8cbdb88c44a8dd1cee1d54cbd90f43c05fa857bdc8db7936780921e9082dd267"
+        },
+        {
+          "level": "S2",
+          "uri": ".governance/manifest.lock.json",
+          "sha256": "0573c1e29da0027333845c776948d6a435145b0af832229c7efa50a20192950f"
+        },
+        {
+          "level": "S3",
+          "uri": ".github/workflows/new-project-governance.yml",
+          "sha256": "297606a400885f0a0d131de6df8d6fd6870940bdb5ecdd7f2f746fe77da033b9"
+        }
+      ]
+    },
+    {
+      "id": "wellmanifest/ticket-lifecycle",
+      "version": "0.2.0-dev",
+      "revision": "86d46df944146f3da2a44e83a30adde5f266be17",
+      "model": "protected-conformance",
+      "level": "S3",
+      "artifacts": [
+        {
+          "target": ".governance/intent.schema.json",
+          "sha256": "b0a75ee7b580425fd453a0bb93bfbd442930dadec625aef48bebae18e8e963a9"
+        }
+      ],
+      "evidence": [
+        {
+          "level": "S0",
+          "uri": "https://github.com/wellmanifest/ticket-lifecycle/blob/86d46df944146f3da2a44e83a30adde5f266be17/standard/ticket-lifecycle.schema.json",
+          "sha256": "c62f771911c27910a94d2d873bfa7d1627117fa421ec38e3438552b059a2aa31"
+        },
+        {
+          "level": "S1",
+          "uri": ".governance/governance_check.py",
+          "sha256": "8cbdb88c44a8dd1cee1d54cbd90f43c05fa857bdc8db7936780921e9082dd267"
+        },
+        {
+          "level": "S2",
+          "uri": ".governance/manifest.lock.json",
+          "sha256": "0573c1e29da0027333845c776948d6a435145b0af832229c7efa50a20192950f"
+        },
+        {
+          "level": "S3",
+          "uri": ".github/workflows/new-project-governance.yml",
+          "sha256": "297606a400885f0a0d131de6df8d6fd6870940bdb5ecdd7f2f746fe77da033b9"
+        }
+      ]
+    },
+    {
+      "id": "wellmanifest/validation-attestation",
+      "version": "0.1.0-dev",
+      "revision": "0a71849427b9618e17933375c050532b7c4752dc",
+      "model": "reference-only",
+      "level": "S0",
+      "artifacts": [],
+      "evidence": [
+        {
+          "level": "S0",
+          "uri": "https://github.com/wellmanifest/validation-attestation/blob/0a71849427b9618e17933375c050532b7c4752dc/schemas/validation-attestation.schema.json",
+          "sha256": "38a8e2c3609849bd05a79f99f42e9e27e41592b31d04c5eb5e9b85669a991d50"
+        }
+      ]
+    },
+    {
+      "id": "wellmanifest/worktrees",
+      "version": "0.5.4",
+      "revision": "0be9ad1387bd416fd5c1c6ee68a7b7050d5f2a3e",
+      "model": "local-conformance",
+      "level": "S2",
+      "artifacts": [
+        {
+          "target": ".governance/worktrees.schema.json",
+          "sha256": "6b57184758bdceda5cd5ea98889427af1a762dd0afe801ac8e1279d26ccb2cb8"
+        },
+        {
+          "target": ".governance/worktree_path_check.py",
+          "sha256": "106f91e6398564b96d5487dbd981ebb2078d7d366b327400b7d08467fa04c1fd"
+        }
+      ],
+      "evidence": [
+        {
+          "level": "S0",
+          "uri": "https://github.com/wellmanifest/worktrees/blob/0be9ad1387bd416fd5c1c6ee68a7b7050d5f2a3e/models/worktrees.schema.json",
+          "sha256": "6b57184758bdceda5cd5ea98889427af1a762dd0afe801ac8e1279d26ccb2cb8"
+        },
+        {
+          "level": "S1",
+          "uri": ".governance/worktree_path_check.py",
+          "sha256": "106f91e6398564b96d5487dbd981ebb2078d7d366b327400b7d08467fa04c1fd"
+        },
+        {
+          "level": "S2",
+          "uri": ".governance/worktrees.lock.json",
+          "sha256": "da34dceef6573250b03ac471867f95d6cf4a96f2cb729df61efed51283c52f2c"
+        }
+      ]
+    }
+  ]
 }

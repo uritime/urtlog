@@ -16,7 +16,9 @@ from http.client import HTTPConnection, HTTPException
 import ipaddress
 import json
 import math
+import os
 from pathlib import Path
+import stat
 import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -107,6 +109,39 @@ def fetch_loopback_json(url: str, timeout: float = 5.0) -> dict[str, Any]:
     return data
 
 
+def read_poa_file_json(path: Path | str) -> tuple[str, dict[str, Any]]:
+    """Read one regular, non-symlinked local `/v1/poa/registry` JSON manifest safely."""
+    if not isinstance(path, (Path, str)) or not str(path).strip():
+        raise ValueError("POA source file path must be non-empty")
+    candidate = Path(path)
+    if candidate.is_symlink():
+        raise ValueError(f"Refusing symlinked POA source file: {candidate}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(candidate, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"POA source path must be a regular file: {candidate}")
+        if st.st_size > MAX_RESPONSE_BYTES:
+            raise ValueError("POA source file exceeds 1 MiB limit")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_RESPONSE_BYTES:
+                raise ValueError("POA source file exceeds 1 MiB limit")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    data = json.loads(b"".join(chunks).decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("POA source payload must be a JSON object")
+    return f"file://{candidate.resolve()}", data
+
+
 @dataclass(frozen=True)
 class PoaRefreshConfig:
     """Validated bounds for one-shot or periodic POA catalog + registry synchronization."""
@@ -119,6 +154,7 @@ class PoaRefreshConfig:
     max_cycles: int | None = None
     strict: bool = False
     dry_run: bool = False
+    source_files: tuple[Path, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.refresh_catalog, bool):
@@ -148,9 +184,22 @@ class PoaRefreshConfig:
             if canonical not in seen:
                 seen.add(canonical)
                 canonical_urls.append(canonical)
-        if not self.refresh_catalog and not canonical_urls:
-            raise ValueError("PoaRefreshConfig requires refresh_catalog=True or at least one source_url")
+        canonical_files: list[Path] = []
+        seen_files: set[Path] = set()
+        for raw_file in self.source_files:
+            if not isinstance(raw_file, (Path, str)) or not str(raw_file).strip():
+                raise ValueError("source_files entries must be non-empty paths")
+            candidate = Path(raw_file)
+            if candidate.is_symlink():
+                raise ValueError(f"Refusing symlinked POA source file: {candidate}")
+            resolved = candidate.resolve()
+            if resolved not in seen_files:
+                seen_files.add(resolved)
+                canonical_files.append(candidate)
+        if not self.refresh_catalog and not canonical_urls and not canonical_files:
+            raise ValueError("PoaRefreshConfig requires refresh_catalog=True or at least one source")
         object.__setattr__(self, "source_urls", tuple(canonical_urls))
+        object.__setattr__(self, "source_files", tuple(canonical_files))
         object.__setattr__(self, "timeout_seconds", float(self.timeout_seconds))
         object.__setattr__(self, "interval_seconds", float(self.interval_seconds))
 
@@ -294,24 +343,16 @@ def expire_stale_registry_entries(
     return _mark_rows_expired(registry, expired, now_us=now_us, stamp_expiry=False)
 
 
-def sync_poa_source(
+def _sync_poa_payload(
     registry: UnifiedRegistry | None,
-    source_url: str,
     *,
-    ttl_seconds: int = 300,
-    timeout: float = 5.0,
-    now_us: int | None = None,
-    dry_run: bool = False,
-    fetcher: Callable[[str, float], dict[str, Any]] | None = None,
+    source_key: str,
+    payload: dict[str, Any],
+    ttl_seconds: int,
+    now_us: int,
+    dry_run: bool,
+    origin_url: str | None = None,
 ) -> SourceRefreshOutcome:
-    """Fetch one loopback POA registry and sync its operations into ``registry_entries``."""
-    if registry is None and not dry_run:
-        raise ValueError("A registry is required to persist POA discovery results")
-    connect_host, port, _, canonical_url = validate_loopback_poa_url(source_url)
-    ts = now_us if now_us is not None else _utc_now_us()
-    expires_iso = format_utc_us(ts + int(ttl_seconds) * 1_000_000)
-
-    payload = (fetcher or fetch_loopback_json)(canonical_url, float(timeout))
     ops_raw = payload.get("operations") if "operations" in payload else payload.get("data")
     if not isinstance(ops_raw, list):
         raise ValueError("POA source response missing 'operations' list")
@@ -320,33 +361,35 @@ def sync_poa_source(
     version = str(payload.get("version") or "1.0.0")
     systems = payload.get("systems")
     primary_system = str(systems[0]) if isinstance(systems, list) and systems else "poa"
+    expires_iso = format_utc_us(now_us + int(ttl_seconds) * 1_000_000)
 
     if dry_run:
         return SourceRefreshOutcome(
-            url=canonical_url,
+            url=source_key,
             ok=True,
             imported=len(valid_ops),
             expired_removed=0,
             expires_at=expires_iso,
         )
 
-    origin = f"http://{f'[{connect_host}]' if ':' in connect_host else connect_host}:{port}"
-    registry.upsert(
-        RegistryEntry(
-            entry_id=url_prefix_path(origin).replace("/", ":"),
-            kind="url",
-            address=origin,
-            owner=primary_system,
-            system=primary_system,
-            description=f"POA registry source ({canonical_url})",
-            effects=("read",),
-            available=True,
-            canonical=True,
-            revision=version,
-            expires_at=expires_iso,
-            metadata={"poa_source_url": canonical_url, "total_operations": len(valid_ops)},
+    assert registry is not None
+    if origin_url is not None:
+        registry.upsert(
+            RegistryEntry(
+                entry_id=url_prefix_path(origin_url).replace("/", ":"),
+                kind="url",
+                address=origin_url,
+                owner=primary_system,
+                system=primary_system,
+                description=f"POA registry source ({source_key})",
+                effects=("read",),
+                available=True,
+                canonical=True,
+                revision=version,
+                expires_at=expires_iso,
+                metadata={"poa_source_url": source_key, "total_operations": len(valid_ops)},
+            )
         )
-    )
 
     seen_uris: set[str] = set()
     imported = 0
@@ -377,7 +420,7 @@ def sync_poa_source(
                 metadata={
                     "parameters": op.get("parameters") or {},
                     "kind": str(op.get("kind") or "proc"),
-                    "poa_source_url": canonical_url,
+                    "poa_source_url": source_key,
                 },
             )
         )
@@ -388,21 +431,72 @@ def sync_poa_source(
                 owner=system,
                 system=system,
                 description=f"Resource URN linked to {uri}",
-                metadata={"linked_uri": uri, "poa_source_url": canonical_url},
+                metadata={"linked_uri": uri, "poa_source_url": source_key},
             )
 
     expired_removed = expire_stale_registry_entries(
         registry,
-        now_us=ts,
-        source_url=canonical_url,
+        now_us=now_us,
+        source_url=source_key,
         active_addresses=seen_uris,
     )
     return SourceRefreshOutcome(
-        url=canonical_url,
+        url=source_key,
         ok=True,
         imported=imported,
         expired_removed=expired_removed,
         expires_at=expires_iso,
+    )
+
+
+def sync_poa_source(
+    registry: UnifiedRegistry | None,
+    source_url: str,
+    *,
+    ttl_seconds: int = 300,
+    timeout: float = 5.0,
+    now_us: int | None = None,
+    dry_run: bool = False,
+    fetcher: Callable[[str, float], dict[str, Any]] | None = None,
+) -> SourceRefreshOutcome:
+    """Fetch one loopback POA registry and sync its operations into ``registry_entries``."""
+    if registry is None and not dry_run:
+        raise ValueError("A registry is required to persist POA discovery results")
+    connect_host, port, _, canonical_url = validate_loopback_poa_url(source_url)
+    ts = now_us if now_us is not None else _utc_now_us()
+    payload = (fetcher or fetch_loopback_json)(canonical_url, float(timeout))
+    origin = f"http://{f'[{connect_host}]' if ':' in connect_host else connect_host}:{port}"
+    return _sync_poa_payload(
+        registry,
+        source_key=canonical_url,
+        payload=payload,
+        ttl_seconds=ttl_seconds,
+        now_us=ts,
+        dry_run=dry_run,
+        origin_url=origin,
+    )
+
+
+def sync_poa_file(
+    registry: UnifiedRegistry | None,
+    source_file: Path | str,
+    *,
+    ttl_seconds: int = 300,
+    now_us: int | None = None,
+    dry_run: bool = False,
+) -> SourceRefreshOutcome:
+    """Read one local non-symlinked POA registry JSON manifest and sync into ``registry_entries``."""
+    if registry is None and not dry_run:
+        raise ValueError("A registry is required to persist POA discovery results")
+    ts = now_us if now_us is not None else _utc_now_us()
+    source_key, payload = read_poa_file_json(source_file)
+    return _sync_poa_payload(
+        registry,
+        source_key=source_key,
+        payload=payload,
+        ttl_seconds=ttl_seconds,
+        now_us=ts,
+        dry_run=dry_run,
     )
 
 
@@ -493,6 +587,28 @@ def refresh_poa_registry(
                     error=f"{type(exc).__name__}: {exc}",
                 )
             )
+    for source_file in cfg.source_files:
+        try:
+            source_outcomes.append(
+                sync_poa_file(
+                    registry,
+                    source_file,
+                    ttl_seconds=cfg.ttl_seconds,
+                    now_us=now_us,
+                    dry_run=cfg.dry_run,
+                )
+            )
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            source_outcomes.append(
+                SourceRefreshOutcome(
+                    url=f"file://{source_file}",
+                    ok=False,
+                    imported=0,
+                    expired_removed=0,
+                    expires_at=None,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            )
 
     expired_by_ttl = 0 if cfg.dry_run else expire_stale_registry_entries(registry, now_us=now_us)
     overall_ok = (catalog_outcome.ok if cfg.refresh_catalog else True) and all(s.ok for s in source_outcomes)
@@ -573,6 +689,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--state", type=Path, required=True, help="URTLog state directory")
     parser.add_argument("--source-url", action="append", default=[], help="Loopback /v1/poa/registry source URL")
+    parser.add_argument("--source-file", action="append", type=Path, default=[], help="Local non-symlinked POA registry JSON manifest file")
     parser.add_argument("--no-default-sources", action="store_true", help="Do not include :11437/:8780 default sources")
     parser.add_argument("--skip-catalog", action="store_true", help="Skip verified /v1/poa/catalog snapshot refresh")
     parser.add_argument("--ttl-seconds", type=int, default=300, help="Discovery entry TTL in seconds (30..3600)")
@@ -584,11 +701,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Fetch and validate without opening the destination database")
     args = parser.parse_args(argv)
 
+    env_urls = [u.strip() for u in os.environ.get("URTLOG_POA_SOURCE_URLS", "").split(",") if u.strip()]
+    env_files = [Path(p.strip()) for p in os.environ.get("URTLOG_POA_SOURCE_FILES", "").split(",") if p.strip()]
     urls: list[str] = [] if args.no_default_sources else list(DEFAULT_POA_REGISTRY_URLS)
+    urls.extend(env_urls)
     urls.extend(args.source_url)
+    files: list[Path] = [*env_files, *args.source_file]
     cfg = PoaRefreshConfig(
         refresh_catalog=not args.skip_catalog,
         source_urls=tuple(urls),
+        source_files=tuple(files),
         ttl_seconds=args.ttl_seconds,
         timeout_seconds=args.timeout,
         interval_seconds=args.interval,

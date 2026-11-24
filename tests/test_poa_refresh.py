@@ -526,3 +526,196 @@ def test_periodic_refresh_measures_interval_between_cycle_starts(
     assert len(reports) == 2 and all(report.catalog.active_snapshot for report in reports)
     assert starts == [0, second_start]
     assert sleeps == waits
+
+
+def test_sync_poa_file_imports_operations_urns_and_expires_removed(tmp_path: Path) -> None:
+    epoch = parse_utc_us("2026-11-24T20:00:00Z")
+    manifest = tmp_path / "polycell-poa.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "schema": "polycell.poa-registry/v1",
+                "version": "1.0.0",
+                "systems": ["polycell"],
+                "operations": [
+                    {
+                        "id": "poa:proc://wellmanifest/polycell/cell/pricing.quote/v1",
+                        "uri": "proc://wellmanifest/polycell/cell/pricing.quote/v1",
+                        "system": "polycell",
+                        "kind": "proc",
+                        "desc": "Quote cart pricing",
+                        "effects": ["db:write"],
+                        "triggers": ["wycen koszyk"],
+                        "urn": "urn:wm:cell:shop:pricing.quote:v1",
+                    },
+                    {
+                        "id": "poa:proc://wellmanifest/polycell/parity/v1",
+                        "uri": "proc://wellmanifest/polycell/parity/v1",
+                        "system": "polycell",
+                        "kind": "query",
+                        "desc": "Check cell parity",
+                        "effects": ["pure"],
+                        "triggers": ["polycell parity"],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    state = tmp_path / "state"
+    cfg = PoaRefreshConfig(
+        refresh_catalog=False,
+        source_urls=(),
+        source_files=(manifest,),
+        ttl_seconds=300,
+    )
+    first = refresh_state_dir(state, cfg, now_fn=lambda: epoch)
+    assert first.ok is True
+    assert len(first.sources) == 1
+    assert first.sources[0].imported == 2
+    assert first.sources[0].expired_removed == 0
+
+    with UnifiedRegistry(state) as reg:
+        uris = {r["address"] for r in reg.search(HEYASA, kind="uri", system="polycell")}
+        urns = {r["address"] for r in reg.search(HEYASA, kind="urn", system="polycell")}
+        assert "proc://wellmanifest/polycell/cell/pricing.quote/v1" in uris
+        assert "proc://wellmanifest/polycell/parity/v1" in uris
+        assert "urn:wm:cell:shop:pricing.quote:v1" in urns
+
+    manifest.write_text(
+        json.dumps(
+            {
+                "schema": "polycell.poa-registry/v1",
+                "version": "1.0.1",
+                "systems": ["polycell"],
+                "operations": [
+                    {
+                        "id": "poa:proc://wellmanifest/polycell/parity/v1",
+                        "uri": "proc://wellmanifest/polycell/parity/v1",
+                        "system": "polycell",
+                        "kind": "query",
+                        "desc": "Check cell parity",
+                        "effects": ["pure"],
+                        "triggers": ["polycell parity"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    second = refresh_state_dir(state, cfg, now_fn=lambda: epoch + 10_000_000)
+    assert second.ok is True
+    assert second.sources[0].imported == 1
+    assert second.sources[0].expired_removed == 1
+    with UnifiedRegistry(state) as reg:
+        row_parity = reg.conn.execute(
+            "SELECT available, canonical FROM registry_entries WHERE address = ?",
+            ("proc://wellmanifest/polycell/parity/v1",),
+        ).fetchone()
+        row_quote = reg.conn.execute(
+            "SELECT available, canonical FROM registry_entries WHERE address = ?",
+            ("proc://wellmanifest/polycell/cell/pricing.quote/v1",),
+        ).fetchone()
+        assert (row_parity["available"], row_parity["canonical"]) == (1, 1)
+        assert (row_quote["available"], row_quote["canonical"]) == (0, 0)
+
+
+def test_sync_poa_file_rejects_symlink_directory_and_oversized_fail_closed(tmp_path: Path) -> None:
+    target = tmp_path / "target.json"
+    target.write_text(json.dumps({"operations": []}), encoding="utf-8")
+    link = tmp_path / "symlink.json"
+    link.symlink_to(target)
+    with pytest.raises(ValueError, match="symlink"):
+        PoaRefreshConfig(refresh_catalog=False, source_urls=(), source_files=(link,))
+
+    subdir = tmp_path / "subdir"
+    subdir.mkdir()
+    big = tmp_path / "oversized.json"
+    big.write_bytes(b"{" + b" " * (poa_refresh.MAX_RESPONSE_BYTES + 16) + b"}")
+
+    good = tmp_path / "good.json"
+    good.write_text(
+        json.dumps(
+            {
+                "systems": ["reflex"],
+                "operations": [
+                    {
+                        "uri": "proc://subactor/reflex/triage-urtlog/v1",
+                        "system": "reflex",
+                        "desc": "Triage URTLog",
+                        "effects": ["pure"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    state = tmp_path / "state"
+    cfg = PoaRefreshConfig(refresh_catalog=False, source_urls=(), source_files=(subdir, big, good))
+    report = refresh_state_dir(state, cfg, now_fn=lambda: parse_utc_us("2026-11-24T20:05:00Z"))
+    assert report.ok is False
+    assert [s.ok for s in report.sources] == [False, False, True]
+    assert report.sources[2].imported == 1
+
+
+def test_cli_source_file_dry_run_and_env_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = tmp_path / "reflex-poa.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "systems": ["reflex"],
+                "operations": [
+                    {"uri": "proc://subactor/reflex/triage-urtlog/v1", "system": "reflex", "effects": ["pure"]}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    state_dry = tmp_path / "dry-state"
+    rc = poa_refresh_main(
+        [
+            "--state",
+            str(state_dry),
+            "--skip-catalog",
+            "--no-default-sources",
+            "--source-file",
+            str(manifest),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    dry_report = json.loads(capsys.readouterr().out)
+    assert not state_dry.exists()
+    assert dry_report["ok"] is True
+    assert dry_report["sources"][0]["imported"] == 1
+
+    server, reg_url = _serve_dynamic_registry(
+        {
+            "payload": {
+                "systems": ["polycell"],
+                "operations": [
+                    {"uri": "proc://wellmanifest/polycell/parity/v1", "system": "polycell", "effects": ["pure"]}
+                ],
+            }
+        }
+    )
+    try:
+        state_env = tmp_path / "env-state"
+        monkeypatch.setenv("URTLOG_POA_SOURCE_URLS", reg_url)
+        monkeypatch.setenv("URTLOG_POA_SOURCE_FILES", str(manifest))
+        rc_env = poa_refresh_main(
+            ["--state", str(state_env), "--skip-catalog", "--no-default-sources", "--strict"]
+        )
+        assert rc_env == 0
+        env_report = json.loads(capsys.readouterr().out)
+        assert len(env_report["sources"]) == 2
+        assert all(s["ok"] for s in env_report["sources"])
+        with UnifiedRegistry(state_env) as reg:
+            assert reg.search(HEYASA, kind="uri", system="reflex")
+            assert reg.search(HEYASA, kind="uri", system="polycell")
+            assert len(reg.search(HEYASA, kind="url", only_available=True)) == 1
+    finally:
+        server.shutdown()
+        server.server_close()

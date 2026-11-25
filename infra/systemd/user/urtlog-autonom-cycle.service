@@ -1,0 +1,11 @@
+[Unit]
+Description=Publish the latest native Autonom cycle to URTLog
+ConditionPathExists=%S/subactor-autonom/last-cycle.json
+
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=yes
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-%h/.config/urtlog/autonom-cycle.env
+ExecStart=/usr/bin/env python3 -m urtlog.cli --state %S/urtlog --principal autonom ingest --source autonom --file %S/subactor-autonom/last-cycle.json

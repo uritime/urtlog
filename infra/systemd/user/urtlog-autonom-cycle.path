@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch the latest native Autonom cycle for URTLog
+Wants=urtlog-autonom-cycle.service
+
+[Path]
+PathChanged=%S/subactor-autonom/last-cycle.json
+Unit=urtlog-autonom-cycle.service
+
+[Install]
+WantedBy=default.target

@@ -8,6 +8,7 @@ from .adapters import (
     adapt_reflex_analysis,
     adapt_willman_events_sqlite,
 )
+from .decision import ABSTENTION_OPTIONS, DECISION_MODELS, UrtDecisionAdvisor
 from .dsl import (
     Custody,
     DataRef,
@@ -19,7 +20,19 @@ from .dsl import (
     res_prefix_path,
     time_prefix_path,
 )
-from .decision import ABSTENTION_OPTIONS, DECISION_MODELS, UrtDecisionAdvisor
+from .evaluation import (
+    EVALUATION_SOURCE,
+    OPERATION_EVALUATION_SCHEMA,
+    OperationEvaluation,
+    build_operation_evaluation,
+    classify_failure_class,
+    compute_failure_fingerprint,
+    compute_operation_score,
+    evaluate_circuit_breaker,
+    executor_scorecard,
+    recommend_next_action,
+    record_operation_evaluation,
+)
 from .executor import UrtExecutor
 from .instrument import (
     CallScope,
@@ -62,6 +75,9 @@ __all__ = [
     "Custody",
     "DECISION_MODELS",
     "DataRef",
+    "EVALUATION_SOURCE",
+    "OPERATION_EVALUATION_SCHEMA",
+    "OperationEvaluation",
     "OperationUri",
     "PolyglotUriCatalog",
     "RegistryEntry",
@@ -83,10 +99,18 @@ __all__ = [
     "adapt_monag_snapshot",
     "adapt_reflex_analysis",
     "adapt_willman_events_sqlite",
+    "build_operation_evaluation",
     "build_rest_server",
+    "classify_failure_class",
+    "compute_failure_fingerprint",
     "compute_ni_sha256",
+    "compute_operation_score",
+    "evaluate_circuit_breaker",
+    "executor_scorecard",
     "parse_dsl_line",
     "prefix_upper_bound",
+    "recommend_next_action",
+    "record_operation_evaluation",
     "res_prefix_path",
     "time_prefix_path",
     "url_prefix_path",

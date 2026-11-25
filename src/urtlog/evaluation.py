@@ -1,0 +1,562 @@
+"""Closed-loop operation evaluation, failure circuit-breaker, and executor scorecard."""
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import statistics
+from typing import Any
+
+from .dsl import DataRef, OperationUri, UrtEventRecord, UrtTime, res_prefix_path
+from .security import AccessContext
+from .store import UrtLogStore
+
+OPERATION_EVALUATION_SCHEMA = "uritime.urtlog.operation-evaluation/v1"
+EVALUATION_SOURCE = "operation-evaluator"
+EVALUATION_OP_URI = "proc://uritime/urtlog/evaluate-operation"
+
+VALID_OUTCOMES = frozenset({"succeeded", "failed", "blocked", "canceled"})
+VALID_FAILURE_CLASSES = frozenset({
+    "none",
+    "code_defect",
+    "env_drift",
+    "policy_conflict",
+    "auth_or_quota",
+    "state_corruption",
+    "transient_infra",
+    "unknown",
+})
+NON_RETRYABLE_FAILURE_CLASSES = frozenset({
+    "env_drift",
+    "policy_conflict",
+    "auth_or_quota",
+    "state_corruption",
+})
+VALID_NEXT_ACTIONS = frozenset({
+    "complete",
+    "retry",
+    "change_strategy",
+    "park_external_blocker",
+    "escalate_owner",
+    "run_deterministic_repair",
+})
+
+_FAILURE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("policy_conflict", (
+        "heyasa_goal_delivery_policy_required",
+        "policy_conflict",
+        "policy_denied",
+    )),
+    ("env_drift", (
+        "user_clonerd_dependency_drift",
+        "maskauth_documentation_digest",
+        "native_adoption_diff_scope_mismatch",
+        "native_adoption_managed_content_mismatch",
+        "wellman_pin_drift",
+        "coding-external-verifier-drift",
+        "env_drift",
+    )),
+    ("auth_or_quota", (
+        "http_429",
+        "http 429",
+        "usage_limit",
+        "usage limit",
+        "quota_exceeded",
+        "insufficient_quota",
+        "git_credentials_missing",
+        "provider_unavailable",
+        "semantic_review_unavailable",
+        "coding-provider-quota-exhausted",
+        "coding-git-credentials-missing",
+        "could not read username",
+        "authentication failed",
+    )),
+    ("state_corruption", (
+        "invalid_lease",
+        "worktree_cap_reached",
+        "branch_occupied",
+        "already used by worktree",
+        "stale_lease",
+        "quarantine_collision",
+        "founder_publication_branch_resume_failed",
+    )),
+    ("code_defect", (
+        "tests_failed",
+        "lint_failed",
+        "git_conflict",
+        "typecheck_failed",
+        "pytest_failed",
+        "assertionerror",
+    )),
+    ("transient_infra", (
+        "timeout",
+        "timed out",
+        "connection_reset",
+        "transient",
+        "temporarily unavailable",
+    )),
+)
+
+
+def _now_us() -> int:
+    return int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+
+
+def classify_failure_class(reason_code: str, detail: str = "") -> str:
+    """Map an execution reason code and bounded diagnostic text to a canonical failure class."""
+    combined = f"{reason_code or ''} {detail or ''}".strip().casefold()
+    if not combined:
+        return "unknown"
+    for failure_class, markers in _FAILURE_RULES:
+        if any(marker in combined for marker in markers):
+            return failure_class
+    return "unknown"
+
+
+def compute_failure_fingerprint(
+    *,
+    repository: str | None,
+    target_urn: str,
+    failure_class: str,
+    reason_code: str,
+) -> str:
+    """Return a stable 24-hex SHA-256 fingerprint for deduplicating repeated failures."""
+    payload = [
+        (repository or "").strip().lower(),
+        target_urn.strip(),
+        failure_class.strip().lower(),
+        reason_code.strip().lower(),
+    ]
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    return hashlib.sha256(encoded).hexdigest()[:24]
+
+
+def compute_operation_score(
+    *,
+    outcome: str,
+    progress_delta: int,
+    diagnosis_accurate: bool | None,
+    state_clean: bool,
+    duration_ms: float,
+) -> int:
+    """Compute a deterministic 0..100 quality score for an executed operation."""
+    if outcome not in VALID_OUTCOMES:
+        raise ValueError(f"invalid outcome: {outcome}")
+    base_scores = {"succeeded": 80, "blocked": 30, "canceled": 20, "failed": 15}
+    score = base_scores[outcome]
+    if progress_delta > 0:
+        score += 15
+    elif progress_delta < 0:
+        score -= 10
+    if diagnosis_accurate is True:
+        score += 10
+    elif diagnosis_accurate is False:
+        score -= 10
+    score += 5 if state_clean else -15
+    if duration_ms > 600_000:
+        score -= 10
+    elif duration_ms > 180_000:
+        score -= 5
+    return max(0, min(100, int(score)))
+
+
+def recommend_next_action(
+    *,
+    outcome: str,
+    failure_class: str,
+    progress_delta: int,
+    consecutive_zero_progress_repeats: int = 0,
+    max_zero_progress_repeats: int = 2,
+) -> str:
+    """Determine the closed-loop next action given failure class and progress delta."""
+    if outcome == "succeeded":
+        return "complete"
+    if failure_class == "policy_conflict":
+        return "escalate_owner"
+    if failure_class in {"env_drift", "auth_or_quota"}:
+        return "park_external_blocker"
+    if failure_class == "state_corruption":
+        return "run_deterministic_repair"
+    if progress_delta <= 0 and consecutive_zero_progress_repeats >= max_zero_progress_repeats:
+        if consecutive_zero_progress_repeats >= max_zero_progress_repeats + 1:
+            return "escalate_owner"
+        return "change_strategy"
+    return "retry"
+
+
+@dataclass(frozen=True)
+class OperationEvaluation:
+    """Structured closed-loop outcome evaluation for an executed autonomous operation."""
+
+    subject_event_id: str
+    target_urn: str
+    outcome: str
+    executor: str
+    duration_ms: float
+    progress_delta: int
+    state_clean: bool
+    diagnosis_accurate: bool | None
+    failure_class: str
+    reason_code: str
+    failure_fingerprint: str
+    score: int
+    next_action: str
+    repository: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.subject_event_id.strip():
+            raise ValueError("subject_event_id must be non-empty")
+        if self.outcome not in VALID_OUTCOMES:
+            raise ValueError(f"invalid outcome: {self.outcome}")
+        if self.failure_class not in VALID_FAILURE_CLASSES:
+            raise ValueError(f"invalid failure_class: {self.failure_class}")
+        if self.next_action not in VALID_NEXT_ACTIONS:
+            raise ValueError(f"invalid next_action: {self.next_action}")
+        if not self.executor.strip():
+            raise ValueError("executor must be non-empty")
+        if not 0 <= int(self.score) <= 100:
+            raise ValueError(f"score out of range: {self.score}")
+        if self.duration_ms < 0:
+            raise ValueError("duration_ms must be non-negative")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "subject_event_id": self.subject_event_id,
+            "target_urn": self.target_urn,
+            "repository": self.repository,
+            "outcome": self.outcome,
+            "executor": self.executor,
+            "duration_ms": float(self.duration_ms),
+            "progress_delta": int(self.progress_delta),
+            "state_clean": bool(self.state_clean),
+            "diagnosis_accurate": self.diagnosis_accurate,
+            "failure_class": self.failure_class,
+            "reason_code": self.reason_code,
+            "failure_fingerprint": self.failure_fingerprint,
+            "score": int(self.score),
+            "next_action": self.next_action,
+        }
+
+    @classmethod
+    def from_metadata(cls, meta: dict[str, Any]) -> "OperationEvaluation":
+        return cls(
+            subject_event_id=str(meta["subject_event_id"]),
+            target_urn=str(meta["target_urn"]),
+            repository=meta.get("repository"),
+            outcome=str(meta["outcome"]),
+            executor=str(meta["executor"]),
+            duration_ms=float(meta["duration_ms"]),
+            progress_delta=int(meta["progress_delta"]),
+            state_clean=bool(meta["state_clean"]),
+            diagnosis_accurate=meta.get("diagnosis_accurate"),
+            failure_class=str(meta["failure_class"]),
+            reason_code=str(meta.get("reason_code") or ""),
+            failure_fingerprint=str(meta.get("failure_fingerprint") or ""),
+            score=int(meta["score"]),
+            next_action=str(meta["next_action"]),
+        )
+
+
+def build_operation_evaluation(
+    *,
+    subject_event_id: str,
+    target_urn: str,
+    outcome: str,
+    executor: str,
+    duration_ms: float,
+    progress_delta: int = 0,
+    state_clean: bool = True,
+    diagnosis_accurate: bool | None = None,
+    reason_code: str = "",
+    detail: str = "",
+    failure_class: str | None = None,
+    repository: str | None = None,
+    consecutive_zero_progress_repeats: int = 0,
+    max_zero_progress_repeats: int = 2,
+) -> OperationEvaluation:
+    """Construct an `OperationEvaluation` with derived failure class, fingerprint, score, and next action."""
+    if outcome == "succeeded" and failure_class is None and not reason_code:
+        resolved_class = "none"
+    elif failure_class is not None:
+        resolved_class = failure_class
+    else:
+        resolved_class = classify_failure_class(reason_code, detail)
+
+    fingerprint = (
+        ""
+        if resolved_class == "none"
+        else compute_failure_fingerprint(
+            repository=repository,
+            target_urn=target_urn,
+            failure_class=resolved_class,
+            reason_code=reason_code or resolved_class,
+        )
+    )
+    score = compute_operation_score(
+        outcome=outcome,
+        progress_delta=progress_delta,
+        diagnosis_accurate=diagnosis_accurate,
+        state_clean=state_clean,
+        duration_ms=duration_ms,
+    )
+    next_action = recommend_next_action(
+        outcome=outcome,
+        failure_class=resolved_class,
+        progress_delta=progress_delta,
+        consecutive_zero_progress_repeats=consecutive_zero_progress_repeats,
+        max_zero_progress_repeats=max_zero_progress_repeats,
+    )
+    return OperationEvaluation(
+        subject_event_id=subject_event_id,
+        target_urn=target_urn,
+        repository=repository,
+        outcome=outcome,
+        executor=executor,
+        duration_ms=duration_ms,
+        progress_delta=progress_delta,
+        state_clean=state_clean,
+        diagnosis_accurate=diagnosis_accurate,
+        failure_class=resolved_class,
+        reason_code=reason_code,
+        failure_fingerprint=fingerprint,
+        score=score,
+        next_action=next_action,
+    )
+
+
+def record_operation_evaluation(
+    store: UrtLogStore,
+    evaluation: OperationEvaluation,
+    *,
+    owner_principal: str,
+    actor: str = "system:operation-evaluator",
+    at_us: int | None = None,
+) -> UrtEventRecord:
+    """Append an immutable operation evaluation LOG record into `UrtLogStore`."""
+    ts_us = _now_us() if at_us is None else int(at_us)
+    digest_payload = json.dumps(
+        {
+            "evaluation": evaluation.to_dict(),
+            "owner_principal": owner_principal,
+            "actor": actor,
+            "at_us": ts_us,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("ascii")
+    eval_digest = hashlib.sha256(digest_payload).hexdigest()[:32]
+    record = UrtEventRecord(
+        event_id=f"eval-{eval_digest}",
+        kind="log",
+        source=EVALUATION_SOURCE,
+        urt=UrtTime(at_us=ts_us),
+        uri=OperationUri.parse(EVALUATION_OP_URI),
+        inputs=(DataRef(urn=evaluation.target_urn, role="target"),),
+        outputs=(DataRef(urn=f"urn:uritime:evaluation:{eval_digest}", role="evaluation"),),
+        status="succeeded" if evaluation.outcome == "succeeded" else "failed",
+        repository=evaluation.repository,
+        actor=actor,
+        owner_principal=owner_principal,
+        causation_id=evaluation.subject_event_id,
+        run_id=evaluation.subject_event_id,
+        log_type="audit",
+        summary=f"{evaluation.outcome} score={evaluation.score} next={evaluation.next_action}",
+        metadata={
+            "schema": OPERATION_EVALUATION_SCHEMA,
+            **evaluation.to_dict(),
+        },
+    )
+    store.append(record)
+    return record
+
+
+def _load_evaluations(
+    rows: list[dict[str, Any]],
+) -> list[OperationEvaluation]:
+    out: list[OperationEvaluation] = []
+    for row in rows:
+        meta = row.get("metadata") or {}
+        if meta.get("schema") != OPERATION_EVALUATION_SCHEMA:
+            continue
+        out.append(OperationEvaluation.from_metadata(meta))
+    return out
+
+
+def evaluate_circuit_breaker(
+    store: UrtLogStore,
+    ctx: AccessContext,
+    *,
+    target_urn: str,
+    failure_fingerprint: str | None = None,
+    repository: str | None = None,
+    window_seconds: int = 86400,
+    max_zero_progress_repeats: int = 2,
+    now_us: int | None = None,
+) -> dict[str, Any]:
+    """Inspect recent operation evaluations and decide whether retry is permitted."""
+    ts = _now_us() if now_us is None else int(now_us)
+    since_us = ts - int(window_seconds) * 1_000_000
+    rows = store.query(
+        ctx,
+        kind="log",
+        source=EVALUATION_SOURCE,
+        repository=repository,
+        res_prefix=res_prefix_path(target_urn),
+        since_us=since_us,
+        until_us=ts,
+        limit=200,
+        order_asc=True,
+    )
+    evaluations = [ev for ev in _load_evaluations(rows) if ev.target_urn == target_urn]
+    if not evaluations:
+        return {
+            "schema": "uritime.urtlog.circuit-breaker/v1",
+            "target_urn": target_urn,
+            "tripped": False,
+            "allow_retry": True,
+            "reason": "no_prior_failures",
+            "recommended_action": "retry",
+            "consecutive_zero_progress_repeats": 0,
+            "latest_failure_class": None,
+            "latest_fingerprint": None,
+            "latest_score": None,
+            "sample_size": 0,
+        }
+
+    # Trailing unresolved streak: reset whenever a run succeeded or made positive progress.
+    trailing: list[OperationEvaluation] = []
+    for ev in reversed(evaluations):
+        if ev.outcome == "succeeded" or ev.progress_delta > 0:
+            break
+        trailing.append(ev)
+    trailing.reverse()
+
+    if not trailing:
+        latest = evaluations[-1]
+        return {
+            "schema": "uritime.urtlog.circuit-breaker/v1",
+            "target_urn": target_urn,
+            "tripped": False,
+            "allow_retry": True,
+            "reason": "reset_by_recent_progress",
+            "recommended_action": "retry" if latest.outcome != "succeeded" else "complete",
+            "consecutive_zero_progress_repeats": 0,
+            "latest_failure_class": latest.failure_class,
+            "latest_fingerprint": latest.failure_fingerprint,
+            "latest_score": latest.score,
+            "sample_size": len(evaluations),
+        }
+
+    latest = trailing[-1]
+    target_fp = failure_fingerprint or latest.failure_fingerprint
+    matching_repeats = sum(
+        1 for ev in trailing if ev.progress_delta <= 0 and ev.failure_fingerprint == target_fp
+    )
+
+    if latest.failure_class in NON_RETRYABLE_FAILURE_CLASSES:
+        tripped = True
+        allow_retry = False
+        reason = f"non_retryable_failure_class:{latest.failure_class}"
+        recommended = recommend_next_action(
+            outcome=latest.outcome,
+            failure_class=latest.failure_class,
+            progress_delta=latest.progress_delta,
+            consecutive_zero_progress_repeats=matching_repeats,
+            max_zero_progress_repeats=max_zero_progress_repeats,
+        )
+    elif matching_repeats >= max_zero_progress_repeats:
+        tripped = True
+        allow_retry = False
+        reason = f"zero_progress_repeat_limit_reached:{matching_repeats}"
+        recommended = recommend_next_action(
+            outcome=latest.outcome,
+            failure_class=latest.failure_class,
+            progress_delta=latest.progress_delta,
+            consecutive_zero_progress_repeats=matching_repeats,
+            max_zero_progress_repeats=max_zero_progress_repeats,
+        )
+    else:
+        tripped = False
+        allow_retry = True
+        reason = "within_retry_budget"
+        recommended = "retry"
+
+    return {
+        "schema": "uritime.urtlog.circuit-breaker/v1",
+        "target_urn": target_urn,
+        "tripped": tripped,
+        "allow_retry": allow_retry,
+        "reason": reason,
+        "recommended_action": recommended,
+        "consecutive_zero_progress_repeats": matching_repeats,
+        "latest_failure_class": latest.failure_class,
+        "latest_fingerprint": latest.failure_fingerprint,
+        "latest_score": latest.score,
+        "sample_size": len(evaluations),
+    }
+
+
+def executor_scorecard(
+    store: UrtLogStore,
+    ctx: AccessContext,
+    *,
+    repository: str | None = None,
+    window_seconds: int = 86400,
+    now_us: int | None = None,
+) -> dict[str, Any]:
+    """Aggregate recent operation evaluations per executor into a ranked scorecard."""
+    ts = _now_us() if now_us is None else int(now_us)
+    since_us = ts - int(window_seconds) * 1_000_000
+    rows = store.query(
+        ctx,
+        kind="log",
+        source=EVALUATION_SOURCE,
+        repository=repository,
+        since_us=since_us,
+        until_us=ts,
+        limit=500,
+        order_asc=True,
+    )
+    evaluations = _load_evaluations(rows)
+    grouped: dict[str, list[OperationEvaluation]] = defaultdict(list)
+    for ev in evaluations:
+        grouped[ev.executor].append(ev)
+
+    summaries: list[dict[str, Any]] = []
+    for executor_name, items in grouped.items():
+        attempts = len(items)
+        succeeded = sum(1 for item in items if item.outcome == "succeeded")
+        failed = attempts - succeeded
+        clean = sum(1 for item in items if item.state_clean)
+        diagnosed = [item.diagnosis_accurate for item in items if item.diagnosis_accurate is not None]
+        diag_acc = (
+            round(sum(1 for flag in diagnosed if flag) / len(diagnosed), 4)
+            if diagnosed
+            else None
+        )
+        durations = [float(item.duration_ms) for item in items]
+        summaries.append({
+            "executor": executor_name,
+            "attempts": attempts,
+            "succeeded": succeeded,
+            "failed": failed,
+            "success_rate": round(succeeded / attempts, 4),
+            "avg_score": round(sum(item.score for item in items) / attempts, 2),
+            "median_duration_ms": round(statistics.median(durations), 2),
+            "state_clean_rate": round(clean / attempts, 4),
+            "diagnosis_accuracy": diag_acc,
+        })
+
+    summaries.sort(
+        key=lambda row: (-row["avg_score"], -row["success_rate"], row["median_duration_ms"], row["executor"])
+    )
+    return {
+        "schema": "uritime.urtlog.executor-scorecard/v1",
+        "window_seconds": int(window_seconds),
+        "repository": repository,
+        "executors": summaries,
+        "recommended_order": [row["executor"] for row in summaries],
+    }

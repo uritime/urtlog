@@ -379,6 +379,57 @@ def test_failure_brief_matches_full_brief_without_plan_or_audit_queries(tmp_path
     }
 
 
+def test_outcome_brief_filters_in_flight_records_before_sampling(tmp_path: Path) -> None:
+    now_us = parse_utc_us("2026-11-25T00:00:00Z")
+    repository = "wellmanifest/polycell"
+    uri = OperationUri.parse("proc://polycell/python/invoke")
+    starts = [
+        UrtEventRecord(
+            event_id=f"in-flight-{index}",
+            kind="log",
+            source="polycell",
+            urt=UrtTime(at_us=now_us - index - 1),
+            uri=uri,
+            repository=repository,
+            status="started",
+        )
+        for index in range(250)
+    ]
+    outcomes = [
+        UrtEventRecord(
+            event_id=event_id,
+            kind="log",
+            source="polycell",
+            urt=UrtTime(at_us=now_us - age),
+            uri=uri,
+            repository=repo,
+            status=status,
+            sensitivity=sensitivity,
+        )
+        for event_id, age, repo, status, sensitivity in [
+            ("failed", 260, repository, "failed", "internal"),
+            ("unknown", 261, repository, "unknown", "internal"),
+            ("succeeded", 262, repository, "succeeded", "internal"),
+            ("canceled", 263, repository, "canceled", "internal"),
+            ("private", 264, repository, "failed", "secret"),
+            ("other-repository", 265, "heyasa/taskand", "failed", "internal"),
+            ("expired", 61_000_000, repository, "failed", "internal"),
+        ]
+    ]
+    bounds = {"now_us": now_us, "window_seconds": 60, "repository": repository}
+    with UrtLogStore(tmp_path / "store", policy=SecurityPolicy(default_on_deny="drop")) as store:
+        assert store.append_many(starts + outcomes) == 257
+        mixed = store.failure_brief(HEYASA, **bounds)
+        terminal = store.outcome_brief(HEYASA, **bounds)
+
+    assert mixed["recent_log_count"] == 250
+    assert mixed["failure_count"] == 0
+    assert terminal["schema"] == "uritime.urtlog.outcome-brief/v1"
+    assert terminal["recent_log_count"] == 4
+    assert terminal["failure_count"] == 2
+    assert terminal["failure_op_families"] == [{"op_family": "op/proc/polycell/python", "failures": 2}]
+
+
 def test_dual_mode_plan_and_log_execution_pipeline_with_frameworks(tmp_path: Path) -> None:
     """Prove the exact same UrtEventRecord schema handles both temporal logging and scheduled execution."""
     # Create a real local Paxlet package (`paxlet/0.1` registry + paxlet.json + Python entrypoint)

@@ -467,6 +467,7 @@ class UrtLogStore:
         run_id: str | None = None,
         commissioned_by: str | None = None,
         status: str | None = None,
+        outcomes_only: bool = False,
         input_urn: str | None = None,
         output_urn: str | None = None,
         since_us: int | None = None,
@@ -525,6 +526,8 @@ class UrtLogStore:
         if status:
             clauses.append("e.status = ?")
             params.append(status)
+        if outcomes_only:
+            clauses.append("e.status IN ('succeeded', 'failed', 'unknown', 'canceled')")
         if since_us is not None:
             clauses.append("e.range_end_us >= ?")
             params.append(int(since_us))
@@ -857,8 +860,33 @@ class UrtLogStore:
         repository: str | None = None,
     ) -> dict[str, Any]:
         """Summarize recent ACL-projected logs without querying plans or access audit."""
+        return self._recent_log_brief(ctx, now_us, window_seconds, repository, outcomes_only=False)
+
+    def outcome_brief(
+        self,
+        ctx: AccessContext,
+        *,
+        now_us: int,
+        window_seconds: int = 7200,
+        repository: str | None = None,
+    ) -> dict[str, Any]:
+        """Summarize recent terminal outcomes after excluding in-flight events from the sample."""
+        return self._recent_log_brief(ctx, now_us, window_seconds, repository, outcomes_only=True)
+
+    def _recent_log_brief(
+        self,
+        ctx: AccessContext,
+        now_us: int,
+        window_seconds: int,
+        repository: str | None,
+        *,
+        outcomes_only: bool,
+    ) -> dict[str, Any]:
         since_us = now_us - int(window_seconds) * 1_000_000
-        recent_logs = self.query(ctx, kind="log", repository=repository, since_us=since_us, until_us=now_us, limit=250)
+        recent_logs = self.query(
+            ctx, kind="log", repository=repository, since_us=since_us,
+            until_us=now_us, outcomes_only=outcomes_only, limit=250,
+        )
         failures = [e for e in recent_logs if e["status"] in {"failed", "unknown"}]
         by_uri: dict[str, int] = defaultdict(int)
         by_op_family: dict[str, int] = defaultdict(int)
@@ -871,7 +899,7 @@ class UrtLogStore:
             for uri, count in sorted(by_uri.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
         ]
         return {
-            "schema": "uritime.urtlog.failure-brief/v1",
+            "schema": "uritime.urtlog.outcome-brief/v1" if outcomes_only else "uritime.urtlog.failure-brief/v1",
             "principal": ctx.principal,
             "window": {"since": format_utc_us(since_us), "until": format_utc_us(now_us)},
             "recent_log_count": len(recent_logs),

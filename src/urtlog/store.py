@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import time
 from typing import Any, Iterable
 
 from . import event_journal
@@ -195,6 +196,32 @@ def _record_from_json(raw: str) -> UrtEventRecord:
     )
 
 
+_SQLITE_TIMEOUT_SECONDS = 30.0
+_SQLITE_BUSY_TIMEOUT_MS = 30_000
+_LOCK_RETRY_ATTEMPTS = 6
+_LOCK_RETRY_BASE_SECONDS = 0.05
+
+
+def _is_sqlite_lock_error(exc: sqlite3.OperationalError) -> bool:
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
+
+
+def _run_with_lock_retry(
+    operation: Any,
+    *,
+    attempts: int = _LOCK_RETRY_ATTEMPTS,
+    base_delay: float = _LOCK_RETRY_BASE_SECONDS,
+) -> Any:
+    for attempt in range(attempts):
+        try:
+            return operation()
+        except sqlite3.OperationalError as exc:
+            if not _is_sqlite_lock_error(exc) or attempt + 1 >= attempts:
+                raise
+            time.sleep(base_delay * (2**attempt))
+
+
 class UrtLogStore:
     """Commit events and pending journal work in SQLite, then durably export JSONL."""
 
@@ -208,10 +235,11 @@ class UrtLogStore:
         self.audit_jsonl_path = self.state_dir / "audit.jsonl"
         self.db_path = self.state_dir / "urilog.sqlite3"
         self.policy = policy or SecurityPolicy()
-        self.conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
+        self.conn = sqlite3.connect(self.db_path, timeout=_SQLITE_TIMEOUT_SECONDS, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         try:
-            self.conn.executescript(_SCHEMA_SQL + event_journal.SCHEMA)
+            self.conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+            _run_with_lock_retry(lambda: self.conn.executescript(_SCHEMA_SQL + event_journal.SCHEMA))
             if recover_journal and event_journal.needs_recovery(self.conn):
                 self._recover_event_journal()
         except BaseException:
@@ -231,8 +259,9 @@ class UrtLogStore:
 
     @contextmanager
     def _event_connection(self):
-        with closing(sqlite3.connect(self.db_path, timeout=10.0)) as conn:
+        with closing(sqlite3.connect(self.db_path, timeout=_SQLITE_TIMEOUT_SECONDS)) as conn:
             conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA synchronous=FULL")
             yield conn
@@ -243,7 +272,7 @@ class UrtLogStore:
         # its connection without holding a transaction between records.
         writer = self._event_connection() if connection is None else nullcontext(connection)
         with writer as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
+            _run_with_lock_retry(lambda: conn.execute("BEGIN IMMEDIATE"))
             event_journal.recover(conn, self.jsonl_path)
             yield conn
 

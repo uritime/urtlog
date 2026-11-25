@@ -273,3 +273,69 @@ def test_refuse_unverified_mixed_writer_tail(tmp_path: Path, fault: str) -> None
     with pytest.raises(ValueError, match="tail conflicts"):
         UrtLogStore(tmp_path)
     assert path.read_bytes() == original
+
+
+def test_event_connection_sets_busy_timeout(tmp_path: Path) -> None:
+    with UrtLogStore(tmp_path) as store:
+        assert store.conn.execute("PRAGMA busy_timeout").fetchone()[0] >= 30_000
+        with store._event_connection() as conn:
+            assert conn.execute("PRAGMA busy_timeout").fetchone()[0] >= 30_000
+
+
+def test_event_transaction_retries_transient_sqlite_lock_contention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    from urtlog import store as store_mod
+
+    monkeypatch.setattr(store_mod.time, "sleep", lambda _: None)
+    with UrtLogStore(tmp_path) as store:
+        attempts = {"count": 0}
+        real_run = store_mod._run_with_lock_retry
+
+        def flaky_begin(operation, **kwargs):
+            def wrapped():
+                attempts["count"] += 1
+                if attempts["count"] < 3:
+                    raise sqlite3.OperationalError("database is locked")
+                return operation()
+
+            return real_run(wrapped, **kwargs)
+
+        monkeypatch.setattr(store_mod, "_run_with_lock_retry", flaky_begin)
+        assert store.append(_event(1)) is True
+        assert attempts["count"] >= 3
+        assert store.get_record("evt-1") is not None
+        assert _journal_ids(store.jsonl_path) == ["evt-1"]
+
+
+def test_lock_retry_fails_closed_on_non_lock_or_exhaustion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    from urtlog import store as store_mod
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(store_mod.time, "sleep", sleeps.append)
+
+    calls = {"n": 0}
+
+    def non_lock():
+        calls["n"] += 1
+        raise sqlite3.OperationalError("no such table: missing")
+
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        store_mod._run_with_lock_retry(non_lock, attempts=4, base_delay=0.01)
+    assert calls["n"] == 1
+    assert sleeps == []
+
+    lock_calls = {"n": 0}
+
+    def always_locked():
+        lock_calls["n"] += 1
+        raise sqlite3.OperationalError("database is locked")
+
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        store_mod._run_with_lock_retry(always_locked, attempts=3, base_delay=0.01)
+    assert lock_calls["n"] == 3
+    assert sleeps == [0.01, 0.02]

@@ -171,7 +171,7 @@ def main(argv: list[str] | None = None) -> int:
     p_parse = sub.add_parser("append-dsl", help="Parse and append one LOG/PLAN DSL line")
     p_parse.add_argument("line")
 
-    p_ing = sub.add_parser("ingest", help="Ingest native JSON/SQLite from reflex, diagit, monag, heyasa, or willman")
+    p_ing = sub.add_parser("ingest", help="Ingest native JSON/SQLite from reflex, diagit, monag, autonom, heyasa, or willman")
     p_ing.add_argument("--advise-facts", action="store_true",
                        help="Ask local OQLLM on first evidenced dev/ops check.fact failure in a Reflex analysis")
     facts = sub.add_parser("ingest-facts", help="Read Reflex check observations (JSONL) from stdin and emit each receipt")
@@ -179,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
                        help="Persist facts immediately and leave active failures for retry-facts under the same principal")
     p_retry = sub.add_parser("retry-facts", help="Retry pending OQLLM advisories for open check facts")
     p_retry.add_argument("--limit", type=int, choices=range(1, 101), metavar="1..100", default=20)
-    p_ing.add_argument("--source", required=True, choices=("reflex", "diagit", "monag", "heyasa", "willman"))
+    p_ing.add_argument("--source", required=True, choices=("reflex", "diagit", "monag", "autonom", "heyasa", "willman"))
     p_ing.add_argument("--file", type=Path, required=True)
     p_ing.add_argument("--limit", type=int, default=1000)
 
@@ -328,7 +328,10 @@ def main(argv: list[str] | None = None) -> int:
                 count = store.append_many(adapt_willman_events_sqlite(args.file, limit=args.limit))
             else:
                 payload = json.loads(args.file.read_text(encoding="utf-8"))
-                if args.advise_facts:
+                if args.source == "autonom":
+                    from .autonom import adapt_autonom_cycle
+                    count = store.append_many(adapt_autonom_cycle(payload, principal=ctx.principal))
+                elif args.advise_facts:
                     from .facts import ingest_analysis_facts
                     if not isinstance(payload, dict) or payload.get("schema") != "reflex.analysis/v1":
                         parser.error("--advise-facts requires reflex.analysis/v1")

@@ -65,6 +65,10 @@ def adapt_reflex_analysis(
     for evt in analysis.get("events") or ():
         if not isinstance(evt, dict):
             continue
+        # A Reflex SQLite import is a read of an existing URTLog observation.
+        # Re-emitting that lossy projection would give it a new ID and custody.
+        if evt.get("event_type") == "urtlog.event":
+            continue
         at_us = _ts_to_us(evt.get("occurred_at"), fallback_us=now_us)
         repo = evt.get("repository") or "unknown/unknown"
         op_raw = str(evt.get("operation") or "").strip()

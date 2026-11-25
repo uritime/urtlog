@@ -350,3 +350,28 @@ def test_deferred_input_continues_while_worker_is_waiting_on_model(tmp_path):
             release.set()
         advice, = pending.result()
     assert advice["episode"] == opened["episode"]
+
+
+def test_reflex_readback_does_not_create_fresh_evidence_or_hide_derived_proposals(tmp_path):
+    from urtlog.facts import ingest_analysis_facts
+
+    native = {
+        "event_type": "observation.tool", "source_event_id": "sample-41",
+        "occurred_at": "2026-11-25T09:00:00Z", "repository": "semcod/planfile",
+        "operation": "ops.queue", "outcome": "failure", "summary": "queue unavailable",
+    }
+    original = adapt_reflex_analysis({"events": [native]})[0]
+    readback = {**native, "event_type": "urtlog.event", "source_event_id": original.event_id,
+                "metadata": {"tool": "reflex"}}
+    proposal = {"proposal_id": "episode-review", "title": "Review queue failures",
+                "target_repository": "semcod/planfile"}
+    report = {"events": [readback, native], "proposals": [proposal]}
+    with UrtLogStore(tmp_path) as store:
+        assert store.append(original)
+        inserted, facts = ingest_analysis_facts(store, report, principal="ops")
+        assert (inserted, facts) == (1, [])
+    with UrtLogStore(tmp_path) as store:
+        assert ingest_analysis_facts(store, report, principal="ops") == (0, [])
+        counts = dict(store.conn.execute("SELECT kind, count(*) FROM events GROUP BY kind"))
+        assert counts == {"intent": 1, "log": 1}
+    assert [record.kind for record in adapt_reflex_analysis(report)] == ["log", "intent"]

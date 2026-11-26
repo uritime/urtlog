@@ -217,3 +217,151 @@ def test_executor_scorecard_ranks_reliable_fast_executor_first(tmp_path):
         assert codex_row["avg_score"] == 100.0
         assert agy_row["success_rate"] == 0.0
         assert agy_row["avg_score"] == 0.0
+
+
+def test_rest_evaluation_endpoints_roundtrip(tmp_path):
+    import json
+    import threading
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+    from urtlog.adapters import PolyglotUriCatalog
+    from urtlog.registry import UnifiedRegistry
+    from urtlog.security import UrnVault
+    from urtlog.server import UrtServiceFacade, build_rest_server
+
+    state_dir = tmp_path / "urtlog"
+    with UrtLogStore(state_dir) as store, UnifiedRegistry(state_dir, policy=store.policy) as reg:
+        facade = UrtServiceFacade(store, UrnVault(state_dir / "vault", policy=store.policy), reg, PolyglotUriCatalog())
+        srv = build_rest_server(facade, host="127.0.0.1", port=0, default_ctx=_ctx())
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            body = json.dumps({
+                "subject_event_id": "run-rest-1",
+                "target_urn": "urn:uritime:pr:autogrammar/doql:13",
+                "repository": "autogrammar/doql",
+                "outcome": "blocked",
+                "executor": "codex",
+                "duration_ms": 4200,
+                "reason_code": "USER_CLONERD_DEPENDENCY_DRIFT",
+            }).encode("utf-8")
+            req = Request(f"http://127.0.0.1:{port}/v1/evaluation/record", data=body, headers={"Content-Type": "application/json"}, method="POST")
+            with urlopen(req, timeout=5) as resp:
+                rec = json.loads(resp.read().decode("utf-8"))
+            assert rec["recorded"] is True
+            assert rec["evaluation"]["failure_class"] == "env_drift"
+
+            with urlopen(f"http://127.0.0.1:{port}/v1/evaluation/circuit-breaker?target_urn=urn:uritime:pr:autogrammar/doql:13&repository=autogrammar/doql", timeout=5) as resp:
+                cb = json.loads(resp.read().decode("utf-8"))
+            assert cb["tripped"] is True
+            assert cb["allow_retry"] is False
+            assert cb["recommended_action"] == "park_external_blocker"
+
+            try:
+                urlopen(f"http://127.0.0.1:{port}/v1/evaluation/circuit-breaker", timeout=5)
+                raise AssertionError("expected HTTPError 400 when target_urn missing")
+            except HTTPError as err:
+                assert err.code == 400
+
+            with urlopen(f"http://127.0.0.1:{port}/v1/evaluation/scorecard?repository=autogrammar/doql", timeout=5) as resp:
+                sc = json.loads(resp.read().decode("utf-8"))
+            assert sc["recommended_order"] == ["codex"]
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=2)
+
+
+def test_mcp_evaluation_tools_roundtrip(tmp_path):
+    import json
+    from urtlog.adapters import PolyglotUriCatalog
+    from urtlog.registry import UnifiedRegistry
+    from urtlog.security import UrnVault
+    from urtlog.server import UrtMcpServer, UrtServiceFacade
+
+    state_dir = tmp_path / "urtlog"
+    with UrtLogStore(state_dir) as store, UnifiedRegistry(state_dir, policy=store.policy) as reg:
+        mcp = UrtMcpServer(
+            UrtServiceFacade(store, UrnVault(state_dir / "vault", policy=store.policy), reg, PolyglotUriCatalog()),
+            _ctx(),
+        )
+        tools = {t["name"] for t in mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]}
+        assert {"urtlog_eval_record", "urtlog_eval_breaker", "urtlog_eval_scorecard"}.issubset(tools)
+
+        rec = mcp.handle_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "urtlog_eval_record",
+                "arguments": {
+                    "subject_event_id": "run-mcp-1",
+                    "target_urn": "urn:uritime:pr:maskservice/update:417",
+                    "repository": "maskservice/update",
+                    "outcome": "blocked",
+                    "executor": "codex",
+                    "reason_code": "INVALID_LEASE",
+                },
+            },
+        })["result"]["structuredContent"]
+        assert rec["recorded"] is True
+        assert rec["evaluation"]["next_action"] == "run_deterministic_repair"
+
+        brk = mcp.handle_request({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "urtlog_eval_breaker",
+                "arguments": {"target_urn": "urn:uritime:pr:maskservice/update:417", "repository": "maskservice/update"},
+            },
+        })["result"]["structuredContent"]
+        assert brk["tripped"] is True
+        assert brk["recommended_action"] == "run_deterministic_repair"
+
+        card = mcp.handle_request({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "urtlog_eval_scorecard", "arguments": {"repository": "maskservice/update"}},
+        })["result"]["structuredContent"]
+        assert card["recommended_order"] == ["codex"]
+
+
+def test_cli_evaluation_subcommands(tmp_path, capsys):
+    import json
+    from urtlog.cli import main
+
+    state_dir = tmp_path / "urtlog"
+    assert main([
+        "--state", str(state_dir), "--principal", "heyasa",
+        "eval-record",
+        "--subject-event-id", "run-cli-1",
+        "--target-urn", "urn:uritime:pr:heyasa/heyasa:1141",
+        "--repository", "heyasa/heyasa",
+        "--outcome", "blocked",
+        "--executor", "codex",
+        "--duration-ms", "1500",
+        "--reason-code", "HEYASA_GOAL_DELIVERY_POLICY_REQUIRED",
+    ]) == 0
+    rec = json.loads(capsys.readouterr().out)
+    assert rec["recorded"] is True
+    assert rec["evaluation"]["failure_class"] == "policy_conflict"
+
+    assert main([
+        "--state", str(state_dir), "--principal", "heyasa",
+        "eval-breaker",
+        "--target-urn", "urn:uritime:pr:heyasa/heyasa:1141",
+        "--repository", "heyasa/heyasa",
+    ]) == 0
+    brk = json.loads(capsys.readouterr().out)
+    assert brk["tripped"] is True
+    assert brk["recommended_action"] == "escalate_owner"
+
+    assert main([
+        "--state", str(state_dir), "--principal", "heyasa",
+        "eval-scorecard", "--repository", "heyasa/heyasa",
+    ]) == 0
+    sc = json.loads(capsys.readouterr().out)
+    assert sc["recommended_order"] == ["codex"]

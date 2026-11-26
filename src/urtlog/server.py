@@ -14,6 +14,12 @@ from urllib.parse import parse_qs, urlsplit
 from .adapters import PolyglotUriCatalog
 from .decision import UrtDecisionAdvisor
 from .dsl import parse_dsl_line, parse_utc_us
+from .evaluation import (
+    build_operation_evaluation,
+    evaluate_circuit_breaker,
+    executor_scorecard,
+    record_operation_evaluation,
+)
 from .executor import UrtExecutor
 from .registry import UnifiedRegistry
 from .security import AccessContext, UrnVault
@@ -145,6 +151,66 @@ class UrtServiceFacade:
             timeout_seconds=float(params.get("timeout_seconds", 30.0)),
         )
 
+    def eval_record(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+        subject_event_id = str(params.get("subject_event_id") or "").strip()
+        target_urn = str(params.get("target_urn") or "").strip()
+        outcome = str(params.get("outcome") or "").strip()
+        executor = str(params.get("executor") or "").strip()
+        if not subject_event_id or not target_urn or not outcome or not executor:
+            raise ValueError("subject_event_id, target_urn, outcome, and executor are required")
+        diag_raw = params.get("diagnosis_accurate")
+        if isinstance(diag_raw, bool):
+            diagnosis_accurate: bool | None = diag_raw
+        elif isinstance(diag_raw, str) and diag_raw.strip().lower() in {"true", "false"}:
+            diagnosis_accurate = diag_raw.strip().lower() == "true"
+        else:
+            diagnosis_accurate = None
+        ev = build_operation_evaluation(
+            subject_event_id=subject_event_id,
+            target_urn=target_urn,
+            outcome=outcome,
+            executor=executor,
+            duration_ms=float(params.get("duration_ms", 0.0)),
+            progress_delta=int(params.get("progress_delta", 0)),
+            state_clean=bool(params.get("state_clean", True)),
+            diagnosis_accurate=diagnosis_accurate,
+            reason_code=str(params.get("reason_code") or ""),
+            detail=str(params.get("detail") or ""),
+            failure_class=params.get("failure_class"),
+            repository=params.get("repository"),
+        )
+        rec = record_operation_evaluation(
+            self.store,
+            ev,
+            owner_principal=ctx.principal,
+            actor=ctx.principal,
+        )
+        return {"recorded": True, "event_id": rec.event_id, "evaluation": ev.to_dict()}
+
+    def eval_circuit_breaker(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+        target_urn = str(params.get("target_urn") or "").strip()
+        if not target_urn:
+            raise ValueError("target_urn is required")
+        return evaluate_circuit_breaker(
+            self.store,
+            ctx,
+            target_urn=target_urn,
+            failure_fingerprint=params.get("failure_fingerprint"),
+            repository=params.get("repository"),
+            window_seconds=int(params.get("window_seconds", 86400)),
+            max_zero_progress_repeats=int(params.get("max_repeats", params.get("max_zero_progress_repeats", 2))),
+            now_us=_now_us(),
+        )
+
+    def eval_scorecard(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+        return executor_scorecard(
+            self.store,
+            ctx,
+            repository=params.get("repository"),
+            window_seconds=int(params.get("window_seconds", 86400)),
+            now_us=_now_us(),
+        )
+
 
 def build_rest_server(
     facade: UrtServiceFacade,
@@ -241,6 +307,10 @@ def build_rest_server(
                         return self._send(200, facade.store.custody_chain(q["urn"], ctx))
                     if parsed.path == "/v1/insights":
                         return self._send(200, facade.store.access_insights(ctx, deny_threshold=int(q.get("deny_threshold", 2))))
+                    if parsed.path == "/v1/evaluation/circuit-breaker":
+                        return self._send(200, facade.eval_circuit_breaker(ctx, q))
+                    if parsed.path == "/v1/evaluation/scorecard":
+                        return self._send(200, facade.eval_scorecard(ctx, q))
                     return self._send(404, {"error": "not_found", "path": parsed.path})
             except Exception as exc:
                 return self._send(400, {"error": str(exc)})
@@ -259,6 +329,8 @@ def build_rest_server(
                         return self._send(200, facade.task_execute(ctx, body))
                     if parsed.path == "/v1/decide":
                         return self._send(200, facade.decide_d1(ctx, body))
+                    if parsed.path == "/v1/evaluation/record":
+                        return self._send(200, facade.eval_record(ctx, body))
                     return self._send(404, {"error": "not_found", "path": parsed.path})
             except Exception as exc:
                 return self._send(400, {"error": str(exc)})
@@ -324,6 +396,52 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "urtlog_decide_d1",
         "description": "Ask local Liquid AI D1 (d1:3b/d1-ultra) for an advisory operation selection over live URTLog + UnifiedRegistry.",
         "inputSchema": {"type": "object", "required": ["goal"], "properties": {"goal": {"type": "string"}, "repository": {"type": "string"}, "op_prefix": {"type": "string"}}},
+    },
+    {
+        "name": "urtlog_eval_record",
+        "description": "Record a closed-loop operation evaluation (`uritime.urtlog.operation-evaluation/v1`) into URTLog.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["subject_event_id", "target_urn", "outcome", "executor"],
+            "properties": {
+                "subject_event_id": {"type": "string"},
+                "target_urn": {"type": "string"},
+                "outcome": {"type": "string", "enum": ["succeeded", "failed", "blocked", "canceled"]},
+                "executor": {"type": "string"},
+                "duration_ms": {"type": "number"},
+                "progress_delta": {"type": "integer"},
+                "state_clean": {"type": "boolean"},
+                "diagnosis_accurate": {"type": ["boolean", "null"]},
+                "reason_code": {"type": "string"},
+                "detail": {"type": "string"},
+                "repository": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "urtlog_eval_breaker",
+        "description": "Query the per-target failure circuit-breaker state from URTLog evaluations.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["target_urn"],
+            "properties": {
+                "target_urn": {"type": "string"},
+                "repository": {"type": "string"},
+                "max_repeats": {"type": "integer"},
+                "window_seconds": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "urtlog_eval_scorecard",
+        "description": "Return ranked executor performance metrics from recent URTLog evaluations.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repository": {"type": "string"},
+                "window_seconds": {"type": "integer"},
+            },
+        },
     },
 ]
 
@@ -412,6 +530,12 @@ class UrtMcpServer:
                     data = self.facade.store.access_insights(self.ctx, deny_threshold=int(args.get("deny_threshold", 2)))
                 elif name == "urtlog_decide_d1":
                     data = self.facade.decide_d1(self.ctx, args)
+                elif name == "urtlog_eval_record":
+                    data = self.facade.eval_record(self.ctx, args)
+                elif name == "urtlog_eval_breaker":
+                    data = self.facade.eval_circuit_breaker(self.ctx, args)
+                elif name == "urtlog_eval_scorecard":
+                    data = self.facade.eval_scorecard(self.ctx, args)
                 else:
                     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"unknown tool: {name}"}}
                 return {

@@ -19,6 +19,12 @@ from .adapters import (
 from .bridge_kernel import resolve_state_dir
 from .decision import UrtDecisionAdvisor
 from .dsl import parse_dsl_line, parse_utc_us
+from .evaluation import (
+    build_operation_evaluation,
+    evaluate_circuit_breaker,
+    executor_scorecard,
+    record_operation_evaluation,
+)
 from .executor import UrtExecutor
 from .poa_refresh import (
     DEFAULT_POA_REGISTRY_URLS,
@@ -290,6 +296,29 @@ def main(argv: list[str] | None = None) -> int:
     p_mcp = sub.add_parser("serve-mcp", help="Serve JSON-RPC 2.0 MCP over stdio (wellmanifest/mcp compatible)")
     _add_advisory_catalog_options(p_mcp)
 
+    p_eval_rec = sub.add_parser("eval-record", help="Record closed-loop operation evaluation into URTLog")
+    p_eval_rec.add_argument("--subject-event-id", required=True)
+    p_eval_rec.add_argument("--target-urn", required=True)
+    p_eval_rec.add_argument("--outcome", required=True, choices=("succeeded", "failed", "blocked", "canceled"))
+    p_eval_rec.add_argument("--executor", required=True)
+    p_eval_rec.add_argument("--duration-ms", type=float, default=0.0)
+    p_eval_rec.add_argument("--progress-delta", type=int, default=0)
+    p_eval_rec.add_argument("--dirty", action="store_true", help="Mark post-operation checkout/lease state dirty")
+    p_eval_rec.add_argument("--diagnosis-accurate", choices=("true", "false"), default=None)
+    p_eval_rec.add_argument("--reason-code", default="")
+    p_eval_rec.add_argument("--detail", default="")
+    p_eval_rec.add_argument("--repo", "--repository", dest="repo")
+
+    p_eval_brk = sub.add_parser("eval-breaker", help="Evaluate per-target failure circuit-breaker from URTLog")
+    p_eval_brk.add_argument("--target-urn", required=True)
+    p_eval_brk.add_argument("--repo", "--repository", dest="repo")
+    p_eval_brk.add_argument("--max-repeats", type=int, default=2)
+    p_eval_brk.add_argument("--window-seconds", type=int, default=86400)
+
+    p_eval_sc = sub.add_parser("eval-scorecard", help="Compute ranked executor scorecard from URTLog evaluations")
+    p_eval_sc.add_argument("--repo", "--repository", dest="repo")
+    p_eval_sc.add_argument("--window-seconds", type=int, default=86400)
+
     args = parser.parse_args(argv)
     ctx = _ctx_from_args(args)
 
@@ -397,6 +426,39 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "brief":
             now_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
             print(json.dumps(store.heyasa_brief(ctx, now_us=now_us, window_seconds=args.window_seconds, repository=args.repo), indent=2, ensure_ascii=False))
+            return 0
+        if args.cmd == "eval-record":
+            diag = None if args.diagnosis_accurate is None else (args.diagnosis_accurate == "true")
+            ev = build_operation_evaluation(
+                subject_event_id=args.subject_event_id,
+                target_urn=args.target_urn,
+                outcome=args.outcome,
+                executor=args.executor,
+                duration_ms=args.duration_ms,
+                progress_delta=args.progress_delta,
+                state_clean=not args.dirty,
+                diagnosis_accurate=diag,
+                reason_code=args.reason_code,
+                detail=args.detail,
+                repository=args.repo,
+            )
+            rec = record_operation_evaluation(store, ev, owner_principal=ctx.principal, actor=ctx.principal)
+            print(json.dumps({"recorded": True, "event_id": rec.event_id, "evaluation": ev.to_dict()}, indent=2, ensure_ascii=False))
+            return 0
+        if args.cmd == "eval-breaker":
+            res = evaluate_circuit_breaker(
+                store,
+                ctx,
+                target_urn=args.target_urn,
+                repository=args.repo,
+                max_zero_progress_repeats=args.max_repeats,
+                window_seconds=args.window_seconds,
+            )
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        if args.cmd == "eval-scorecard":
+            res = executor_scorecard(store, ctx, repository=args.repo, window_seconds=args.window_seconds)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
             return 0
         if args.cmd == "vault-put":
             vault = UrnVault(args.state / "vault", policy=store.policy)

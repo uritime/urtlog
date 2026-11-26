@@ -15,7 +15,7 @@ import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import event_journal
+from . import chain, event_journal
 
 if TYPE_CHECKING:
     from .store import UrtLogStore
@@ -63,6 +63,8 @@ class RetentionReport:
     registry_preserved: bool = True
     audit_preserved: bool = True
     vault_preserved: bool = True
+    archive_path: str | None = None
+    archive_sha256: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -126,7 +128,13 @@ def compact_store(
         events_after = len(kept)
         removed_count = len(removed_ids)
 
+        archived = None
         if removed_ids and not policy.dry_run:
+            # History is never dropped silently: archive removed events with their chain links first.
+            archived = chain.archive_removed(
+                conn, store.state_dir, removed_ids,
+                policy.now_us if policy.now_us is not None else _now_utc_us(),
+            )
             for offset in range(0, len(removed_ids), _BATCH_SIZE):
                 batch = removed_ids[offset : offset + _BATCH_SIZE]
                 placeholders = ",".join("?" for _ in batch)
@@ -169,6 +177,8 @@ def compact_store(
         sqlite_bytes_before=sqlite_before,
         sqlite_bytes_after=_sqlite_total_size(store.db_path),
         vacuumed=vacuumed,
+        archive_path=archived["archive_path"] if archived else None,
+        archive_sha256=archived["archive_sha256"] if archived else None,
     )
 
 

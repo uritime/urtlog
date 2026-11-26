@@ -1,0 +1,96 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-053",
+  "summary": "Tamper-evident hash chain and archive-preserving retention for the event store",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-053/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/chain.py",
+    "src/urtlog/store.py",
+    "src/urtlog/retention.py",
+    "src/urtlog/cli.py",
+    "tests/test_chain.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "3b102772d2a1513e216cb7866c64bf079f6e364b",
+    "outcome": "Committed events form a tamper-evident SHA-256 hash chain, and retention archives removed events with their links instead of dropping history, so `urtlog verify-chain` can prove the full history after compaction.",
+    "complexity": "L",
+    "estimatedMinutes": 60,
+    "budgets": {
+      "maxImplementationFiles": 5,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 3,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "nonGoals": [
+      "Signing chain heads or anchoring them externally.",
+      "Changing the JSONL line format or the UrtEventRecord schema."
+    ],
+    "architecture": {
+      "status": "accepted",
+      "decision": "New module chain.py owns tables event_chain and event_chain_checkpoints. UrtLogStore links each newly inserted record in the same write transaction (sha256(prev_hash + newline + record_json)) and backfills pre-existing stores in insertion order. compact_store archives removed events with their links to <state_dir>/archive/*.jsonl.gz and pins the archive SHA-256 in a checkpoint before deleting rows. verify_chain merges archived and live links and recomputes the chain.",
+      "components": [
+        {
+          "name": "event hash chain and retention archive",
+          "paths": [
+            "src/urtlog/chain.py",
+            "src/urtlog/store.py",
+            "src/urtlog/retention.py",
+            "src/urtlog/cli.py",
+            "tests/test_chain.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "UrtLogStore.verify_chain()",
+        "CLI subcommand verify-chain",
+        "RetentionReport.archive_path / archive_sha256"
+      ],
+      "dataChanges": [
+        {
+          "kind": "component-local-state",
+          "component": "event hash chain and retention archive",
+          "description": "Additive private SQLite tables event_chain and event_chain_checkpoints, read and written only by the event store (chain.py via store.py/retention.py); no existing table, column or record format changes. Created on open and backfilled in insertion order."
+        },
+        {
+          "kind": "component-local-state",
+          "component": "event hash chain and retention archive",
+          "description": "Retention writes removed events with their chain links to <state_dir>/archive/events-*.jsonl.gz before deleting rows."
+        }
+      ],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the commit; the two new tables and archive files are ignored by older versions."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src python -m pytest -q tests",
+          "./project/governance-check.sh"
+        ],
+        "evidence": "Chain tests (tamper, delete, backfill, retention archive, late-ingested tail, tampered archive, dry run) and the existing suite pass; governance-check passes."
+      }
+    ]
+  }
+}

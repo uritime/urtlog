@@ -10,7 +10,7 @@ import sqlite3
 import time
 from typing import Any, Iterable
 
-from . import event_journal
+from . import chain, event_journal
 from .dsl import (
     Custody,
     DataRef,
@@ -239,9 +239,13 @@ class UrtLogStore:
         self.conn.row_factory = sqlite3.Row
         try:
             self.conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
-            _run_with_lock_retry(lambda: self.conn.executescript(_SCHEMA_SQL + event_journal.SCHEMA))
+            _run_with_lock_retry(lambda: self.conn.executescript(_SCHEMA_SQL + event_journal.SCHEMA + chain.SCHEMA))
             if recover_journal and event_journal.needs_recovery(self.conn):
                 self._recover_event_journal()
+            if chain.needs_backfill(self.conn):
+                # Stores created before the hash chain get links in original insertion order.
+                with self._event_transaction() as conn:
+                    chain.backfill(conn)
         except BaseException:
             self.conn.close()
             raise
@@ -355,9 +359,15 @@ class UrtLogStore:
                 "INSERT INTO events_fts(event_id, uri_raw, summary, repository, source, urns) VALUES (?, ?, ?, ?, ?, ?)",
                 (record.event_id, record.uri.raw, record.summary, record.repository or "", record.source, all_urns),
             )
+            chain.link(conn, record.event_id, serialized)
             event_journal.stage_append(conn, self.jsonl_path, record.event_id)
         self._recover_event_journal(connection)
         return True
+
+    def verify_chain(self) -> dict[str, Any]:
+        """Recompute the tamper-evident hash chain over archived and live events."""
+        with self._event_connection() as conn:
+            return chain.verify(conn)
 
     def append_many(self, records: Iterable[UrtEventRecord]) -> int:
         """Append a stream using one connection and independent record commits."""

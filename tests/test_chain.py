@@ -1,0 +1,134 @@
+"""Tamper-evident hash chain and archive-preserving retention."""
+from __future__ import annotations
+
+import gzip
+import json
+import sqlite3
+from pathlib import Path
+
+from urtlog import chain
+from urtlog.dsl import OperationUri, UrtEventRecord, UrtTime
+from urtlog.store import UrtLogStore
+
+T0 = 1_700_000_000_000_000
+DAY = 86_400_000_000
+
+
+def _rec(i: int, at_us: int | None = None) -> UrtEventRecord:
+    return UrtEventRecord(
+        event_id=f"ev-{i:03d}", kind="log", source="test", urt=UrtTime(at_us=at_us or T0 + i),
+        uri=OperationUri.parse("proc://svc/proc/act"), status="succeeded", summary=f"event {i}",
+    )
+
+
+def _store(tmp_path: Path, n: int = 5, **kw) -> UrtLogStore:
+    store = UrtLogStore(tmp_path)
+    for i in range(n):
+        store.append(_rec(i, **kw))
+    return store
+
+
+def test_chain_links_every_append(tmp_path):
+    store = _store(tmp_path)
+    report = store.verify_chain()
+    assert report["ok"], report
+    assert report["links"] == 5
+    rows = store.conn.execute("SELECT prev_hash, chain_hash FROM event_chain ORDER BY chain_seq").fetchall()
+    assert rows[0][0] == chain.GENESIS
+    assert all(rows[i][0] == rows[i - 1][1] for i in range(1, len(rows)))
+
+
+def test_duplicate_event_id_does_not_add_link(tmp_path):
+    store = _store(tmp_path, n=2)
+    assert store.append(_rec(1)) is False
+    assert store.verify_chain()["links"] == 2
+
+
+def test_modified_record_is_detected(tmp_path):
+    store = _store(tmp_path)
+    store.conn.execute(
+        "UPDATE events SET record_json = replace(record_json, 'event 2', 'event X') WHERE event_id = 'ev-002'"
+    )
+    store.conn.commit()
+    report = store.verify_chain()
+    assert not report["ok"]
+    assert report["problems"][0]["code"] == "URTLOG-CHAIN-RECORD-CHANGED"
+    assert report["problems"][0]["event_id"] == "ev-002"
+
+
+def test_deleted_record_is_detected(tmp_path):
+    store = _store(tmp_path)
+    store.conn.execute("DELETE FROM events WHERE event_id = 'ev-001'")
+    store.conn.commit()
+    report = store.verify_chain()
+    assert not report["ok"]
+    assert report["problems"][0]["code"] == "URTLOG-CHAIN-RECORD-MISSING"
+
+
+def test_existing_store_is_backfilled_in_insertion_order(tmp_path):
+    store = _store(tmp_path, n=3)
+    store.conn.execute("DROP TABLE event_chain")
+    store.conn.commit()
+    store.close()
+    reopened = UrtLogStore(tmp_path)
+    report = reopened.verify_chain()
+    assert report["ok"], report
+    assert report["links"] == 3
+
+
+def test_retention_archives_removed_events_and_chain_still_verifies(tmp_path):
+    store = UrtLogStore(tmp_path)
+    for i in range(6):
+        store.append(_rec(i, at_us=T0 + (i * DAY)))
+    head_before = store.verify_chain()["head"]
+
+    report = store.compact(keep_days=2.5, now_us=T0 + 5 * DAY, vacuum=False)
+
+    assert report["removed_events"] == 3
+    archive = Path(report["archive_path"])
+    assert archive.is_file()
+    with gzip.open(archive, "rt", encoding="utf-8") as handle:
+        archived = [json.loads(line) for line in handle]
+    assert [a["event_id"] for a in archived] == ["ev-000", "ev-001", "ev-002"]
+    verification = store.verify_chain()
+    assert verification["ok"], verification
+    assert verification["links"] == 6
+    assert verification["head"] == head_before
+
+    store.append(_rec(9, at_us=T0 + 6 * DAY))
+    assert store.verify_chain()["ok"]
+
+
+def test_retention_removing_newest_links_keeps_head(tmp_path):
+    store = UrtLogStore(tmp_path)
+    for i in range(4):
+        store.append(_rec(i, at_us=T0 + i * DAY))
+    store.append(_rec(9, at_us=T0 - 10 * DAY))  # ingested late, oldest timestamp, newest link
+    head_before = store.verify_chain()["head"]
+
+    store.compact(keep_days=5, now_us=T0 + 3 * DAY, vacuum=False)
+
+    assert store.verify_chain()["head"] == head_before
+    store.append(_rec(10, at_us=T0 + 4 * DAY))
+    assert store.verify_chain()["ok"]
+
+
+def test_tampered_archive_is_detected(tmp_path):
+    store = UrtLogStore(tmp_path)
+    for i in range(4):
+        store.append(_rec(i, at_us=T0 + i * DAY))
+    report = store.compact(keep_days=1.5, now_us=T0 + 3 * DAY, vacuum=False)
+    archive = Path(report["archive_path"])
+    archive.write_bytes(gzip.compress(b'{"chain_seq":1}\n'))
+    verification = store.verify_chain()
+    assert not verification["ok"]
+    assert verification["problems"][0]["code"] == "URTLOG-CHAIN-ARCHIVE-DIGEST"
+
+
+def test_dry_run_does_not_archive(tmp_path):
+    store = UrtLogStore(tmp_path)
+    for i in range(4):
+        store.append(_rec(i, at_us=T0 + i * DAY))
+    report = store.compact(keep_days=1.5, now_us=T0 + 3 * DAY, dry_run=True)
+    assert report["archive_path"] is None
+    assert not (tmp_path / "archive").exists()

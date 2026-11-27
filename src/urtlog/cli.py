@@ -232,6 +232,8 @@ def main(argv: list[str] | None = None) -> int:
     p_brief.add_argument("--repo")
     p_brief.add_argument("--window-seconds", type=int, default=7200)
 
+    sub.add_parser("verify-chain", help="Recompute the tamper-evident event hash chain (archives + live store)")
+
     p_put = sub.add_parser("vault-put", help="Store a JSON/text payload in the content-addressed URN vault")
     p_put.add_argument("urn")
     p_put.add_argument("--json", dest="json_payload", required=True)
@@ -423,6 +425,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "plan-dag":
             print(json.dumps(store.plan_dag(ctx, repository=args.repo), indent=2, ensure_ascii=False))
             return 0
+        if args.cmd == "verify-chain":
+            report = store.verify_chain()
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            return 0 if report["ok"] else 1
         if args.cmd == "brief":
             now_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
             print(json.dumps(store.heyasa_brief(ctx, now_us=now_us, window_seconds=args.window_seconds, repository=args.repo), indent=2, ensure_ascii=False))

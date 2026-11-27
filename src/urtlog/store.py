@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from contextlib import closing, contextmanager, nullcontext
 import json
+import hashlib
 from pathlib import Path
 import re
 import sqlite3
@@ -246,6 +247,9 @@ class UrtLogStore:
                 # Stores created before the hash chain get links in original insertion order.
                 with self._event_transaction() as conn:
                     chain.backfill(conn)
+            if chain.missing_archive_indexes(self.conn).fetchone():
+                with self._event_transaction() as conn:
+                    chain.migrate_archive_indexes(conn)
         except BaseException:
             self.conn.close()
             raise
@@ -284,14 +288,24 @@ class UrtLogStore:
         with self._event_transaction(connection):
             pass
 
-    def append(self, record: UrtEventRecord) -> bool:
-        """Append a record to SQLite and JSONL, preserving the first record for each event ID."""
-        return self._append_record(record, None)
+    def append(self, record: UrtEventRecord, *, strict: bool = False) -> bool:
+        """Reserve an ID across retention. With strict=True a conflicting retry raises ValueError."""
+        return self._append_record(record, None, strict=strict)
 
-    def _append_record(self, record: UrtEventRecord, connection: sqlite3.Connection | None) -> bool:
+    def _append_record(self, record: UrtEventRecord, connection: sqlite3.Connection | None, *, strict: bool = False) -> bool:
         serialized = json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         cust = record.effective_custody
         with self._event_transaction(connection) as conn:
+            # A legacy writer could reuse an ID only after its previous live row
+            # was archived. The earliest checkpoint therefore owns the ID.
+            archived = conn.execute(
+                "SELECT record_sha256 FROM archived_event_ids WHERE event_id=? ORDER BY checkpoint_seq LIMIT 1",
+                (record.event_id,),
+            ).fetchone()
+            if archived is not None:
+                if strict and hashlib.sha256(serialized.encode()).hexdigest() != archived[0]:
+                    raise ValueError(f"URTLOG-EVENT-ID-CONFLICT: {record.event_id}")
+                return False
             cur = conn.execute(
                 """
                 INSERT INTO events(
@@ -340,6 +354,10 @@ class UrtLogStore:
                 ),
             )
             if cur.rowcount == 0:
+                if strict:
+                    saved, = conn.execute("SELECT record_json FROM events WHERE event_id=?", (record.event_id,)).fetchone()
+                    if saved != serialized:
+                        raise ValueError(f"URTLOG-EVENT-ID-CONFLICT: {record.event_id}")
                 return False
             urn_rows = [
                 (record.event_id, "in", ref.urn, ref.res_path, ref.role, ref.digest, ref.sensitivity, int(ref.planned))

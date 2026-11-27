@@ -132,3 +132,55 @@ def test_dry_run_does_not_archive(tmp_path):
     report = store.compact(keep_days=1.5, now_us=T0 + 3 * DAY, dry_run=True)
     assert report["archive_path"] is None
     assert not (tmp_path / "archive").exists()
+
+
+def test_retry_preserves_identity_across_archive_migration_and_restart(tmp_path):
+    from dataclasses import replace
+    import pytest
+
+    store = UrtLogStore(tmp_path)
+    first = _rec(1, T0)
+    second = _rec(2, T0)
+    changed = replace(first, summary="different observation")
+    assert store.append(first, strict=True)
+    assert store.append(second, strict=True)
+    with pytest.raises(ValueError, match="EVENT-ID-CONFLICT"):
+        store.append(changed, strict=True)
+    store.compact(keep_days=1, now_us=T0 + 3 * DAY, vacuum=False)
+    assert not store.append(first, strict=True)
+    # Simulate an archive produced by the previous release.
+    store.conn.execute("DROP TABLE archived_event_ids")
+    store.conn.commit()
+    store.close()
+    with UrtLogStore(tmp_path) as reopened:
+        assert not reopened.append(first, strict=True)
+        assert not reopened.append(second)
+        assert not reopened.append(changed)
+        with pytest.raises(ValueError, match="EVENT-ID-CONFLICT"):
+            reopened.append(changed, strict=True)
+        report = reopened.verify_chain()
+        assert report["ok"] and report["links"] == report["archived_links"] == 2
+
+
+def test_first_archived_payload_owns_a_reused_legacy_id(tmp_path):
+    from dataclasses import replace
+    import pytest
+
+    first = _rec(1, T0)
+    later = replace(first, summary="different observation")
+    with UrtLogStore(tmp_path) as store:
+        assert store.append(first)
+        store.compact(max_events=0, vacuum=False)
+        # Before durable ID reservations a writer could reuse an archived ID.
+        store.conn.execute("DELETE FROM archived_event_ids")
+        store.conn.commit()
+        assert store.append(later)
+    with UrtLogStore(tmp_path) as store:
+        for compacted in (False, True):
+            if compacted:
+                store.compact(max_events=0, vacuum=False)
+            assert not store.append(first, strict=True)
+            assert not store.append(later)
+            with pytest.raises(ValueError, match="EVENT-ID-CONFLICT"):
+                store.append(later, strict=True)
+        assert store.verify_chain()["links"] == 2

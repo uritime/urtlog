@@ -39,6 +39,13 @@ CREATE TABLE IF NOT EXISTS event_chain_checkpoints (
     archive_path TEXT NOT NULL,
     archive_sha256 TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS archived_event_ids (
+    checkpoint_seq INTEGER NOT NULL,
+    event_id TEXT NOT NULL,
+    record_sha256 TEXT NOT NULL,
+    PRIMARY KEY (checkpoint_seq, event_id)
+);
+CREATE INDEX IF NOT EXISTS archived_event_id_lookup ON archived_event_ids(event_id);
 """
 
 
@@ -92,6 +99,28 @@ def needs_backfill(conn: sqlite3.Connection) -> bool:
     return row is not None
 
 
+def missing_archive_indexes(conn: sqlite3.Connection):
+    return conn.execute(
+        "SELECT seq, archive_path, archive_sha256 FROM event_chain_checkpoints c "
+        "WHERE NOT EXISTS (SELECT 1 FROM archived_event_ids a WHERE a.checkpoint_seq=c.seq)"
+    )
+
+
+def index_archive(conn: sqlite3.Connection, checkpoint: int, items: Iterable[dict]) -> None:
+    conn.executemany(
+        "INSERT INTO archived_event_ids(checkpoint_seq,event_id,record_sha256) VALUES (?,?,?)",
+        ((checkpoint, item["event_id"], hashlib.sha256(item["record_json"].encode()).hexdigest()) for item in items),
+    )
+
+
+def migrate_archive_indexes(conn: sqlite3.Connection) -> None:
+    for checkpoint, name, expected in missing_archive_indexes(conn).fetchall():
+        path = Path(name)
+        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise ValueError(f"URTLOG-CHAIN-ARCHIVE-DIGEST: {path}")
+        index_archive(conn, checkpoint, _read_archive(path))
+
+
 def archive_removed(
     conn: sqlite3.Connection, state_dir: Path, removed_ids: Iterable[str], created_us: int
 ) -> dict[str, Any] | None:
@@ -133,7 +162,7 @@ def archive_removed(
     os.replace(tmp, path)
     _fsync_dir(archive_dir)
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
-    conn.execute(
+    checkpoint = conn.execute(
         "INSERT INTO event_chain_checkpoints(created_us, removed_events, first_chain_seq, last_chain_seq, "
         "archive_path, archive_sha256) VALUES (?, ?, ?, ?, ?, ?)",
         (
@@ -145,6 +174,7 @@ def archive_removed(
             sha,
         ),
     )
+    index_archive(conn, checkpoint.lastrowid, items)
     for offset in range(0, len(ids), 500):
         batch = ids[offset : offset + 500]
         placeholders = ",".join("?" for _ in batch)

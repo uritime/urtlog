@@ -365,3 +365,80 @@ def test_cli_evaluation_subcommands(tmp_path, capsys):
     ]) == 0
     sc = json.loads(capsys.readouterr().out)
     assert sc["recommended_order"] == ["codex"]
+
+
+def test_classify_failure_class_covers_code2dsl_lock_and_quarantine_blockers():
+    assert classify_failure_class("CODING-CONTEXT-BUDGET-EXCEEDED") == "policy_conflict"
+    assert (
+        classify_failure_class("codex_exec_failed", "code2dsl single record exceeds query budget")
+        == "policy_conflict"
+    )
+    assert (
+        classify_failure_class("Work-start checker is not pinned by the local adoption lock")
+        == "env_drift"
+    )
+    assert classify_failure_class("CODING-QUARANTINE-BRANCH-OCCUPIED") == "state_corruption"
+
+
+def test_circuit_breaker_trips_on_total_zero_progress_streak_across_fingerprints(tmp_path):
+    target_urn = "urn:uritime:coding-agent:ticket:subactor-coding-agent:PLF-30918"
+    base_us = 1_795_640_000_000_000
+    with UrtLogStore(tmp_path / "urtlog") as store:
+        ctx = _ctx()
+        attempts = [
+            ("run-1", "CODING-EXECUTION-FAILED", ""),
+            ("run-2", "CODING-EXECUTION-FAILED", ""),
+            ("run-3", "CODING-EXECUTION-FAILED", "timeout"),
+        ]
+        for idx, (event_id, reason_code, detail) in enumerate(attempts):
+            ev = build_operation_evaluation(
+                subject_event_id=event_id,
+                target_urn=target_urn,
+                repository="subactor/coding-agent",
+                outcome="failed",
+                executor="codex",
+                duration_ms=30_000.0,
+                progress_delta=0,
+                state_clean=True,
+                reason_code=reason_code,
+                detail=detail,
+            )
+            record_operation_evaluation(
+                store, ev, owner_principal="heyasa", at_us=base_us + (idx + 1) * 10_000
+            )
+
+        verdict = evaluate_circuit_breaker(
+            store,
+            ctx,
+            target_urn=target_urn,
+            repository="subactor/coding-agent",
+            now_us=base_us + 50_000,
+        )
+        assert verdict["tripped"] is True
+        assert verdict["allow_retry"] is False
+        assert verdict["consecutive_zero_progress_repeats"] == 1
+        assert verdict["total_zero_progress_streak"] == 3
+        assert verdict["reason"] == "total_zero_progress_limit_reached:3"
+        assert verdict["recommended_action"] == "escalate_owner"
+
+        ok = build_operation_evaluation(
+            subject_event_id="run-4",
+            target_urn=target_urn,
+            repository="subactor/coding-agent",
+            outcome="succeeded",
+            executor="codex",
+            duration_ms=20_000.0,
+            progress_delta=1,
+            state_clean=True,
+        )
+        record_operation_evaluation(store, ok, owner_principal="heyasa", at_us=base_us + 60_000)
+        reset = evaluate_circuit_breaker(
+            store,
+            ctx,
+            target_urn=target_urn,
+            repository="subactor/coding-agent",
+            now_us=base_us + 70_000,
+        )
+        assert reset["tripped"] is False
+        assert reset["allow_retry"] is True
+        assert reset["total_zero_progress_streak"] == 0

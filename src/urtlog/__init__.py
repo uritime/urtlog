@@ -56,6 +56,7 @@ from .security import (
     compute_ni_sha256,
 )
 from .server import UrtMcpServer, UrtServiceFacade, build_rest_server
+from .shs_twinpilot import adapt_shs_incidents, adapt_twinpilot_observations
 from .store import UrtLogStore
 
 __all__ = [
@@ -98,6 +99,8 @@ __all__ = [
     "adapt_heyasa_urievents_sqlite",
     "adapt_monag_snapshot",
     "adapt_reflex_analysis",
+    "adapt_shs_incidents",
+    "adapt_twinpilot_observations",
     "adapt_willman_events_sqlite",
     "build_operation_evaluation",
     "build_rest_server",

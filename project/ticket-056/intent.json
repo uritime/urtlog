@@ -1,0 +1,92 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-056",
+  "summary": "Add fail-closed SHS and TwinPilot observation ingestion adapters",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P2",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-056/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/__init__.py",
+    "src/urtlog/adapters.py",
+    "src/urtlog/cli.py",
+    "src/urtlog/shs_twinpilot.py",
+    "tests/test_shs_twinpilot.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "f7ffb104a0b2ca4ab574e167d4ca1c1d78353585",
+    "targetBranch": "main",
+    "outcome": "URTLog provides fail-closed adapt_shs_incidents and adapt_twinpilot_observations adapters, package exports, and CLI ingest --source shs|twinpilot support with query/secret redaction and parent_run_id correlation.",
+    "nonGoals": [
+      "Alter existing URTLog storage schema or hash-chain format",
+      "Grant merge or publication authority to SHS or TwinPilot receipts"
+    ],
+    "complexity": "M",
+    "estimatedMinutes": 45,
+    "budgets": {
+      "maxImplementationFiles": 5,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 2,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Isolate SHS and TwinPilot normalization in src/urtlog/shs_twinpilot.py and expose thin re-exports in adapters.py, __init__.py, and cli.py.",
+      "components": [
+        {
+          "name": "urtlog-shs-twinpilot-adapters",
+          "paths": [
+            "src/urtlog/shs_twinpilot.py",
+            "src/urtlog/adapters.py",
+            "src/urtlog/__init__.py",
+            "src/urtlog/cli.py",
+            "tests/test_shs_twinpilot.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "Export adapt_shs_incidents and adapt_twinpilot_observations from urtlog and urtlog.adapters",
+        "Add shs and twinpilot choices to CLI ingest --source"
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the ticket-056 commit."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src:. pytest -q tests/test_shs_twinpilot.py"
+        ],
+        "evidence": "Unit and CLI tests verify SHS/TwinPilot ingestion, redaction, fail-closed rejection, and idempotent replay."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "PYTHONPATH=src:. pytest -q",
+          "./project/governance-check.sh --actor agent",
+          "wellman check"
+        ],
+        "evidence": "Full test suite, governance check, and wellman check pass with 0 errors."
+      }
+    ]
+  }
+}

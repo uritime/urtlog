@@ -292,92 +292,98 @@ class UrtLogStore:
         """Reserve an ID across retention. With strict=True a conflicting retry raises ValueError."""
         return self._append_record(record, None, strict=strict)
 
-    def _append_record(self, record: UrtEventRecord, connection: sqlite3.Connection | None, *, strict: bool = False) -> bool:
+    def _insert_record_in_tx(self, conn: sqlite3.Connection, record: UrtEventRecord, *, strict: bool = False) -> bool:
+        """Insert one event row, URN links, FTS index, and hash chain link inside an active transaction."""
         serialized = json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         cust = record.effective_custody
-        with self._event_transaction(connection) as conn:
-            # A legacy writer could reuse an ID only after its previous live row
-            # was archived. The earliest checkpoint therefore owns the ID.
-            archived = conn.execute(
-                "SELECT record_sha256 FROM archived_event_ids WHERE event_id=? ORDER BY checkpoint_seq LIMIT 1",
-                (record.event_id,),
-            ).fetchone()
-            if archived is not None:
-                if strict and hashlib.sha256(serialized.encode()).hexdigest() != archived[0]:
+        # A legacy writer could reuse an ID only after its previous live row
+        # was archived. The earliest checkpoint therefore owns the ID.
+        archived = conn.execute(
+            "SELECT record_sha256 FROM archived_event_ids WHERE event_id=? ORDER BY checkpoint_seq LIMIT 1",
+            (record.event_id,),
+        ).fetchone()
+        if archived is not None:
+            if strict and hashlib.sha256(serialized.encode()).hexdigest() != archived[0]:
+                raise ValueError(f"URTLOG-EVENT-ID-CONFLICT: {record.event_id}")
+            return False
+        cur = conn.execute(
+            """
+            INSERT INTO events(
+                event_id, kind, source, urt_kind, at_us, range_start_us, range_end_us,
+                step_seconds, anchor, tzid, time_path, uri_raw, op_path, uri_scheme,
+                uri_service, uri_process, uri_action, status, stage, log_type, log_urn,
+                run_id, parent_run_id, call_path, commissioned_by, executed_by,
+                repository, actor, sensitivity, owner_principal, causation_id, summary, record_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(event_id) DO NOTHING
+            """,
+            (
+                record.event_id,
+                record.kind,
+                record.source,
+                record.urt.urt_kind,
+                record.urt.at_us,
+                record.urt.range_start_us,
+                record.urt.range_end_us,
+                record.urt.step_seconds,
+                record.urt.anchor,
+                record.urt.tzid,
+                record.time_path,
+                record.uri.raw,
+                record.op_path,
+                record.uri.scheme,
+                record.uri.service,
+                record.uri.process,
+                record.uri.action,
+                record.status,
+                record.stage,
+                record.log_type,
+                record.log_urn,
+                record.run_id,
+                record.parent_run_id,
+                record.effective_call_path,
+                cust.commissioned_by,
+                cust.executed_by,
+                record.repository,
+                record.actor,
+                record.sensitivity,
+                record.owner_principal,
+                record.causation_id,
+                record.summary,
+                serialized,
+            ),
+        )
+        if cur.rowcount == 0:
+            if strict:
+                saved, = conn.execute("SELECT record_json FROM events WHERE event_id=?", (record.event_id,)).fetchone()
+                if saved != serialized:
                     raise ValueError(f"URTLOG-EVENT-ID-CONFLICT: {record.event_id}")
-                return False
-            cur = conn.execute(
-                """
-                INSERT INTO events(
-                    event_id, kind, source, urt_kind, at_us, range_start_us, range_end_us,
-                    step_seconds, anchor, tzid, time_path, uri_raw, op_path, uri_scheme,
-                    uri_service, uri_process, uri_action, status, stage, log_type, log_urn,
-                    run_id, parent_run_id, call_path, commissioned_by, executed_by,
-                    repository, actor, sensitivity, owner_principal, causation_id, summary, record_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(event_id) DO NOTHING
-                """,
-                (
-                    record.event_id,
-                    record.kind,
-                    record.source,
-                    record.urt.urt_kind,
-                    record.urt.at_us,
-                    record.urt.range_start_us,
-                    record.urt.range_end_us,
-                    record.urt.step_seconds,
-                    record.urt.anchor,
-                    record.urt.tzid,
-                    record.time_path,
-                    record.uri.raw,
-                    record.op_path,
-                    record.uri.scheme,
-                    record.uri.service,
-                    record.uri.process,
-                    record.uri.action,
-                    record.status,
-                    record.stage,
-                    record.log_type,
-                    record.log_urn,
-                    record.run_id,
-                    record.parent_run_id,
-                    record.effective_call_path,
-                    cust.commissioned_by,
-                    cust.executed_by,
-                    record.repository,
-                    record.actor,
-                    record.sensitivity,
-                    record.owner_principal,
-                    record.causation_id,
-                    record.summary,
-                    serialized,
-                ),
+            return False
+        urn_rows = [
+            (record.event_id, "in", ref.urn, ref.res_path, ref.role, ref.digest, ref.sensitivity, int(ref.planned))
+            for ref in record.inputs
+        ] + [
+            (record.event_id, "out", ref.urn, ref.res_path, ref.role, ref.digest, ref.sensitivity, int(ref.planned))
+            for ref in record.outputs
+        ]
+        if urn_rows:
+            conn.executemany(
+                "INSERT OR IGNORE INTO event_urns(event_id, direction, urn, res_path, role, digest, sensitivity, planned) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                urn_rows,
             )
-            if cur.rowcount == 0:
-                if strict:
-                    saved, = conn.execute("SELECT record_json FROM events WHERE event_id=?", (record.event_id,)).fetchone()
-                    if saved != serialized:
-                        raise ValueError(f"URTLOG-EVENT-ID-CONFLICT: {record.event_id}")
+        all_urns = " ".join([*(r.urn for r in record.inputs), *(r.urn for r in record.outputs)])
+        conn.execute(
+            "INSERT INTO events_fts(event_id, uri_raw, summary, repository, source, urns) VALUES (?, ?, ?, ?, ?, ?)",
+            (record.event_id, record.uri.raw, record.summary, record.repository or "", record.source, all_urns),
+        )
+        chain.link(conn, record.event_id, serialized)
+        return True
+
+    def _append_record(self, record: UrtEventRecord, connection: sqlite3.Connection | None, *, strict: bool = False) -> bool:
+        with self._event_transaction(connection) as conn:
+            if not self._insert_record_in_tx(conn, record, strict=strict):
                 return False
-            urn_rows = [
-                (record.event_id, "in", ref.urn, ref.res_path, ref.role, ref.digest, ref.sensitivity, int(ref.planned))
-                for ref in record.inputs
-            ] + [
-                (record.event_id, "out", ref.urn, ref.res_path, ref.role, ref.digest, ref.sensitivity, int(ref.planned))
-                for ref in record.outputs
-            ]
-            if urn_rows:
-                conn.executemany(
-                    "INSERT OR IGNORE INTO event_urns(event_id, direction, urn, res_path, role, digest, sensitivity, planned) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    urn_rows,
-                )
-            all_urns = " ".join([*(r.urn for r in record.inputs), *(r.urn for r in record.outputs)])
-            conn.execute(
-                "INSERT INTO events_fts(event_id, uri_raw, summary, repository, source, urns) VALUES (?, ?, ?, ?, ?, ?)",
-                (record.event_id, record.uri.raw, record.summary, record.repository or "", record.source, all_urns),
-            )
-            chain.link(conn, record.event_id, serialized)
             event_journal.stage_append(conn, self.jsonl_path, record.event_id)
         self._recover_event_journal(connection)
         return True
@@ -388,7 +394,23 @@ class UrtLogStore:
             return chain.verify(conn)
 
     def append_many(self, records: Iterable[UrtEventRecord]) -> int:
-        """Append a stream using one connection and independent record commits."""
+        """Append records, batching materialized sequences in one journal sync while streaming lazy iterators."""
+        if isinstance(records, (list, tuple)):
+            if not records:
+                return 0
+            with self._event_connection() as connection:
+                if len(records) == 1:
+                    return int(self._append_record(records[0], connection))
+                inserted_ids: list[str] = []
+                with self._event_transaction(connection) as conn:
+                    for record in records:
+                        if self._insert_record_in_tx(conn, record):
+                            inserted_ids.append(record.event_id)
+                    if inserted_ids:
+                        event_journal.stage_batch_append(conn, self.jsonl_path, inserted_ids)
+                if inserted_ids:
+                    self._recover_event_journal(connection)
+                return len(inserted_ids)
         iterator = iter(records)
         try:
             first = next(iterator)

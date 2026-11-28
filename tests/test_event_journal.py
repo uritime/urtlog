@@ -339,3 +339,35 @@ def test_lock_retry_fails_closed_on_non_lock_or_exhaustion(
         store_mod._run_with_lock_retry(always_locked, attempts=3, base_delay=0.01)
     assert lock_calls["n"] == 3
     assert sleeps == [0.01, 0.02]
+
+
+def test_batch_sequence_append_many_commits_atomically_and_recovers_partial_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    finish = event_journal._finish_append
+    with UrtLogStore(tmp_path) as store:
+        assert store.append_many([_event(1), _event(1), _event(2), _event(3)]) == 3
+        assert _journal_ids(store.jsonl_path) == ["evt-1", "evt-2", "evt-3"]
+        assert store.verify_chain()["ok"] is True
+
+        before = store.jsonl_path.read_bytes()
+        assert store.append_many([_event(1), _event(2)]) == 0
+        assert store.jsonl_path.read_bytes() == before
+
+        def interrupt_batch(path: Path, offset: int, payload: bytes) -> None:
+            assert offset == len(before)
+            with path.open("ab") as stream:
+                stream.write(payload[: len(payload) // 2])
+            raise OSError("batch event publishing interrupted")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(event_journal, "_finish_append", interrupt_batch)
+            with pytest.raises(OSError, match="batch event publishing interrupted"):
+                store.append_many([_event(4), _event(5)])
+        assert store.get_record("evt-4") is not None
+        assert store.get_record("evt-5") is not None
+
+    with UrtLogStore(tmp_path) as restarted:
+        assert _journal_ids(restarted.jsonl_path) == ["evt-1", "evt-2", "evt-3", "evt-4", "evt-5"]
+        assert restarted.verify_chain()["ok"] is True
+        assert finish is not None

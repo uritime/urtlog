@@ -1,12 +1,50 @@
-# `uritime/urtlog` — Temporal Event Database, Lineage Engine & Dual-Mode URT/URI/URN DSL
+# URTLog
 
-Lokalny projekt prototypowo-badawczy w organizacji `uritime/*` łączący:
-- **`uritime/*`** (`urt` v1, `uritime`, `urt-records-proposal-0.1.0`, `autodo`, `autonom`),
-- **`semcod/monag`** (obserwacje procesów agentów, worktree i historii sesji),
-- **`semcod/diagit`** (niemutowalne zdarzenia audytu floty Git `diagit://` i projekcje CQRS),
-- **`subactor/reflex`** (znormalizowane obserwacje `reflex.observation/v1`, fingerprinty awarii i propozycje `reflex.analysis/v1`),
-- **`dockuri` / `paxlet` / `taskand`** (wielojezyczne adresowanie operacji `proc://`, `urn:paxlet:...`, `taskand://` pomiędzy plikami, językami i usługami),
-- **`heyasa`** (asystent potrzebujący szybkiego, odpornego na szum kontekstu czasowo-przyczynowego).
+URTLog zapisuje historię operacji w lokalnym magazynie SQLite i JSONL. Użyj go, gdy chcesz ustalić, który proces wykonał operację, z jakich danych korzystał i jaki wynik zapisał. Tę samą bibliotekę można osadzić w aplikacji, zadaniu CI lub agencie. Do poniższego przykładu wystarczą Python 3.11+, Git i lokalny katalog danych.
+
+## Pierwsze zdarzenie
+
+Zainstaluj bibliotekę z publicznego GitHuba w osobnym środowisku. W pliku zależności aplikacji możesz zastąpić `main` pełnym SHA wybranego commitu, aby odtwarzać tę samą wersję.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install "uritime-urtlog @ git+https://github.com/uritime/urtlog.git@main"
+export URTLOG_STATE_DIR="$(mktemp -d)"
+```
+
+Poniższy przykład zapisuje sprawdzenie jednej przesyłki. `source` identyfikuje producenta zdarzenia, URI wskazuje operację, a URN oznaczają wejście i wynik. Kolejne polecenia wykonaj w tej samej powłoce.
+
+```sh
+python - <<'PY'
+import os
+from urtlog import UrtClient
+
+with UrtClient(os.environ["URTLOG_STATE_DIR"], source="shipping") as client:
+    with client.span(
+        "proc://shipping/parcel/weigh",
+        inputs={"urn:demo:parcel:17": {"weight_g": 750}},
+        commissioned_by="demo",
+        executed_by="demo",
+    ) as span:
+        span.commit_output("urn:demo:weighing:17", {"within_limit": True})
+PY
+urtlog --principal demo query --source shipping --stage completed --output-urn urn:demo:weighing:17
+urtlog verify-chain
+```
+
+Zapytanie zwraca jedno zakończone wykonanie ze statusem `succeeded`, adresami wejścia i wyniku oraz `run_id`. Sprawdzenie łańcucha pozwala wykryć niespójność zapisanej historii. Każde powtórzenie przykładu z nowym katalogiem zaczyna osobny dziennik.
+
+## Interfejsy i integracje
+
+| Potrzeba | Punkt wejścia |
+| --- | --- |
+| Zapis i odczyt z aplikacji Python | `urtlog.UrtClient` |
+| Import danych, filtrowanie, historia operacji | `urtlog --help` |
+| Lokalny interfejs HTTP lub klient MCP przez stdio | `urtlog serve-rest --help`, `urtlog serve-mcp --help` |
+| Adaptery SHS, TwinPilot, Heyasa, Reflex i innych producentów | `urtlog ingest --help` |
+
+Opis modelu danych, analizy i wyniki testów znajdziesz w [indeksie dokumentacji](docs/README.md). Biblioteka jest udostępniona na [licencji Apache 2.0](LICENSE).
 
 ## Jednolity format 4-krotki (Log ↔ DSL wykonania)
 
@@ -53,7 +91,7 @@ Pełna analiza badawcza, porównanie baz (JSONL + SQLite WAL/FTS5 vs DuckDB/Parq
 - **Pełny *Chain of Custody* i monitoring dostępu (`access_audit`):** `Custody(commissioned_by, delegation_chain, executed_by, recipients)` + nierekurencyjny zapis każdego `ALLOW`/`DENY` (priorytet `DENY > ALLOW` dla grup) w osobnej tabeli `access_audit` + `audit.jsonl`, metody `logic_tree()`, `custody_chain(urn)` i `access_insights()`.
 - **Adaptery ekosystemu Heyasa (read-only):** `adapt_heyasa_urievents_sqlite`, `adapt_willman_events_sqlite`, `adapt_reflex_analysis`, `adapt_diagit_findings`, `adapt_monag_snapshot`.
 
-## Szybki start i testy (Python 3.11+, zero zależności runtime)
+## Praca ze źródłami i import z Heyasa
 
 ```bash
 PYTHONPATH=src pytest -v

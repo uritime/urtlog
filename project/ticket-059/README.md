@@ -13,6 +13,8 @@ and empty `failure_fingerprint` whenever `outcome == "succeeded"` and `failure_c
 (even when `reason_code="ok"`), and classify the seven live `willman` production blockers
 observed in URTLog into `state_corruption` and `policy_conflict`.
 
+Note: `ticket-059` supersedes closed PR `#56` (`ticket-057`), whose orphaned remote branch was removed to satisfy `GOV-BRANCH-LIFECYCLE-002`.
+
 ## Acceptance criteria
 
 - [x] AC-01: `tests/test_evaluation.py` covers `succeeded` with `reason_code="ok"` and all seven `willman` blockers.

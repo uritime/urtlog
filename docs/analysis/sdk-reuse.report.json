@@ -1,0 +1,99 @@
+{
+  "schema": "wellmanifest.report/manifest/v1",
+  "id": "sdk-reuse",
+  "version": 1,
+  "title": "Odczyt operacji dwóch niezależnych producentów",
+  "owner": "uritime/urtlog",
+  "kind": "analysis",
+  "created": "2026-11-28",
+  "updated": "2026-11-28",
+  "review_after": "2027-02-28",
+  "status": "final",
+  "authority": "none",
+  "document": {
+    "path": "docs/analysis/sdk-reuse.md",
+    "index_path": "docs/README.md",
+    "sha256": "dab3ec311c689442663869cf4c0dcda392f579fe9d486290dd01729cdf46fcf1"
+  },
+  "scope": {
+    "repositories": [
+      "uritime/urtlog"
+    ],
+    "subjects": [
+      {
+        "id": "urtlog-sdk",
+        "repository": "uritime/urtlog",
+        "revision": "4e0c6de79ed02af795bd4f9d09d209e450f249ad"
+      }
+    ],
+    "exclusions": [
+      "Współbieżność, produkcja, HTTP i MCP."
+    ]
+  },
+  "coverage": {
+    "state": "complete",
+    "unit": "test integracyjny dwóch kolejnych producentów",
+    "expected": 1,
+    "observed": 1
+  },
+  "assessment": "passed",
+  "findings": [
+    {
+      "id": "sdk-lineage",
+      "kind": "fact",
+      "text": "Dwa procesy zapisały odrębne wykonania z oczekiwanymi URI i URN. Łańcuch zawierał osiem poprawnych ogniw.",
+      "evidence_ids": [
+        "sdk-receipt"
+      ]
+    }
+  ],
+  "evidence": [
+    {
+      "id": "sdk-receipt",
+      "kind": "test",
+      "subject_id": "urtlog-sdk",
+      "reference": "artifact:sha256:e54d19f574dc071e538972480f8f7e37ea9d7d06233248d6284a69f26d51dbc0",
+      "sha256": "e54d19f574dc071e538972480f8f7e37ea9d7d06233248d6284a69f26d51dbc0"
+    },
+    {
+      "id": "report-scan",
+      "kind": "redaction",
+      "subject_id": "urtlog-sdk",
+      "reference": "artifact:sha256:37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+      "sha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570"
+    }
+  ],
+  "checks": [
+    {
+      "name": "SDK and CLI provenance round trip",
+      "subject_id": "urtlog-sdk",
+      "result": "PASS",
+      "reason": "Asercje objęły źródła, adresy operacji i zasobów, identyfikatory wykonań, statusy i łańcuch.",
+      "evidence_ids": [
+        "sdk-receipt"
+      ]
+    }
+  ],
+  "limitations": [
+    "Producenci działali kolejno na jednym hoście i używali syntetycznych danych."
+  ],
+  "next_actions": [
+    {
+      "description": "Powtórzyć pomiar po zmianie kontraktu rekordów.",
+      "owner": "uritime/urtlog",
+      "resume_when": "Zmiana SDK, modelu danych lub mechanizmu weryfikacji."
+    }
+  ],
+  "redaction": {
+    "state": "checked",
+    "evidence_ids": [
+      "report-scan"
+    ]
+  },
+  "publication": {
+    "state": "local",
+    "revision": null,
+    "pull_request": null,
+    "evidence_ids": []
+  }
+}

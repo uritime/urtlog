@@ -1,0 +1,82 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-060",
+  "summary": "Normalize volatile timestamps and IDs in failure fingerprints",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-060/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/evaluation.py",
+    "tests/test_evaluation.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "0f275078aa9001c8143a0e90513b81dee8782630",
+    "targetBranch": "main",
+    "outcome": "compute_failure_fingerprint normalizes volatile ISO-8601 timestamps, UUIDs, Unix epoch timestamps, and hex digests in reason_code via _normalize_reason_code_for_fingerprint so repeated blockers with varying runtime metadata deduplicate and trip evaluate_circuit_breaker.",
+    "nonGoals": [
+      "Recompute fingerprints on historical URTLog SQLite events retroactively",
+      "Modify compute_failure_fingerprint or REST/MCP evaluation signatures"
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Normalize volatile runtime tokens inside private helper _normalize_reason_code_for_fingerprint in src/urtlog/evaluation.py called by compute_failure_fingerprint, with regression and circuit-breaker tests in tests/test_evaluation.py.",
+      "components": [
+        {
+          "name": "urtlog-evaluation",
+          "paths": [
+            "src/urtlog/evaluation.py",
+            "tests/test_evaluation.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the evaluation.py and test_evaluation.py commit."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src pytest -q tests/test_evaluation.py"
+        ],
+        "evidence": "Unit tests verify fingerprint normalization for epochs, ISO timestamps, UUIDs, and hex digests plus circuit-breaker tripping across differing deadlines."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --actor agent",
+          "wellman check"
+        ],
+        "evidence": "Governance and wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

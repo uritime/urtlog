@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import re
 import statistics
 from typing import Any
 
@@ -129,6 +130,26 @@ def classify_failure_class(reason_code: str, detail: str = "") -> str:
     return "unknown"
 
 
+_ISO_TIMESTAMP_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?"
+)
+_UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+_EPOCH_TS_RE = re.compile(r"\b\d{9,13}(?:\.\d+)?\b")
+_HEX_DIGEST_RE = re.compile(r"\b(?=[0-9a-f]*[0-9])[0-9a-f]{12,40}\b")
+
+
+def _normalize_reason_code_for_fingerprint(reason_code: str) -> str:
+    """Strip volatile runtime timestamps, UUIDs, and hex digests so identical blockers deduplicate."""
+    normalized = (reason_code or "").strip().lower()
+    if not normalized:
+        return ""
+    normalized = _ISO_TIMESTAMP_RE.sub("<ts>", normalized)
+    normalized = _UUID_RE.sub("<uuid>", normalized)
+    normalized = _EPOCH_TS_RE.sub("<epoch>", normalized)
+    normalized = _HEX_DIGEST_RE.sub("<hex>", normalized)
+    return re.sub(r"\s+", " ", normalized).strip()
+
+
 def compute_failure_fingerprint(
     *,
     repository: str | None,
@@ -141,7 +162,7 @@ def compute_failure_fingerprint(
         (repository or "").strip().lower(),
         target_urn.strip(),
         failure_class.strip().lower(),
-        reason_code.strip().lower(),
+        _normalize_reason_code_for_fingerprint(reason_code),
     ]
     encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("ascii")
     return hashlib.sha256(encoded).hexdigest()[:24]

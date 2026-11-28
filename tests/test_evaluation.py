@@ -7,6 +7,7 @@ from urtlog.evaluation import (
     OperationEvaluation,
     build_operation_evaluation,
     classify_failure_class,
+    compute_failure_fingerprint,
     compute_operation_score,
     evaluate_circuit_breaker,
     executor_scorecard,
@@ -491,3 +492,97 @@ def test_classify_failure_class_covers_willman_adapter_blockers():
     ]
     for msg, expected in cases:
         assert classify_failure_class(msg) == expected
+
+
+def test_compute_failure_fingerprint_normalizes_volatile_tokens():
+    fp_a = compute_failure_fingerprint(
+        repository="heyasa/willman",
+        target_urn="urn:uritime:issue:heyasa/willman:639",
+        failure_class="policy_conflict",
+        reason_code="Project plan adapter exited 1; diagnostic: project_plan_target_unavailable:selected_issue_blocked; reconcile this request before retry (job deadline: 1795891208",
+    )
+    fp_b = compute_failure_fingerprint(
+        repository="heyasa/willman",
+        target_urn="urn:uritime:issue:heyasa/willman:639",
+        failure_class="policy_conflict",
+        reason_code="Project plan adapter exited 1; diagnostic: project_plan_target_unavailable:selected_issue_blocked; reconcile this request before retry (job deadline: 1795851719",
+    )
+    assert fp_a == fp_b
+
+    fp_budget_a = compute_failure_fingerprint(
+        repository="heyasa/willman",
+        target_urn="urn:uritime:issue:heyasa/willman:639",
+        failure_class="policy_conflict",
+        reason_code="Project plan adapter exited 1; diagnostic: project_plan_refusal:scope_exceeds_budget; reconcile this request before retry (job deadline: 1795850990.31, planning",
+    )
+    fp_budget_b = compute_failure_fingerprint(
+        repository="heyasa/willman",
+        target_urn="urn:uritime:issue:heyasa/willman:639",
+        failure_class="policy_conflict",
+        reason_code="Project plan adapter exited 1; diagnostic: project_plan_refusal:scope_exceeds_budget; reconcile this request before retry (job deadline: 1795836642.58, planning",
+    )
+    assert fp_budget_a == fp_budget_b
+    assert fp_a != fp_budget_a
+
+    fp_iso_a = compute_failure_fingerprint(
+        repository="heyasa/willman",
+        target_urn="urn:uritime:pr:heyasa/willman:1",
+        failure_class="transient_infra",
+        reason_code="timeout at 2026-11-28T18:01:02.123Z run 550e8400-e29b-41d4-a716-446655440000 commit deadbeef1234",
+    )
+    fp_iso_b = compute_failure_fingerprint(
+        repository="heyasa/willman",
+        target_urn="urn:uritime:pr:heyasa/willman:1",
+        failure_class="transient_infra",
+        reason_code="timeout at 2026-11-28t19:22:33+01:00 run 12345678-1234-1234-1234-1234567890ab commit 0f275078aa9001c8143a0e90513b81dee8782630",
+    )
+    assert fp_iso_a == fp_iso_b
+
+    fp_clean_a = compute_failure_fingerprint(
+        repository="subactor/coding-agent",
+        target_urn="urn:uritime:pr:subactor/coding-agent:384",
+        failure_class="code_defect",
+        reason_code="tests_failed",
+    )
+    fp_clean_b = compute_failure_fingerprint(
+        repository="subactor/coding-agent",
+        target_urn="urn:uritime:pr:subactor/coding-agent:384",
+        failure_class="code_defect",
+        reason_code="lint_failed",
+    )
+    assert fp_clean_a != fp_clean_b
+
+
+def test_circuit_breaker_trips_across_different_job_deadlines(tmp_path):
+    target_urn = "urn:uritime:willman:issue-639"
+    base_us = 1_795_850_000_000_000
+    with UrtLogStore(tmp_path / "urtlog") as store:
+        ctx = _ctx()
+        for idx, deadline in enumerate(("1795891208", "1795851719")):
+            ev = build_operation_evaluation(
+                subject_event_id=f"willman-run-{idx}",
+                target_urn=target_urn,
+                repository="heyasa/willman",
+                outcome="blocked",
+                executor="willman",
+                duration_ms=45_000.0,
+                progress_delta=0,
+                state_clean=True,
+                reason_code=(
+                    "Project plan adapter exited 1; diagnostic: "
+                    "project_plan_target_unavailable:selected_issue_blocked; "
+                    f"reconcile this request before retry (job deadline: {deadline}"
+                ),
+            )
+            record_operation_evaluation(store, ev, owner_principal="heyasa", at_us=base_us + idx * 10_000)
+
+        verdict = evaluate_circuit_breaker(
+            store,
+            ctx,
+            target_urn=target_urn,
+            repository="heyasa/willman",
+            now_us=base_us + 20_000,
+        )
+        assert verdict["consecutive_zero_progress_repeats"] == 2
+        assert verdict["tripped"] is True
+        assert verdict["allow_retry"] is False

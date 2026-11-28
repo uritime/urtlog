@@ -1,0 +1,82 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-059",
+  "summary": "Keep succeeded failure_class none and classify willman adapter blockers",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-059/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/evaluation.py",
+    "tests/test_evaluation.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "f32b65a9978864dec2a212503734a510fef9dfcf",
+    "targetBranch": "main",
+    "outcome": "build_operation_evaluation preserves failure_class='none' when outcome=='succeeded' even if reason_code='ok', and _FAILURE_RULES classifies the seven observed live willman adapter blockers into policy_conflict and state_corruption.",
+    "nonGoals": [
+      "Re-score historical URTLog events retroactively",
+      "Modify REST or MCP evaluation route signatures"
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 25,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Treat outcome=='succeeded' with default failure_class=None as resolved_class='none' in build_operation_evaluation and extend _FAILURE_RULES in src/urtlog/evaluation.py with unit tests in tests/test_evaluation.py.",
+      "components": [
+        {
+          "name": "urtlog-evaluation",
+          "paths": [
+            "src/urtlog/evaluation.py",
+            "tests/test_evaluation.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the evaluation.py and test_evaluation.py commit."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src pytest -q tests/test_evaluation.py"
+        ],
+        "evidence": "Unit tests verify succeeded+ok -> failure_class='none' and all seven willman blockers route to state_corruption/policy_conflict."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --actor agent",
+          "wellman check"
+        ],
+        "evidence": "Governance and wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

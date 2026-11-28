@@ -52,6 +52,9 @@ _FAILURE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "exceeds query budget",
         "exceeds extraction budget",
         "file or byte budget",
+        "selected_issue_blocked",
+        "scope_exceeds_budget",
+        "planned paths must be exact owned implementation files",
     )),
     ("env_drift", (
         "user_clonerd_dependency_drift",
@@ -88,6 +91,10 @@ _FAILURE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "founder_publication_branch_resume_failed",
         "coding-quarantine-branch-occupied",
         "branch-occupied",
+        "primary checkout head differs",
+        "primary checkout is dirty",
+        "project_plan_existing_work_requires_reconciliation",
+        "project_intake_refused:observe",
     )),
     ("code_defect", (
         "tests_failed",
@@ -284,7 +291,7 @@ def build_operation_evaluation(
     max_zero_progress_repeats: int = 2,
 ) -> OperationEvaluation:
     """Construct an `OperationEvaluation` with derived failure class, fingerprint, score, and next action."""
-    if outcome == "succeeded" and failure_class is None and not reason_code:
+    if outcome == "succeeded" and failure_class is None:
         resolved_class = "none"
     elif failure_class is not None:
         resolved_class = failure_class

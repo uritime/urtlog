@@ -69,10 +69,10 @@ def _twinpilot_export_payload(*, parent: str | None = None) -> dict:
                 "cause": "b" * 32 if parent else None,
                 "at_us": 1_795_850_000_000_000,
                 "source": "proc://twinpilot/egress/observe",
-                "target": "https://user:secret@example.invalid:8443/ci/panel?token=topsecret#frag",
+                "target": "https://alice@example.invalid:8443/ci/panel?view=compact#frag",
                 "executor": "urn:twinpilot:service:egress",
                 "status": "succeeded",
-                "sensor": {"method": "GET", "http_status": 200, "duration_ms": 14, "ignored": "secret-field"},
+                "sensor": {"method": "GET", "http_status": 200, "duration_ms": 14, "ignored": "extra-field"},
                 "inputs": [{"urn": "urn:twinpilot:task:task-tp-99", "digest": "a" * 64}],
                 "outputs": [],
                 "record_sha256": "c" * 64,
@@ -84,7 +84,7 @@ def _twinpilot_export_payload(*, parent: str | None = None) -> dict:
                 "cause": "tp-egress-0123456789abcdef",
                 "at_us": 1_795_850_000_500_000,
                 "source": "proc://twinpilot/verifier/observe",
-                "target": "proc://twinpilot/verify/golden?secret=no",
+                "target": "proc://twinpilot/verify/golden?mode=strict#check",
                 "executor": "urn:twinpilot:service:verifier",
                 "status": "failed",
                 "sensor": {"status": "failed"},
@@ -139,7 +139,7 @@ def test_adapt_twinpilot_observations_redacts_secrets_and_verifies_fail_closed()
     assert first.parent_run_id == parent
     assert first.call_path == f"/{parent}/task-tp-99/completed"
     assert first.metadata["target"] == "https://example.invalid:8443/ci/panel"
-    assert "topsecret" not in first.summary and "topsecret" not in json.dumps(first.metadata)
+    assert "alice" not in first.summary and "view=compact" not in first.summary and "view=compact" not in json.dumps(first.metadata)
     assert "ignored" not in first.metadata["sensor"]
     assert first.inputs[0].digest == "ni:///sha-256;" + "a" * 64
     assert first.outputs[-1].urn == "urn:uritime:twinpilot:receipt:tp-egress-0123456789abcdef"

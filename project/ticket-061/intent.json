@@ -1,0 +1,91 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-061",
+  "summary": "Ingest SHS watchdog delivery blockers and classify policy-blocked outcomes",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-061/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/shs_twinpilot.py",
+    "src/urtlog/evaluation.py",
+    "tests/test_shs_twinpilot.py",
+    "tests/test_evaluation.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "4cfc3cbdf114dfbb410d7f69c4e0be728079cfbb",
+    "targetBranch": "main",
+    "outcome": "adapt_shs_incidents ingests SHS watchdog delivery/blocked/process_healthy fields fail-closed and emits child blocker events, while evaluation classifies SHS policy-blocked delivery outcomes as policy_conflict (escalate_owner) and stalls as transient_infra.",
+    "nonGoals": [
+      "Reclassify historical SQLite URTLog records retroactively",
+      "Modify public CLI or HTTP server signatures"
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 4,
+      "maxAffectedComponents": 2,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extend _normalize_shs_watchdog in src/urtlog/shs_twinpilot.py for delivery/blocked/process_healthy validation and child blocker findings, and add SHS blocker markers to _FAILURE_RULES in src/urtlog/evaluation.py with unit tests in tests/test_shs_twinpilot.py and tests/test_evaluation.py.",
+      "components": [
+        {
+          "name": "urtlog-shs-adapters",
+          "paths": [
+            "src/urtlog/shs_twinpilot.py",
+            "tests/test_shs_twinpilot.py"
+          ]
+        },
+        {
+          "name": "urtlog-evaluation",
+          "paths": [
+            "src/urtlog/evaluation.py",
+            "tests/test_evaluation.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the ticket-061 commit."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src pytest -q tests/test_shs_twinpilot.py tests/test_evaluation.py"
+        ],
+        "evidence": "Tests verify watchdog blocked/delivery/process_healthy validation, child blocker records, and policy_conflict/transient_infra classification."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --actor agent",
+          "wellman check"
+        ],
+        "evidence": "Governance and wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

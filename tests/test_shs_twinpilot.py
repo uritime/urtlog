@@ -130,6 +130,36 @@ def test_adapt_shs_watchdog_healthy_and_unhealthy() -> None:
     assert unhealthy[0].status == "failed"
     assert all(child.causation_id == unhealthy[0].event_id and child.status == "failed" for child in unhealthy[1:])
 
+    delivery_blocked = adapt_shs_incidents({
+        "healthy": True,
+        "process_healthy": True,
+        "checked_at": "2026-11-28T07:00:00Z",
+        "unresolved": [],
+        "blocked": {"needs_delivery_profile": 2, "unhandled": 1},
+        "delivery": {"status": "blocked", "making_progress": False},
+        "jobs": {},
+    })
+    assert len(delivery_blocked) == 3
+    assert delivery_blocked[0].status == "failed"
+    assert delivery_blocked[0].metadata["process_healthy"] is True
+    assert delivery_blocked[0].metadata["blocked_count"] == 3
+    assert delivery_blocked[0].metadata["delivery_status"] == "blocked"
+    assert [r.metadata["reason_code"] for r in delivery_blocked[1:]] == [
+        "shs_blocked:needs_delivery_profile",
+        "shs_blocked:unhandled",
+    ]
+    assert all(r.status == "failed" and r.causation_id == delivery_blocked[0].event_id for r in delivery_blocked[1:])
+
+    delivery_stalled = adapt_shs_incidents({
+        "healthy": True,
+        "checked_at": "2026-11-28T07:05:00Z",
+        "unresolved": [],
+        "delivery": {"status": "stalled", "making_progress": False},
+    })
+    assert len(delivery_stalled) == 2
+    assert delivery_stalled[0].status == "failed"
+    assert delivery_stalled[1].metadata["reason_code"] == "shs_delivery:stalled"
+
 
 def test_adapt_twinpilot_observations_redacts_secrets_and_verifies_fail_closed() -> None:
     parent = "shs-tp-" + "1" * 32
@@ -169,6 +199,11 @@ def test_adapt_twinpilot_observations_redacts_secrets_and_verifies_fail_closed()
         {"incidents": [{"id": "i1", "target": "sandbox-a", "opened": True}]},
         {"healthy": "yes", "checked_at": 100, "unresolved": []},
         {"healthy": False, "checked_at": 100, "unresolved": [""]},
+        {"healthy": True, "process_healthy": "yes", "checked_at": 100, "unresolved": []},
+        {"healthy": True, "checked_at": 100, "unresolved": [], "blocked": "bad"},
+        {"healthy": True, "checked_at": 100, "unresolved": [], "blocked": {"unhandled": True}},
+        {"healthy": True, "checked_at": 100, "unresolved": [], "blocked": {"unhandled": -1}},
+        {"healthy": True, "checked_at": 100, "unresolved": [], "delivery": "blocked"},
     ):
         with pytest.raises(ValueError):
             adapt_shs_incidents(bad_shs)

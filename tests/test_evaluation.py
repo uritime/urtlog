@@ -37,6 +37,10 @@ def test_classify_failure_class_covers_all_systemic_blockers():
     assert classify_failure_class("WORKTREE_CAP_REACHED") == "state_corruption"
     assert classify_failure_class("tests_failed", "2 failed in pytest") == "code_defect"
     assert classify_failure_class("connection_reset") == "transient_infra"
+    assert classify_failure_class("shs_delivery:stalled") == "transient_infra"
+    assert classify_failure_class("shs_blocked:needs_delivery_profile") == "policy_conflict"
+    assert classify_failure_class("shs_blocked:needs-delivery-profile") == "policy_conflict"
+    assert classify_failure_class("awaiting_protected_controller") == "policy_conflict"
     assert classify_failure_class("something_completely_novel") == "unknown"
 
 
@@ -586,3 +590,19 @@ def test_circuit_breaker_trips_across_different_job_deadlines(tmp_path):
         assert verdict["consecutive_zero_progress_repeats"] == 2
         assert verdict["tripped"] is True
         assert verdict["allow_retry"] is False
+
+
+def test_shs_policy_blocked_outcome_escalates_owner():
+    ev = build_operation_evaluation(
+        subject_event_id="shs-watch-abc-b0",
+        target_urn="urn:uritime:shs:blocker:needs-delivery-profile",
+        repository="heyasa/self-healing-sandboxes",
+        outcome="blocked",
+        executor="shs:watchdog",
+        duration_ms=100.0,
+        progress_delta=0,
+        state_clean=True,
+        reason_code="shs_blocked:needs_delivery_profile",
+    )
+    assert ev.failure_class == "policy_conflict"
+    assert ev.next_action == "escalate_owner"

@@ -242,10 +242,51 @@ def _normalize_shs_watchdog(
         if not isinstance(item, str) or not item.strip():
             raise ValueError("SHS watchdog unresolved entries must be non-empty strings")
 
+    process_healthy = payload.get("process_healthy")
+    if process_healthy is not None and type(process_healthy) is not bool:
+        raise ValueError("SHS watchdog process_healthy must be a bool")
+
+    blocked_raw = payload.get("blocked")
+    if blocked_raw is None:
+        blocked_raw = {}
+    elif not isinstance(blocked_raw, dict):
+        raise ValueError("SHS watchdog blocked must be an object")
+    active_blocked: dict[str, int] = {}
+    for key, count in sorted(blocked_raw.items()):
+        if not isinstance(key, str) or not key.strip() or type(count) is not int or count < 0:
+            raise ValueError(f"invalid SHS watchdog blocked entry: {key!r}={count!r}")
+        if count > 0:
+            active_blocked[key.strip()] = count
+
+    delivery_raw = payload.get("delivery")
+    if delivery_raw is not None and not isinstance(delivery_raw, dict):
+        raise ValueError("SHS watchdog delivery must be an object")
+    delivery_status = str((delivery_raw or {}).get("status") or "").strip().lower()
+    delivery_failed = bool(active_blocked) or delivery_status in ("blocked", "stalled")
+
     raw_run = payload.get("run_id")
     run_id = f"shs-watch-{_slug(raw_run)}" if isinstance(raw_run, str) and raw_run.strip() else "shs-watch-" + _canonical_digest(payload)[:16]
     jobs = payload.get("jobs") if isinstance(payload.get("jobs"), dict) else {}
-    status = "succeeded" if healthy and not unresolved else "failed"
+    status = "succeeded" if healthy and not unresolved and not delivery_failed else "failed"
+
+    blocked_total = sum(active_blocked.values())
+    summary = f"SHS watchdog cycle: healthy={healthy}, unresolved={len(unresolved)}"
+    if blocked_total:
+        summary += f", blocked={blocked_total}"
+    elif delivery_status in ("blocked", "stalled"):
+        summary += f", delivery={delivery_status}"
+
+    meta: dict[str, Any] = {
+        "healthy": healthy,
+        "process_healthy": bool(healthy and not unresolved) if process_healthy is None else process_healthy,
+        "unresolved_count": len(unresolved),
+        "blocked": dict(active_blocked),
+        "blocked_count": blocked_total,
+        "jobs": dict(jobs),
+    }
+    if isinstance(delivery_raw, dict):
+        meta["delivery_status"] = delivery_status
+        meta["making_progress"] = delivery_raw.get("making_progress")
 
     summary_rec = UrtEventRecord(
         event_id=run_id,
@@ -264,8 +305,8 @@ def _normalize_shs_watchdog(
         call_path=f"/{run_id}/cycle",
         stage="completed",
         log_type="error" if status == "failed" else "lifecycle",
-        summary=f"SHS watchdog cycle: healthy={healthy}, unresolved={len(unresolved)}",
-        metadata={"healthy": healthy, "unresolved_count": len(unresolved), "jobs": dict(jobs)},
+        summary=summary,
+        metadata=meta,
         custody=Custody(
             commissioned_by="shs:watchdog",
             executed_by="shs:watchdog",
@@ -298,6 +339,68 @@ def _normalize_shs_watchdog(
                 log_type="error",
                 summary=f"SHS watchdog unresolved: {issue}",
                 metadata={"issue": issue},
+                custody=Custody(
+                    commissioned_by="shs:watchdog",
+                    executed_by="shs:watchdog",
+                    recipients=("group:ops", "agent:heyasa"),
+                ),
+            )
+        )
+    for b_idx, (blocker_key, count) in enumerate(active_blocked.items()):
+        blocker_slug = _slug(blocker_key)
+        records.append(
+            UrtEventRecord(
+                event_id=f"{run_id}-b{b_idx}",
+                kind="log",
+                source="shs",
+                urt=UrtTime(at_us=checked_us + len(unresolved) + b_idx),
+                uri=OperationUri.parse(f"proc://shs/watchdog/blocker/{blocker_slug}"),
+                inputs=(DataRef(urn=f"urn:uritime:shs:watchdog:{run_id}", role="snapshot", sensitivity=sensitivity),),
+                outputs=(DataRef(urn=f"urn:uritime:shs:blocker:{blocker_slug}", role="finding", sensitivity=sensitivity),),
+                status="failed",
+                repository="heyasa/self-healing-sandboxes",
+                actor="shs:watchdog",
+                sensitivity=sensitivity,
+                owner_principal=principal,
+                causation_id=run_id,
+                run_id=run_id,
+                parent_run_id=run_id,
+                call_path=f"/{run_id}/blocked/{blocker_slug}",
+                stage="completed",
+                log_type="error",
+                summary=f"SHS watchdog backlog blocker: {blocker_key} (count={count})",
+                metadata={"blocker": blocker_key, "count": count, "reason_code": f"shs_blocked:{blocker_slug}"},
+                custody=Custody(
+                    commissioned_by="shs:watchdog",
+                    executed_by="shs:watchdog",
+                    recipients=("group:ops", "agent:heyasa"),
+                ),
+            )
+        )
+    if not active_blocked and delivery_status in ("blocked", "stalled"):
+        d_slug = _slug(delivery_status)
+        records.append(
+            UrtEventRecord(
+                event_id=f"{run_id}-d0",
+                kind="log",
+                source="shs",
+                urt=UrtTime(at_us=checked_us + len(unresolved)),
+                uri=OperationUri.parse(f"proc://shs/watchdog/blocker/delivery-{d_slug}"),
+                inputs=(DataRef(urn=f"urn:uritime:shs:watchdog:{run_id}", role="snapshot", sensitivity=sensitivity),),
+                outputs=(DataRef(urn=f"urn:uritime:shs:blocker:delivery-{d_slug}", role="finding", sensitivity=sensitivity),),
+                status="failed",
+                repository="heyasa/self-healing-sandboxes",
+                actor="shs:watchdog",
+                sensitivity=sensitivity,
+                owner_principal=principal,
+                causation_id=run_id,
+                run_id=run_id,
+                parent_run_id=run_id,
+                call_path=f"/{run_id}/blocked/delivery-{d_slug}",
+                stage="completed",
+                log_type="error",
+                summary=f"SHS watchdog delivery {delivery_status}",
+                metadata={"delivery_status": delivery_status, "reason_code": f"shs_delivery:{d_slug}"},
                 custody=Custody(
                     commissioned_by="shs:watchdog",
                     executed_by="shs:watchdog",

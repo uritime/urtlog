@@ -1,0 +1,91 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-058",
+  "summary": "Document URTLog event provenance and reproducible verification",
+  "workstream": "integration",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-058/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "docs/INFORMATION/EVENT_PROVENANCE.md",
+    "docs/README.md",
+    "docs/analysis/sdk-reuse.md",
+    "docs/analysis/sdk-reuse.report.json",
+    "pyproject.toml"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [
+    "ticket-057"
+  ],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "c96665c84ed27d5e125829b5b85c7ca21f2b342a",
+    "targetBranch": "main",
+    "outcome": "Publish a checked event provenance guide, indexed SDK reuse report, and Apache metadata for Python distributions.",
+    "nonGoals": [
+      "Change runtime behavior or release a new version to PyPI"
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 45,
+    "budgets": {
+      "maxImplementationFiles": 5,
+      "maxAffectedComponents": 2,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Use the existing event model, the pinned Docs formats and the Report manifest alongside the Markdown analysis. Package the LICENSE from ticket-057.",
+      "components": [
+        {
+          "name": "documentation",
+          "paths": [
+            "docs/**"
+          ]
+        },
+        {
+          "name": "packaging",
+          "paths": [
+            "pyproject.toml"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the documentation and build metadata changes."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 \"$DOCS_STANDARD_ROOT\"/docs/standard/check.py --root . --standard-revision b536d012cde20a27fbc9ff2b3dfc8c80bfc075a0 --deliverable docs/INFORMATION/EVENT_PROVENANCE.md",
+          "python3 \"$REPORT_STANDARD_ROOT\"/operations/conformance.py docs/analysis/sdk-reuse.report.json --root ."
+        ],
+        "evidence": "Run the pinned Docs checker on both deliverables and the Report checker with local document readback."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "python -m build"
+        ],
+        "evidence": "Inspect wheel METADATA and sdist for the SPDX expression and bundled upstream license."
+      }
+    ]
+  }
+}

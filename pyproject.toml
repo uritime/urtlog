@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,14 @@ version = "0.4.0"
 description = "Unified temporal event database, prefix-tree logic index, Liquid D1 advisor, MCP/REST/CLI & SDK for uritime, monag, diagit, reflex, dockuri, paxlet, taskand, polycell, forge, and Heyasa."
 readme = "README.md"
 requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 dependencies = []
+
+[project.urls]
+Repository = "https://github.com/uritime/urtlog"
+Documentation = "https://github.com/uritime/urtlog/tree/main/docs"
+Issues = "https://github.com/uritime/urtlog/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]

@@ -442,3 +442,52 @@ def test_circuit_breaker_trips_on_total_zero_progress_streak_across_fingerprints
         assert reset["tripped"] is False
         assert reset["allow_retry"] is True
         assert reset["total_zero_progress_streak"] == 0
+
+
+def test_succeeded_with_ok_reason_code_keeps_failure_class_none_and_empty_fingerprint():
+    ev = build_operation_evaluation(
+        subject_event_id="run-ok",
+        target_urn="urn:uritime:ticket:test:1",
+        outcome="succeeded",
+        executor="codex",
+        duration_ms=100.0,
+        reason_code="ok",
+    )
+    assert ev.failure_class == "none"
+    assert ev.failure_fingerprint == ""
+    assert ev.next_action == "complete"
+
+
+def test_classify_failure_class_covers_willman_adapter_blockers():
+    cases = [
+        (
+            "Primary checkout HEAD differs from refs/remotes/origin/main; reconcile the primary checkout before planning",
+            "state_corruption",
+        ),
+        (
+            "Primary checkout is dirty; preserve existing work",
+            "state_corruption",
+        ),
+        (
+            "Project plan adapter exited 1; diagnostic: project_plan_existing_work_requires_reconciliation; reconcile this request before retry",
+            "state_corruption",
+        ),
+        (
+            "Project intake adapter exited 1; diagnostic: project_intake_refused:observe,project_observation_errors; reconcile this request before retry",
+            "state_corruption",
+        ),
+        (
+            "Project plan adapter exited 1; diagnostic: project_plan_target_unavailable:selected_issue_blocked; reconcile this request before retry",
+            "policy_conflict",
+        ),
+        (
+            "Project plan adapter exited 1; diagnostic: project_plan_refusal:scope_exceeds_budget; reconcile this request before retry",
+            "policy_conflict",
+        ),
+        (
+            "Planned paths must be exact owned implementation files",
+            "policy_conflict",
+        ),
+    ]
+    for msg, expected in cases:
+        assert classify_failure_class(msg) == expected

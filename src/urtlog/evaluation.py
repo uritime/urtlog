@@ -48,6 +48,10 @@ _FAILURE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "heyasa_goal_delivery_policy_required",
         "policy_conflict",
         "policy_denied",
+        "coding-context-budget-exceeded",
+        "exceeds query budget",
+        "exceeds extraction budget",
+        "file or byte budget",
     )),
     ("env_drift", (
         "user_clonerd_dependency_drift",
@@ -56,6 +60,7 @@ _FAILURE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "native_adoption_managed_content_mismatch",
         "wellman_pin_drift",
         "coding-external-verifier-drift",
+        "not pinned by the local adoption lock",
         "env_drift",
     )),
     ("auth_or_quota", (
@@ -81,6 +86,8 @@ _FAILURE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "stale_lease",
         "quarantine_collision",
         "founder_publication_branch_resume_failed",
+        "coding-quarantine-branch-occupied",
+        "branch-occupied",
     )),
     ("code_defect", (
         "tests_failed",
@@ -394,11 +401,17 @@ def evaluate_circuit_breaker(
     repository: str | None = None,
     window_seconds: int = 86400,
     max_zero_progress_repeats: int = 2,
+    max_total_zero_progress: int | None = None,
     now_us: int | None = None,
 ) -> dict[str, Any]:
     """Inspect recent operation evaluations and decide whether retry is permitted."""
     ts = _now_us() if now_us is None else int(now_us)
     since_us = ts - int(window_seconds) * 1_000_000
+    total_limit = (
+        max(int(max_zero_progress_repeats) + 1, 3)
+        if max_total_zero_progress is None
+        else int(max_total_zero_progress)
+    )
     rows = store.query(
         ctx,
         kind="log",
@@ -420,6 +433,7 @@ def evaluate_circuit_breaker(
             "reason": "no_prior_failures",
             "recommended_action": "retry",
             "consecutive_zero_progress_repeats": 0,
+            "total_zero_progress_streak": 0,
             "latest_failure_class": None,
             "latest_fingerprint": None,
             "latest_score": None,
@@ -444,6 +458,7 @@ def evaluate_circuit_breaker(
             "reason": "reset_by_recent_progress",
             "recommended_action": "retry" if latest.outcome != "succeeded" else "complete",
             "consecutive_zero_progress_repeats": 0,
+            "total_zero_progress_streak": 0,
             "latest_failure_class": latest.failure_class,
             "latest_fingerprint": latest.failure_fingerprint,
             "latest_score": latest.score,
@@ -455,6 +470,7 @@ def evaluate_circuit_breaker(
     matching_repeats = sum(
         1 for ev in trailing if ev.progress_delta <= 0 and ev.failure_fingerprint == target_fp
     )
+    total_zero_progress = sum(1 for ev in trailing if ev.progress_delta <= 0)
 
     if latest.failure_class in NON_RETRYABLE_FAILURE_CLASSES:
         tripped = True
@@ -478,6 +494,17 @@ def evaluate_circuit_breaker(
             consecutive_zero_progress_repeats=matching_repeats,
             max_zero_progress_repeats=max_zero_progress_repeats,
         )
+    elif total_zero_progress >= total_limit:
+        tripped = True
+        allow_retry = False
+        reason = f"total_zero_progress_limit_reached:{total_zero_progress}"
+        recommended = recommend_next_action(
+            outcome=latest.outcome,
+            failure_class=latest.failure_class,
+            progress_delta=latest.progress_delta,
+            consecutive_zero_progress_repeats=total_zero_progress,
+            max_zero_progress_repeats=max_zero_progress_repeats,
+        )
     else:
         tripped = False
         allow_retry = True
@@ -492,6 +519,7 @@ def evaluate_circuit_breaker(
         "reason": reason,
         "recommended_action": recommended,
         "consecutive_zero_progress_repeats": matching_repeats,
+        "total_zero_progress_streak": total_zero_progress,
         "latest_failure_class": latest.failure_class,
         "latest_fingerprint": latest.failure_fingerprint,
         "latest_score": latest.score,

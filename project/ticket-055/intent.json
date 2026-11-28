@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-055",
+  "summary": "Trip circuit breaker on total zero-progress streak and classify new host blockers",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-055/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/evaluation.py",
+    "tests/test_evaluation.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "57e6159ff969fbfe684a798bd6fa063d58464c2c",
+    "targetBranch": "main",
+    "outcome": "URTLog evaluation classifies code2dsl budget overflows, unpinned work-start locks, and quarantine branch collisions into structured failure classes and trips evaluate_circuit_breaker when trailing zero-progress attempts reach max_total_zero_progress even across changing failure fingerprints.",
+    "nonGoals": [
+      "Alter scoring weights in compute_operation_score",
+      "Modify REST or MCP endpoint paths"
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 25,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 1,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extend _FAILURE_RULES in src/urtlog/evaluation.py and track total_zero_progress_streak across trailing zero-progress evaluations in evaluate_circuit_breaker, adding unit tests in tests/test_evaluation.py.",
+      "components": [
+        {
+          "name": "urtlog-evaluation",
+          "paths": [
+            "src/urtlog/evaluation.py",
+            "tests/test_evaluation.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "evaluate_circuit_breaker adds optional keyword parameter max_total_zero_progress and total_zero_progress_streak output field"
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the evaluation.py and test_evaluation.py commit."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src pytest -q tests/test_evaluation.py"
+        ],
+        "evidence": "Unit tests verify total_zero_progress_streak tripping across varying fingerprints and classification of code2dsl, adoption-lock, and quarantine-branch blockers."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --actor agent",
+          "wellman check"
+        ],
+        "evidence": "Governance and wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

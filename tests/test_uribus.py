@@ -14,6 +14,7 @@ from urtlog import (
     HttpLoopbackUriTransport,
     InMemoryUriTransport,
     LanePriority,
+    OperationUri,
     PayloadTooLargeError,
     UriBus,
     UriBusAuthError,
@@ -24,9 +25,11 @@ from urtlog import (
     UriBusSigner,
     UriBusTrustStore,
     UnifiedRegistry,
+    UrtEventRecord,
     UrtLogStore,
     UrtMcpServer,
     UrtServiceFacade,
+    UrtTime,
     UrnVault,
     build_rest_server,
     poa_bus_subject,
@@ -319,17 +322,85 @@ def test_failed_http_call_keeps_status_when_replayed_after_restart(tmp_path):
     ("NO_HANDLER", False, 404),
     ("NO_HANDLER", True, 503),
 ])
-def test_legacy_typed_failure_replays_with_its_builtin_status(tmp_path, monkeypatch, code, retryable, status):
+def test_legacy_typed_failure_replays_with_its_builtin_status(tmp_path, code, retryable, status):
     from hashlib import sha256
 
     uri = "proc://sandbox/check"
     receipt = {"ok": False, "error": {"code": code, "message": "unavailable", "retryable": retryable}}
     digest = sha256(canonical_bus_bytes({"uri": uri, "args": {}})).hexdigest()
-    with closing(UrtLogStore(tmp_path)) as store:
-        bus = UriBus(store)
-        monkeypatch.setattr(bus, "_lookup_idempotent", lambda _: (digest, receipt))
+    with UrtLogStore(tmp_path) as store, closing(UriBus(store)) as bus:
+        metadata = {"idem_id": bus._idem_id("default", "system", uri, "legacy-failure"), "input_digest": digest}
+        plan = UrtEventRecord(event_id="legacy-plan", kind="intent", source="uribus", uri=OperationUri.parse(uri),
+                              urt=UrtTime(at_us=1), status="planned", metadata=metadata)
+        log = UrtEventRecord(event_id="legacy-log", kind="log", source="uribus", uri=plan.uri, urt=UrtTime(at_us=2),
+                             causation_id=plan.event_id, status="failed", metadata={**metadata, "receipt": receipt})
+        store.append_many([plan, log])
         with pytest.raises(UriBusError) as failed:
             bus.call(uri, idempotency_key="legacy-failure")
         assert failed.value.code == code
         assert failed.value.status_http == status
         assert failed.value.retryable is retryable
+
+
+def test_durable_key_serializes_two_buses_and_replays_beyond_recent_events(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+
+    uri = "proc://example/service/read"
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def read_status(args, env):
+        calls.append(env.command_id)
+        entered.set()
+        assert release.wait(10)
+        return {"ready": True}
+
+    with UrtLogStore(tmp_path) as first, UrtLogStore(tmp_path) as second:
+        with closing(UriBus(first)) as left, closing(UriBus(second)) as right, ThreadPoolExecutor(1) as pool:
+            for bus in (left, right):
+                bus.register_handler(uri, read_status)
+            future = pool.submit(left.call, uri, idempotency_key="shared")
+            try:
+                assert entered.wait(10)
+                with pytest.raises(UriBusConflictError, match="IDEMPOTENCY_IN_PROGRESS") as conflict:
+                    right.call(uri, idempotency_key="shared")
+                assert conflict.value.retryable
+            finally:
+                release.set()
+            receipt = future.result(timeout=10)
+            assert right.call(uri, idempotency_key="shared") == {**receipt, "replayed": True}
+        log = first.get_record(receipt["log_event_id"])
+        first.append_many([replace(log, event_id=f"filler-{i}", causation_id=None, metadata={}) for i in range(501)])
+
+    with UrtLogStore(tmp_path) as store, closing(UriBus(store)) as restarted:
+        restarted.register_handler(uri, read_status)
+        assert restarted.call(uri, idempotency_key="shared") == {**receipt, "replayed": True}
+    assert calls == [receipt["command_id"]]
+
+
+def test_dispatch_rejects_key_whose_receipt_was_pruned(tmp_path):
+    from urtlog.retention import compact_store
+
+    uri = "proc://example/service/read"
+    with UrtLogStore(tmp_path) as store, closing(UriBus(store)) as bus:
+        calls = []
+        bus.register_handler(uri, lambda args, env: calls.append(env.command_id) or {"ready": True})
+        first = bus.call(uri, idempotency_key="pruned")
+        bus.call(uri)
+        compact_store(store, max_events=1, preserve_sources=(), vacuum=False)
+        assert store.get_record(first["log_event_id"]) is None
+        with pytest.raises(UriBusConflictError, match="IDEMPOTENCY_EXPIRED"):
+            bus.call(uri, idempotency_key="pruned")
+        assert len(calls) == 2
+
+
+def test_invalid_dispatch_options_do_not_reserve_the_key(tmp_path):
+    uri = "proc://example/service/read"
+    with UrtLogStore(tmp_path) as store, closing(UriBus(store)) as bus:
+        bus.register_handler(uri, lambda args, env: {"ready": True})
+        with pytest.raises(ValueError, match="invalid placement_mode"):
+            bus.call(uri, idempotency_key="check", placement_mode="invalid")
+        saved = bus.call(uri, idempotency_key="check")
+        assert saved["status"] == "succeeded"
+        assert store.verify_chain()["links"] == 2

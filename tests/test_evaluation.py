@@ -721,3 +721,48 @@ def test_record_operation_evaluation_is_idempotent_across_timestamp_and_duration
         verdict = evaluate_circuit_breaker(store, ctx, target_urn=fail_urn, repository="autogrammar/doql", now_us=base_us + 30_000_000)
         assert verdict["tripped"] is True
         assert verdict["consecutive_zero_progress_repeats"] == 2
+
+
+def test_reserved_ownership_and_snapshot_changed_trip_breaker_as_state_corruption(tmp_path):
+    cases = [
+        (
+            "urn:uritime:willman:wellmanifest/new-project:issue-60",
+            "wellmanifest/new-project",
+            "Project has reserved work or unresolved ownership: pending-delta; reconcile before retry",
+        ),
+        (
+            "urn:uritime:willman:subactor/subllm:issue-172",
+            "subactor/subllm",
+            "Project plan adapter exited 1; diagnostic: project_plan_snapshot_changed; reconcile this request before retry",
+        ),
+    ]
+    base_us = 1_795_980_000_000_000
+    with UrtLogStore(tmp_path / "urtlog") as store:
+        ctx = _ctx()
+        for idx, (target_urn, repository, reason_code) in enumerate(cases):
+            ev = build_operation_evaluation(
+                subject_event_id=f"willman-state-{idx}",
+                target_urn=target_urn,
+                repository=repository,
+                outcome="blocked",
+                executor="willman",
+                duration_ms=400.0,
+                progress_delta=0,
+                state_clean=True,
+                reason_code=reason_code,
+            )
+            assert ev.failure_class == "state_corruption"
+            assert ev.next_action == "run_deterministic_repair"
+            record_operation_evaluation(store, ev, owner_principal="willman", at_us=base_us + idx * 10_000)
+
+            verdict = evaluate_circuit_breaker(
+                store,
+                ctx,
+                target_urn=target_urn,
+                repository=repository,
+                now_us=base_us + idx * 10_000 + 5_000,
+            )
+            assert verdict["tripped"] is True
+            assert verdict["allow_retry"] is False
+            assert verdict["recommended_action"] == "run_deterministic_repair"
+            assert verdict["latest_failure_class"] == "state_corruption"

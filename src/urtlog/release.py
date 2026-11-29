@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 import subprocess
+import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
@@ -119,11 +120,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repository", required=True, type=Path)
     parser.add_argument("--revision", required=True, help="Commit SHA reachable from origin/main")
     parser.add_argument("--destination", required=True, type=Path)
+    parser.add_argument("--smoke", action="store_true", help="Verify an isolated SDK write and REST readback from staged source")
     args = parser.parse_args(argv)
     try:
         receipt = stage_release(args.repository, args.revision, args.destination)
-    except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as exc:
-        parser.exit(1, f"Release staging failed: {exc}\n")
+        if args.smoke:
+            probe = Path(__file__).resolve().with_name("release_smoke.py")
+            with TemporaryDirectory(prefix=".urtlog-smoke-", dir=args.destination.parent) as state:
+                proof = subprocess.check_output(
+                    [sys.executable, "-I", "-B", str(probe), str(args.destination.resolve()), args.revision, state],
+                    env={}, text=True, timeout=30,
+                )
+            receipt["smoke"] = json.loads(proof)
+    except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
+        parser.exit(1, f"Release verification failed: {exc}\n")
     print(json.dumps(receipt, sort_keys=True))
     return 0
 

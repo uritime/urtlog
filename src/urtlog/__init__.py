@@ -74,6 +74,22 @@ from .security import (
     compute_ni_sha256,
 )
 from .server import UrtMcpServer, UrtServiceFacade, build_rest_server
+from .service_permissions import (
+    MUTATING_EFFECTS,
+    SERVICE_PERMISSION_SCHEMA,
+    VALID_EFFECT_CLASSES,
+    VALID_PLACEMENTS,
+    VALID_SUBJECT_KINDS,
+    CapabilityGrant,
+    NumericLimit,
+    PermissionDecision,
+    PermissionRequest,
+    ServicePermissionEngine,
+    ShellGuardPolicy,
+    infer_subject_kind,
+    parse_uriguard_limits,
+    register_service_permission_handler,
+)
 from .shs_twinpilot import adapt_shs_incidents, adapt_twinpilot_observations
 from .store import UrtLogStore
 from .uribus import (
@@ -181,4 +197,18 @@ __all__ = [
     "canonical_bus_bytes",
     "subject_matches",
     "uri_matches",
+    "MUTATING_EFFECTS",
+    "SERVICE_PERMISSION_SCHEMA",
+    "VALID_EFFECT_CLASSES",
+    "VALID_PLACEMENTS",
+    "VALID_SUBJECT_KINDS",
+    "CapabilityGrant",
+    "NumericLimit",
+    "PermissionDecision",
+    "PermissionRequest",
+    "ServicePermissionEngine",
+    "ShellGuardPolicy",
+    "infer_subject_kind",
+    "parse_uriguard_limits",
+    "register_service_permission_handler",
 ]

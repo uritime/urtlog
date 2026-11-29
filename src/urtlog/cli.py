@@ -177,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     p_parse = sub.add_parser("append-dsl", help="Parse and append one LOG/PLAN DSL line")
     p_parse.add_argument("line")
 
-    p_ing = sub.add_parser("ingest", help="Ingest native JSON/SQLite from reflex, diagit, monag, autonom, shs, twinpilot, heyasa, or willman")
+    p_ing = sub.add_parser("ingest", help="Ingest native JSON/SQLite from reflex, diagit, monag, autonom, shs, twinpilot, evops, heyasa, or willman")
     p_ing.add_argument("--advise-facts", action="store_true",
                        help="Ask local OQLLM on first evidenced dev/ops check.fact failure in a Reflex analysis")
     facts = sub.add_parser("ingest-facts", help="Read Reflex check observations (JSONL) from stdin and emit each receipt")
@@ -185,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
                        help="Persist facts immediately and leave active failures for retry-facts under the same principal")
     p_retry = sub.add_parser("retry-facts", help="Retry pending OQLLM advisories for open check facts")
     p_retry.add_argument("--limit", type=int, choices=range(1, 101), metavar="1..100", default=20)
-    p_ing.add_argument("--source", required=True, choices=("reflex", "diagit", "monag", "autonom", "shs", "twinpilot", "heyasa", "willman"))
+    p_ing.add_argument("--source", required=True, choices=("reflex", "diagit", "monag", "autonom", "shs", "twinpilot", "evops", "heyasa", "willman"))
     p_ing.add_argument("--file", type=Path, required=True)
     p_ing.add_argument("--limit", type=int, default=1000)
 
@@ -357,6 +357,18 @@ def main(argv: list[str] | None = None) -> int:
                 count = store.append_many(adapt_heyasa_urievents_sqlite(args.file, limit=args.limit))
             elif args.source == "willman":
                 count = store.append_many(adapt_willman_events_sqlite(args.file, limit=args.limit))
+            elif args.source == "evops":
+                from .mesh_comm import adapt_evops_records, adapt_evops_sqlite
+                if args.file.read_bytes()[:16] == b"SQLite format 3\x00":
+                    evops_rows = adapt_evops_sqlite(args.file, limit=args.limit, principal=ctx.principal)
+                else:
+                    raw_text = args.file.read_text(encoding="utf-8")
+                    try:
+                        parsed_payload = json.loads(raw_text)
+                    except json.JSONDecodeError:
+                        parsed_payload = raw_text
+                    evops_rows = adapt_evops_records(parsed_payload, principal=ctx.principal)[: args.limit]
+                count = store.append_many(evops_rows)
             else:
                 payload = json.loads(args.file.read_text(encoding="utf-8"))
                 if args.source == "autonom":

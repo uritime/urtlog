@@ -1,0 +1,100 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-062",
+  "summary": "Add EventOps mesh communication, command-reply, telemetry liveness, blob guard, and priority lanes",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-062/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/__init__.py",
+    "src/urtlog/cli.py",
+    "src/urtlog/dsl.py",
+    "src/urtlog/evaluation.py",
+    "src/urtlog/mesh_comm.py",
+    "tests/test_mesh_comm.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "a530d3a55ed4fa87f9ce4d0fd09ea88bbb4a9fe6",
+    "targetBranch": "main",
+    "outcome": "URTLog natively supports EventOps 0.5.0 mesh communication primitives: backward-compatible DataRef blob metadata and UrtEventRecord.from_dict serialization, RFC 6920 digest normalization and 64 KiB payload guard, 9-lane PriorityLaneQueue preempting telemetry heartbeats with P0 alarms and P1 commands, CommandEnvelope/CommandReply contracts, TelemetryWindow home-node liveness tracking, MeshControlState skew/owner fencing and security aggregation, mesh failure rules in evaluation.py, and fail-closed `urtlog ingest --source evops` JSON/JSONL/SQLite adapters.",
+    "nonGoals": [
+      "Modify VERSION, pyproject.toml, README.md, or integration-owned files",
+      "Embed NATS broker sockets or binary media storage inside SQLite URTLog"
+    ],
+    "complexity": "M",
+    "estimatedMinutes": 45,
+    "budgets": {
+      "maxImplementationFiles": 6,
+      "maxAffectedComponents": 3,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Add cohesive mesh primitives and fail-closed EventOps adapters in src/urtlog/mesh_comm.py, extend DataRef and UrtEventRecord.from_dict in src/urtlog/dsl.py, register EventOps mesh failure rules in src/urtlog/evaluation.py, expose --source evops in src/urtlog/cli.py and src/urtlog/__init__.py, and cover all contracts in tests/test_mesh_comm.py.",
+      "components": [
+        {
+          "name": "urtlog-mesh-comm",
+          "paths": [
+            "src/urtlog/mesh_comm.py",
+            "tests/test_mesh_comm.py"
+          ]
+        },
+        {
+          "name": "urtlog-dsl-cli",
+          "paths": [
+            "src/urtlog/dsl.py",
+            "src/urtlog/cli.py",
+            "src/urtlog/__init__.py"
+          ]
+        },
+        {
+          "name": "urtlog-evaluation",
+          "paths": [
+            "src/urtlog/evaluation.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the ticket-062 commit."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src pytest -q tests/test_mesh_comm.py tests/test_urtlog.py tests/test_evaluation.py"
+        ],
+        "evidence": "Tests verify DataRef/UrtEventRecord roundtrip with EventOps v2 fields, 64 KiB payload guard and RFC 6920 blob URN refs, CommandEnvelope/CommandReply, TelemetryWindow liveness, 9-lane PriorityLaneQueue preemption, MeshControlState skew/owner fencing/security flush, and fail-closed EventOps JSON/JSONL/SQLite ingestion."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --actor agent",
+          "wellman check"
+        ],
+        "evidence": "Governance and wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

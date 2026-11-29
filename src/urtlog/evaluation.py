@@ -67,6 +67,11 @@ _FAILURE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "shs_blocked:awaiting-protected-controller",
         "shs_blocked:needs_capability",
         "shs_blocked:needs-capability",
+        "payload_too_large",
+        "placement_unavailable",
+        "cloud_forbidden",
+        "evops-data-00",
+        "stream_owner_mismatch",
     )),
     ("env_drift", (
         "user_clonerd_dependency_drift",
@@ -77,6 +82,9 @@ _FAILURE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "coding-external-verifier-drift",
         "not pinned by the local adoption lock",
         "env_drift",
+        "contract_skew",
+        "contracts_digest",
+        "contractsdigest",
     )),
     ("auth_or_quota", (
         "http_429",
@@ -92,6 +100,11 @@ _FAILURE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "coding-git-credentials-missing",
         "could not read username",
         "authentication failed",
+        "mesh_stale",
+        "bad_signature",
+        "mesh_replay",
+        "untrusted_device",
+        "device_revoked",
     )),
     ("state_corruption", (
         "invalid_lease",
@@ -107,6 +120,9 @@ _FAILURE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "primary checkout is dirty",
         "project_plan_existing_work_requires_reconciliation",
         "project_intake_refused:observe",
+        "revision_conflict",
+        "split_brain",
+        "mesh_conflict",
     )),
     ("code_defect", (
         "tests_failed",
@@ -127,6 +143,12 @@ _FAILURE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "shs_blocked:wait-expired",
         "shs_blocked:planner_unavailable",
         "shs_blocked:planner-unavailable",
+        "stream_owner_unavailable",
+        "no_responders",
+        "wan_link_down",
+        "nats_hub_down",
+        "dev-silent",
+        "device_silent",
     )),
 )
 

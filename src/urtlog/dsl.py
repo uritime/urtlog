@@ -260,19 +260,27 @@ class DataRef:
     digest: str | None = None
     sensitivity: str = "internal"
     planned: bool = False
+    media_type: str | None = None
+    size_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if not _URN_RE.fullmatch(self.urn):
             raise ValueError(f"invalid URN/ni reference: {self.urn}")
         if self.sensitivity not in VALID_SENSITIVITIES:
             raise ValueError(f"invalid sensitivity: {self.sensitivity}")
+        if self.media_type is not None and (not isinstance(self.media_type, str) or not self.media_type.strip()):
+            raise ValueError(f"invalid media_type: {self.media_type!r}")
+        if self.size_bytes is not None and (
+            isinstance(self.size_bytes, bool) or not isinstance(self.size_bytes, int) or self.size_bytes < 0
+        ):
+            raise ValueError(f"invalid size_bytes: {self.size_bytes!r}")
 
     @property
     def res_path(self) -> str:
         return res_prefix_path(self.urn)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "urn": self.urn,
             "res_path": self.res_path,
             "role": self.role,
@@ -280,6 +288,34 @@ class DataRef:
             "sensitivity": self.sensitivity,
             "planned": self.planned,
         }
+        if self.media_type is not None:
+            data["media_type"] = self.media_type
+        if self.size_bytes is not None:
+            data["size_bytes"] = self.size_bytes
+        return data
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: dict[str, Any],
+        *,
+        default_sensitivity: str = "internal",
+        default_planned: bool = False,
+    ) -> "DataRef":
+        if not isinstance(data, dict):
+            raise ValueError("DataRef requires an object mapping")
+        urn = data.get("urn")
+        if not isinstance(urn, str) or not urn.strip():
+            raise ValueError(f"invalid DataRef urn: {urn!r}")
+        return cls(
+            urn=urn.strip(),
+            role=str(data.get("role") or "primary"),
+            digest=data.get("digest"),
+            sensitivity=str(data.get("sensitivity") or default_sensitivity),
+            planned=bool(data["planned"]) if "planned" in data else default_planned,
+            media_type=data.get("media_type"),
+            size_bytes=data.get("size_bytes"),
+        )
 
 
 @dataclass(frozen=True)
@@ -437,6 +473,129 @@ class UrtEventRecord:
             "metadata": self.metadata,
             "dsl": self.to_dsl(),
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "UrtEventRecord":
+        """Deserialize canonical v2 dicts or uppercase/camelCase wire records."""
+        if not isinstance(data, dict):
+            raise ValueError("UrtEventRecord requires an object mapping")
+        raw_kind = str(data.get("kind") or "log").strip()
+        kind = {"LOG": "log", "PLAN": "intent"}.get(raw_kind.upper(), raw_kind.lower())
+        planned = kind == "intent"
+
+        raw_urt = data.get("urt")
+        if isinstance(raw_urt, dict):
+            at_us = raw_urt.get("at_us")
+            if isinstance(at_us, bool) or not isinstance(at_us, int):
+                at_raw = raw_urt.get("at")
+                if not isinstance(at_raw, str):
+                    raise ValueError("urt.at_us or urt.at is required")
+                at_us = parse_utc_us(at_raw)
+            start_us = raw_urt.get("start_us")
+            if start_us is None and isinstance(raw_urt.get("start"), str):
+                start_us = parse_utc_us(raw_urt["start"])
+            end_us = raw_urt.get("end_us")
+            if end_us is None and isinstance(raw_urt.get("end"), str):
+                end_us = parse_utc_us(raw_urt["end"])
+            urt = UrtTime(
+                at_us=at_us,
+                start_us=start_us,
+                end_us=end_us,
+                step_seconds=int(raw_urt.get("step_seconds") or 0),
+                anchor=raw_urt.get("anchor"),
+                tzid=str(raw_urt.get("tzid") or "UTC"),
+            )
+        else:
+            at_raw = data.get("occurredAt") or data.get("at") or data.get("at_us")
+            if isinstance(at_raw, int) and not isinstance(at_raw, bool):
+                at_us = at_raw
+            elif isinstance(at_raw, str):
+                at_us = parse_utc_us(at_raw)
+            else:
+                raise ValueError("record timestamp is required")
+            urt = UrtTime(at_us=at_us)
+
+        raw_uri = data.get("uri")
+        if isinstance(raw_uri, dict):
+            raw_uri_str = raw_uri.get("raw")
+        else:
+            raw_uri_str = raw_uri
+        if not isinstance(raw_uri_str, str) or not raw_uri_str.strip():
+            raise ValueError("record uri is required")
+        op_uri = OperationUri.parse(raw_uri_str)
+
+        sensitivity = str(data.get("sensitivity") or "internal")
+        inputs = tuple(
+            DataRef.from_dict(item, default_sensitivity=sensitivity, default_planned=planned)
+            for item in (data.get("inputs") or ())
+        )
+        outputs = tuple(
+            DataRef.from_dict(item, default_sensitivity=sensitivity, default_planned=planned)
+            for item in (data.get("outputs") or ())
+        )
+
+        cust_raw = data.get("custody")
+        custody: Custody | None = None
+        if isinstance(cust_raw, dict):
+            custody = Custody(
+                commissioned_by=str(cust_raw.get("commissioned_by") or cust_raw.get("commissionedBy") or "system"),
+                delegation_chain=tuple(
+                    str(x) for x in (cust_raw.get("delegation_chain") or cust_raw.get("delegationChain") or ())
+                ),
+                executed_by=str(cust_raw.get("executed_by") or cust_raw.get("executedBy") or "system"),
+                recipients=tuple(str(x) for x in (cust_raw.get("recipients") or ())),
+            )
+
+        raw_actor = data.get("actor")
+        if isinstance(raw_actor, dict):
+            actor = str(raw_actor.get("id") or "system")
+        elif isinstance(raw_actor, str) and raw_actor.strip():
+            actor = raw_actor.strip()
+        elif custody is not None:
+            actor = custody.executed_by
+        else:
+            actor = "system"
+
+        run_id = data.get("run_id") if "run_id" in data else data.get("runId")
+        parent_run_id = data.get("parent_run_id") if "parent_run_id" in data else data.get("parentRunId")
+        causation_id = data.get("causation_id") if "causation_id" in data else data.get("causationUrn")
+        log_type = str(data.get("log_type") or data.get("logType") or "lifecycle")
+        log_urn = data.get("log_urn") if "log_urn" in data else data.get("logUrn")
+        status = str(data.get("status") or ("planned" if planned else "succeeded")).strip().lower()
+        event_id = data.get("event_id") or data.get("eventUrn")
+        if not isinstance(event_id, str) or not event_id.strip():
+            basis = json.dumps(
+                {"kind": kind, "uri": op_uri.raw, "at_us": urt.at_us, "run": run_id, "cause": causation_id},
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            event_id = f"evt-{hashlib.sha256(basis).hexdigest()[:16]}"
+
+        meta = dict(data.get("metadata") or {})
+        return cls(
+            event_id=event_id.strip(),
+            kind=kind,
+            source=str(data.get("source") or meta.get("source") or "urtlog"),
+            urt=urt,
+            uri=op_uri,
+            inputs=inputs,
+            outputs=outputs,
+            status=status,
+            repository=data.get("repository"),
+            actor=actor,
+            sensitivity=sensitivity,
+            owner_principal=data.get("owner_principal") or data.get("ownerPrincipal"),
+            causation_id=causation_id,
+            summary=str(data.get("summary") or ""),
+            metadata=meta,
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            call_path=data.get("call_path") or data.get("callPath"),
+            stage=data.get("stage"),
+            log_type=log_type,
+            log_urn=log_urn,
+            custody=custody,
+        )
 
 
 def _parse_kv_pairs(body: str) -> dict[str, str]:

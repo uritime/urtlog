@@ -33,6 +33,7 @@ from urtlog import (
     subject_matches,
 )
 from urtlog.cli import main as cli_main
+from urtlog.uribus import canonical_bus_bytes
 
 
 def _ctx(principal: str = "heyasa") -> AccessContext:
@@ -279,3 +280,56 @@ def test_loopback_rest_mcp_and_cli_surfaces(tmp_path: Path) -> None:
     assert cli_main(["--state", str(state_dir), "uribus", "status"]) == 0
     assert cli_main(["--state", str(state_dir), "uribus", "call", "--uri", "proc://uribus/system/ping", "--args-json", '{"cli":1}']) == 0
     assert cli_main(["--state", str(state_dir), "uribus", "recover"]) == 0
+
+
+def test_failed_http_call_keeps_status_when_replayed_after_restart(tmp_path):
+    state = tmp_path / "rest"
+    uri = "proc://sandbox/check"
+    executions = []
+
+    def check(arguments, envelope):
+        executions.append(envelope.command_id)
+        raise UriBusError("CHECK_SOURCE_GONE", "no retained observation", status_http=410)
+
+    for _ in range(2):
+        with (
+            closing(UrtLogStore(state)) as store,
+            closing(UnifiedRegistry(state, policy=store.policy)) as registry,
+        ):
+            facade = UrtServiceFacade(store, UrnVault(state / "vault", policy=store.policy), registry)
+            facade.uribus.register_handler(uri, check)
+            server = build_rest_server(facade, host="127.0.0.1", port=0, default_ctx=_ctx())
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                client = HttpLoopbackUriTransport(f"http://127.0.0.1:{server.server_address[1]}")
+                with pytest.raises(UriBusError) as failed:
+                    client.call(uri, idempotency_key="missing-check")
+                assert failed.value.code == "CHECK_SOURCE_GONE"
+                assert failed.value.status_http == 410
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+    assert len(executions) == 1
+
+
+@pytest.mark.parametrize(("code", "retryable", "status"), [
+    ("FORBIDDEN", False, 403),
+    ("NO_HANDLER", False, 404),
+    ("NO_HANDLER", True, 503),
+])
+def test_legacy_typed_failure_replays_with_its_builtin_status(tmp_path, monkeypatch, code, retryable, status):
+    from hashlib import sha256
+
+    uri = "proc://sandbox/check"
+    receipt = {"ok": False, "error": {"code": code, "message": "unavailable", "retryable": retryable}}
+    digest = sha256(canonical_bus_bytes({"uri": uri, "args": {}})).hexdigest()
+    with closing(UrtLogStore(tmp_path)) as store:
+        bus = UriBus(store)
+        monkeypatch.setattr(bus, "_lookup_idempotent", lambda _: (digest, receipt))
+        with pytest.raises(UriBusError) as failed:
+            bus.call(uri, idempotency_key="legacy-failure")
+        assert failed.value.code == code
+        assert failed.value.status_http == status
+        assert failed.value.retryable is retryable

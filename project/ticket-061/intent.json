@@ -1,0 +1,102 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-061",
+  "summary": "Ingest SHS watchdog delivery blockers and batch materialized append_many journal syncs",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-061/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/shs_twinpilot.py",
+    "src/urtlog/evaluation.py",
+    "src/urtlog/event_journal.py",
+    "src/urtlog/store.py",
+    "tests/test_shs_twinpilot.py",
+    "tests/test_evaluation.py",
+    "tests/test_event_journal.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "4cfc3cbdf114dfbb410d7f69c4e0be728079cfbb",
+    "targetBranch": "main",
+    "outcome": "adapt_shs_incidents ingests SHS watchdog delivery/blocked/process_healthy fields fail-closed and emits child blocker events, evaluation classifies SHS policy-blocked delivery outcomes as policy_conflict (escalate_owner) and stalls as transient_infra, and UrtLogStore.append_many batches materialized sequences into one journal staging and fsync transaction so ext4 verification finishes cleanly under timeout.",
+    "nonGoals": [
+      "Reclassify historical SQLite URTLog records retroactively",
+      "Modify public CLI or HTTP server signatures"
+    ],
+    "complexity": "M",
+    "estimatedMinutes": 35,
+    "budgets": {
+      "maxImplementationFiles": 7,
+      "maxAffectedComponents": 3,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extend _normalize_shs_watchdog in src/urtlog/shs_twinpilot.py for delivery/blocked/process_healthy validation and child blocker findings, add SHS blocker markers to _FAILURE_RULES in src/urtlog/evaluation.py, and batch materialized append_many sequences through stage_batch_append in src/urtlog/store.py and src/urtlog/event_journal.py with unit tests in tests/test_shs_twinpilot.py, tests/test_evaluation.py, and tests/test_event_journal.py.",
+      "components": [
+        {
+          "name": "urtlog-shs-adapters",
+          "paths": [
+            "src/urtlog/shs_twinpilot.py",
+            "tests/test_shs_twinpilot.py"
+          ]
+        },
+        {
+          "name": "urtlog-evaluation",
+          "paths": [
+            "src/urtlog/evaluation.py",
+            "tests/test_evaluation.py"
+          ]
+        },
+        {
+          "name": "urtlog-store-journal",
+          "paths": [
+            "src/urtlog/event_journal.py",
+            "src/urtlog/store.py",
+            "tests/test_event_journal.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the ticket-061 commit."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src pytest -q tests/test_shs_twinpilot.py tests/test_evaluation.py tests/test_event_journal.py"
+        ],
+        "evidence": "Tests verify watchdog blocked/delivery/process_healthy validation, child blocker records, policy_conflict/transient_infra classification, and atomic batch append_many journal recovery."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --actor agent",
+          "wellman check"
+        ],
+        "evidence": "Governance and wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

@@ -83,6 +83,7 @@ class _TailConflict(ValueError):
 def _finish_append(path: Path, offset: int, line: bytes) -> None:
     if _size(path) < offset:
         raise ValueError("Event journal is shorter than its committed prefix")
+    created = not path.exists()
     with path.open("a+b") as stream:
         stream.seek(offset)
         tail = stream.read(len(line) + 1)
@@ -91,7 +92,8 @@ def _finish_append(path: Path, offset: int, line: bytes) -> None:
         stream.write(line[len(tail):])
         stream.flush()
         os.fsync(stream.fileno())
-    _sync_directory(path)
+    if created:
+        _sync_directory(path)
 
 
 def _finish_mixed_append(conn: sqlite3.Connection, path: Path, offset: int, pending: bytes) -> None:
@@ -149,14 +151,28 @@ def recover(conn: sqlite3.Connection, path: Path) -> None:
     if kind is None:
         return
     if kind == "append":
-        stored = conn.execute("SELECT record_json FROM events WHERE event_id = ?", (event_id,)).fetchone()
-        if stored is None or offset is None:
+        if not isinstance(event_id, str) or offset is None:
             raise ValueError("Missing authoritative pending event")
-        line = _line(stored[0])
-        try:
-            _finish_append(path, offset, line)
-        except _TailConflict:
-            _finish_mixed_append(conn, path, offset, line)
+        if "\n" in event_id:
+            lines: list[bytes] = []
+            for pending_id in event_id.split("\n"):
+                stored = conn.execute("SELECT record_json FROM events WHERE event_id = ?", (pending_id,)).fetchone()
+                if stored is None:
+                    raise ValueError("Missing authoritative pending event")
+                lines.append(_line(stored[0]))
+            try:
+                _finish_append(path, offset, b"".join(lines))
+            except _TailConflict as error:
+                raise ValueError("Event journal tail conflicts with its pending record") from error
+        else:
+            stored = conn.execute("SELECT record_json FROM events WHERE event_id = ?", (event_id,)).fetchone()
+            if stored is None:
+                raise ValueError("Missing authoritative pending event")
+            line = _line(stored[0])
+            try:
+                _finish_append(path, offset, line)
+            except _TailConflict:
+                _finish_mixed_append(conn, path, offset, line)
     else:
         rows = conn.execute("SELECT record_json FROM events ORDER BY at_us, seq")
         _replace(path, (_line(record[0]) for record in rows))
@@ -167,6 +183,19 @@ def stage_append(conn: sqlite3.Connection, path: Path, event_id: str) -> None:
     conn.execute(
         "UPDATE event_journal SET pending_kind = 'append', event_id = ?, byte_offset = ? WHERE singleton = 1",
         (event_id, _size(path)),
+    )
+
+
+def stage_batch_append(conn: sqlite3.Connection, path: Path, event_ids: list[str]) -> None:
+    """Stage one or more newly linked events at the current JSONL offset."""
+    if not event_ids:
+        return
+    if len(event_ids) == 1:
+        stage_append(conn, path, event_ids[0])
+        return
+    conn.execute(
+        "UPDATE event_journal SET pending_kind = 'append', event_id = ?, byte_offset = ? WHERE singleton = 1",
+        ("\n".join(event_ids), _size(path)),
     )
 
 

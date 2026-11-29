@@ -17,3 +17,5 @@ SESSION_EXECUTION_AUTHORIZATION: The user requested integration, verification an
 - [x] AC-01: Two URI Bus instances sharing SQLite execute a keyed read once and return the persisted receipt on retry.
 - [x] AC-02: A repeat after restart can find an old receipt, preserve a typed failure and avoid dispatch after retention.
 - [x] AC-03: Recovery advances a planned key once and skips an unsettled execution whose outcome is unknown.
+
+- [x] AC-04: The loopback HTTP client preserves the retryable marker on an unsettled key.

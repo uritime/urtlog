@@ -404,3 +404,31 @@ def test_invalid_dispatch_options_do_not_reserve_the_key(tmp_path):
         saved = bus.call(uri, idempotency_key="check")
         assert saved["status"] == "succeeded"
         assert store.verify_chain()["links"] == 2
+
+
+def test_loopback_clients_keep_retryable_in_progress_error(tmp_path):
+    class Interrupted(BaseException):
+        pass
+
+    def interrupt(args, env):
+        raise Interrupted
+
+    uri = "proc://example/service/read"
+    with UrtLogStore(tmp_path) as store, closing(UnifiedRegistry(tmp_path, policy=store.policy)) as registry:
+        facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault", policy=store.policy), registry)
+        facade.uribus.register_handler(uri, interrupt)
+        with pytest.raises(Interrupted):
+            facade.uribus.call(uri, actor="heyasa", idempotency_key="still-running")
+        with build_rest_server(facade, host="127.0.0.1", port=0, default_ctx=_ctx()) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                client = HttpLoopbackUriTransport(f"http://127.0.0.1:{server.server_address[1]}")
+                with pytest.raises(UriBusError) as blocked:
+                    client.call(uri, idempotency_key="still-running")
+                assert blocked.value.code == "IDEMPOTENCY_IN_PROGRESS"
+                assert blocked.value.status_http == 409
+                assert blocked.value.retryable is True
+            finally:
+                server.shutdown()
+                thread.join()

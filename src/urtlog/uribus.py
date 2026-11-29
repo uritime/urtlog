@@ -261,9 +261,16 @@ class HttpLoopbackUriTransport:
             with urlopen(Request(self.base_url + path, data=data, method=method, headers=headers), timeout=self.timeout_s) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except HTTPError as exc:
-            try: err = json.loads(exc.read().decode("utf-8", errors="replace"))
-            except json.JSONDecodeError: err = {}
-            raise UriBusError(str(err.get("code") or f"HTTP_{exc.code}"), str(err.get("message") or err.get("error") or f"HTTP {exc.code}"), status_http=exc.code) from None
+            try:
+                payload = json.loads(exc.read().decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                payload = None
+            err = payload if isinstance(payload, dict) else {}
+            raise UriBusError(
+                str(err.get("code") or f"HTTP_{exc.code}"),
+                str(err.get("message") or err.get("error") or f"HTTP {exc.code}"),
+                status_http=exc.code, retryable=err.get("retryable") is True,
+            ) from None
 
     def status(self) -> dict[str, Any]: return self._req("GET", "/v1/uribus/status")
     def call(self, uri: str, arguments: dict[str, Any] | None = None, *, tenant: str = "default", idempotency_key: str | None = None, plan_only: bool = False) -> dict[str, Any]:

@@ -21,7 +21,8 @@
   ],
   "stacks": [],
   "dependsOn": [
-    "ticket-086"
+    "ticket-086",
+    "ticket-089"
   ],
   "conflictsWith": [],
   "integrationTicket": null

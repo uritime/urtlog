@@ -71,7 +71,8 @@
       {
         "criterion": "AC-01",
         "commands": [
-          "python3 -B /home/tom/github/wellmanifest/docs/docs/standard/check.py --root . --standard-revision b536d012cde20a27fbc9ff2b3dfc8c80bfc075a0 --complete --base ca1b17cdea64fdd10003091528698322eaaa4288 --deliverable docs/REFACTORING/TELLMESH_EVOPS_URTLOG_EXTRACTION.md --prepared-plan .subactor/receipts/tellmesh-evops-urtlog-extraction.plan.json"
+          "wellman check --root .",
+          "python3 -B -m docs.standard.check --root . --standard-revision b536d012cde20a27fbc9ff2b3dfc8c80bfc075a0 --complete --base ca1b17cdea64fdd10003091528698322eaaa4288 --deliverable docs/REFACTORING/TELLMESH_EVOPS_URTLOG_EXTRACTION.md --prepared-plan .subactor/receipts/tellmesh-evops-urtlog-extraction.plan.json"
         ],
         "evidence": "Compact v2 document passes pre-generation and completion checks with ready=true and 0 findings."
       },

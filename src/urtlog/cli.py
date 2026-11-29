@@ -321,6 +321,16 @@ def main(argv: list[str] | None = None) -> int:
     p_eval_sc.add_argument("--repo", "--repository", dest="repo")
     p_eval_sc.add_argument("--window-seconds", type=int, default=86400)
 
+    p_ubus = sub.add_parser("uribus", help="Inspect, invoke, or recover unified UriBus operations")
+    p_ubus.add_argument("action", choices=("status", "call", "recover"))
+    p_ubus.add_argument("--uri", help="Process URI for action=call")
+    p_ubus.add_argument("--args-json", default="{}", help="JSON arguments object for action=call")
+    p_ubus.add_argument("--tenant", default="default")
+    p_ubus.add_argument("--idempotency-key")
+    p_ubus.add_argument("--plan-only", action="store_true")
+    p_ubus.add_argument("--reexecute", action="store_true")
+    p_ubus.add_argument("--limit", type=int, default=200)
+
     args = parser.parse_args(argv)
     ctx = _ctx_from_args(args)
 
@@ -482,6 +492,40 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.cmd == "eval-scorecard":
             res = executor_scorecard(store, ctx, repository=args.repo, window_seconds=args.window_seconds)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        if args.cmd == "uribus":
+            from .uribus import UriBus
+
+            bus = UriBus(store, tenant=args.tenant)
+            bus.register_handler(
+                "proc://uribus/system/ping",
+                lambda payload, env: {"pong": True, "node": bus.node_id, "echo": payload},
+            )
+            if args.action == "status":
+                print(json.dumps(bus.status(), indent=2, ensure_ascii=False))
+                return 0
+            if args.action == "call":
+                if not args.uri:
+                    parser.error("uribus call requires --uri")
+                payload = json.loads(args.args_json)
+                res = bus.call(
+                    args.uri,
+                    payload,
+                    actor=ctx.principal,
+                    roles=ctx.roles,
+                    tenant=args.tenant,
+                    idempotency_key=args.idempotency_key,
+                    plan_only=args.plan_only,
+                )
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+                return 0 if res.get("ok") else 1
+            res = bus.recover_unsettled_plans(
+                ctx,
+                tenant=args.tenant,
+                reexecute=args.reexecute,
+                limit=args.limit,
+            )
             print(json.dumps(res, indent=2, ensure_ascii=False))
             return 0
         if args.cmd == "vault-put":

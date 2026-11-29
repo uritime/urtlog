@@ -24,6 +24,7 @@ from .executor import UrtExecutor
 from .registry import UnifiedRegistry
 from .security import AccessContext, UrnVault
 from .store import UrtLogStore
+from .uribus import PayloadTooLargeError, UriBus, UriBusError
 
 
 def package_version() -> str:
@@ -74,6 +75,51 @@ class UrtServiceFacade:
         self.decision_model = decision_model
         self.decision_transport = decision_transport
         self.decision_url = decision_url
+        self.uribus = UriBus(store, vault=vault, catalog=self.catalog, node_id="urtlog-rest")
+        self.uribus.register_handler(
+            "proc://uribus/system/ping",
+            lambda args, env: {"pong": True, "node": "urtlog-rest", "echo": args},
+        )
+        self.uribus.register_handler(
+            "proc://uribus/brief/get",
+            lambda args, env: self.store.heyasa_brief(
+                AccessContext(principal=env.actor, roles=frozenset({"assistant"}), groups=frozenset({"ops"})),
+                now_us=_now_us(),
+                repository=args.get("repository"),
+            ),
+        )
+
+    def uribus_status(self, ctx: AccessContext) -> dict[str, Any]:
+        return {**self.uribus.status(), "principal": ctx.principal}
+
+    def uribus_call(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+        uri = str(params.get("uri") or "").strip()
+        if not uri:
+            raise ValueError("uri is required")
+        args = params.get("arguments")
+        if args is not None and not isinstance(args, dict):
+            raise ValueError("arguments must be an object")
+        return self.uribus.call(
+            uri,
+            args or {},
+            actor=ctx.principal,
+            roles=ctx.roles,
+            tenant=params.get("tenant"),
+            idempotency_key=params.get("idempotency_key") or params.get("idempotencyKey"),
+            sensitivity=params.get("sensitivity"),
+            placement_mode=params.get("placement_mode"),
+            causation_id=params.get("causation_id"),
+            parent_run_id=params.get("parent_run_id"),
+            plan_only=bool(params.get("plan_only") or params.get("planOnly", False)),
+        )
+
+    def uribus_recover(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+        return self.uribus.recover_unsettled_plans(
+            ctx,
+            tenant=params.get("tenant"),
+            reexecute=bool(params.get("reexecute", False)),
+            limit=int(params.get("limit", 200)),
+        )
 
     def poa_registry(self, ctx: AccessContext, *, limit: int = 64) -> dict[str, Any]:
         return self.registry.export_poa_registry(
@@ -311,7 +357,11 @@ def build_rest_server(
                         return self._send(200, facade.eval_circuit_breaker(ctx, q))
                     if parsed.path == "/v1/evaluation/scorecard":
                         return self._send(200, facade.eval_scorecard(ctx, q))
+                    if parsed.path == "/v1/uribus/status":
+                        return self._send(200, facade.uribus_status(ctx))
                     return self._send(404, {"error": "not_found", "path": parsed.path})
+            except UriBusError as exc:
+                return self._send(exc.status_http, exc.as_dict())
             except Exception as exc:
                 return self._send(400, {"error": str(exc)})
 
@@ -331,7 +381,15 @@ def build_rest_server(
                         return self._send(200, facade.decide_d1(ctx, body))
                     if parsed.path == "/v1/evaluation/record":
                         return self._send(200, facade.eval_record(ctx, body))
+                    if parsed.path == "/v1/uribus/call":
+                        return self._send(200, facade.uribus_call(ctx, body))
+                    if parsed.path == "/v1/uribus/recover":
+                        return self._send(200, facade.uribus_recover(ctx, body))
                     return self._send(404, {"error": "not_found", "path": parsed.path})
+            except PayloadTooLargeError as exc:
+                return self._send(413, {"code": exc.code, "message": str(exc)})
+            except UriBusError as exc:
+                return self._send(exc.status_http, exc.as_dict())
             except Exception as exc:
                 return self._send(400, {"error": str(exc)})
 
@@ -443,6 +501,38 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "uribus_status",
+        "description": "Inspect the unified UriBus status, registered URI handlers, and priority-lane queue stats.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "uribus_call",
+        "description": "Invoke or PLAN a process URI over the unified UriBus with idempotency and causal PLAN->LOG persistence.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["uri"],
+            "properties": {
+                "uri": {"type": "string"},
+                "arguments": {"type": "object"},
+                "tenant": {"type": "string"},
+                "idempotency_key": {"type": "string"},
+                "plan_only": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "uribus_recover",
+        "description": "Inspect or re-execute unsettled UriBus PLAN intents lacking terminal LOG settlements.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tenant": {"type": "string"},
+                "reexecute": {"type": "boolean"},
+                "limit": {"type": "integer"},
+            },
+        },
+    },
 ]
 
 
@@ -536,6 +626,12 @@ class UrtMcpServer:
                     data = self.facade.eval_circuit_breaker(self.ctx, args)
                 elif name == "urtlog_eval_scorecard":
                     data = self.facade.eval_scorecard(self.ctx, args)
+                elif name == "uribus_status":
+                    data = self.facade.uribus_status(self.ctx)
+                elif name == "uribus_call":
+                    data = self.facade.uribus_call(self.ctx, args)
+                elif name == "uribus_recover":
+                    data = self.facade.uribus_recover(self.ctx, args)
                 else:
                     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"unknown tool: {name}"}}
                 return {

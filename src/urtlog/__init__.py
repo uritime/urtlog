@@ -76,6 +76,22 @@ from .security import (
 from .server import UrtMcpServer, UrtServiceFacade, build_rest_server
 from .shs_twinpilot import adapt_shs_incidents, adapt_twinpilot_observations
 from .store import UrtLogStore
+from .uribus import (
+    URIBUS_SCHEMA,
+    HttpLoopbackUriTransport,
+    InMemoryUriTransport,
+    UriBus,
+    UriBusAuthError,
+    UriBusConflictError,
+    UriBusError,
+    UriBusNotFoundError,
+    UriBusPlacementError,
+    UriBusSigner,
+    UriBusTrustStore,
+    canonical_bus_bytes,
+    subject_matches,
+    uri_matches,
+)
 
 __all__ = [
     "CallScope",
@@ -151,4 +167,18 @@ __all__ = [
     "time_prefix_path",
     "url_prefix_path",
     "urt_bus_subject",
+    "URIBUS_SCHEMA",
+    "HttpLoopbackUriTransport",
+    "InMemoryUriTransport",
+    "UriBus",
+    "UriBusAuthError",
+    "UriBusConflictError",
+    "UriBusError",
+    "UriBusNotFoundError",
+    "UriBusPlacementError",
+    "UriBusSigner",
+    "UriBusTrustStore",
+    "canonical_bus_bytes",
+    "subject_matches",
+    "uri_matches",
 ]

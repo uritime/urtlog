@@ -1,0 +1,266 @@
+"""Tests for unified UriBus: wildcards, signatures, multi-node isolation, recovery, REST, MCP, and CLI."""
+from __future__ import annotations
+
+from contextlib import closing
+import json
+from pathlib import Path
+import threading
+
+import pytest
+
+from urtlog import (
+    URIBUS_SCHEMA,
+    AccessContext,
+    HttpLoopbackUriTransport,
+    InMemoryUriTransport,
+    LanePriority,
+    PayloadTooLargeError,
+    UriBus,
+    UriBusAuthError,
+    UriBusConflictError,
+    UriBusError,
+    UriBusNotFoundError,
+    UriBusPlacementError,
+    UriBusSigner,
+    UriBusTrustStore,
+    UnifiedRegistry,
+    UrtLogStore,
+    UrtMcpServer,
+    UrtServiceFacade,
+    UrnVault,
+    build_rest_server,
+    poa_bus_subject,
+    subject_matches,
+)
+from urtlog.cli import main as cli_main
+
+
+def _ctx(principal: str = "heyasa") -> AccessContext:
+    return AccessContext(
+        principal=principal,
+        roles=frozenset({"assistant", "ops", "device"}),
+        groups=frozenset({"ops"}),
+        max_sensitivity="restricted",
+    )
+
+
+def test_subject_matches_and_cross_domain_poa_subjects() -> None:
+    assert subject_matches("poa.demo.evops.cmd.facility.report.v1", "poa.demo.>")
+    assert subject_matches("poa.demo.evops.cmd.facility.report.v1", "poa.*.evops.*.*.report.v1")
+    assert not subject_matches("poa.demo.evops", "poa.demo.evops.>")
+    assert not subject_matches("urtl.demo.log.arrival.enter", "urt.>")
+
+    evops_subj = poa_bus_subject("proc://evops/cmd/facility/consumable.report_level/v1", tenant="prod")
+    mesh_subj = poa_bus_subject("tellmesh://device/cam-1/snapshot", tenant="prod")
+    tp_subj = poa_bus_subject("twinpilot://control/task/observe", tenant="prod")
+    shs_subj = poa_bus_subject("shs://sandbox/worker/health", tenant="prod")
+    hey_subj = poa_bus_subject("heyasa://autonomy/d1/advise", tenant="prod")
+    assert evops_subj == "poa.prod.evops.cmd.facility.consumable_report_level.v1"
+    assert all(s.startswith("poa.prod.") for s in (mesh_subj, tp_subj, shs_subj, hey_subj))
+
+
+def test_signer_and_trust_store_hmac_replay_skew_rotation_and_roles() -> None:
+    signer = UriBusSigner("node-a", b"secret-v1", alg="hmac-sha256")
+    trust = UriBusTrustStore(max_skew_s=30.0, max_nonces=100)
+    trust.enroll("node-a", signer.verifier, alg="hmac-sha256", roles=("sensor", "worker"))
+
+    env = signer.sign({"hello": "world"}, now_s=1000.0, nonce="n-1")
+    assert trust.verify(env, now_s=1005.0) == "node-a"
+
+    with pytest.raises(UriBusAuthError, match="MESH_REPLAY"):
+        trust.verify(env, now_s=1006.0)
+
+    tampered = {"body": {"hello": "evil"}, "sig": signer.sign({"hello": "world"}, now_s=1000.0, nonce="n-2")["sig"]}
+    with pytest.raises(UriBusAuthError, match="MESH_BAD_SIGNATURE"):
+        trust.verify(tampered, now_s=1006.0)
+
+    stale = signer.sign({"hello": "old"}, now_s=900.0, nonce="n-3")
+    with pytest.raises(UriBusAuthError, match="MESH_STALE"):
+        trust.verify(stale, now_s=1000.0)
+
+    trust.assert_roles("node-a", ["sensor"])
+    with pytest.raises(UriBusAuthError, match="MESH_ROLE_FORBIDDEN"):
+        trust.assert_roles("node-a", ["supervisor"])
+
+    # Rotation with grace window preserves old signer briefly, then grace=0 cuts immediately.
+    old_env = signer.sign({"k": 1}, now_s=1100.0, nonce="n-4")
+    new_ver, _ = signer.rotate(b"secret-v2")
+    trust.rotate("node-a", new_ver, grace_s=60.0, now_s=1100.0)
+    assert trust.verify(old_env, now_s=1120.0) == "node-a"
+    new_env = signer.sign({"k": 2}, now_s=1120.0, nonce="n-5")
+    assert trust.verify(new_env, now_s=1120.0) == "node-a"
+
+    emergency_old = signer.sign({"k": 3}, now_s=1130.0, nonce="n-6")
+    ver3, _ = signer.rotate(b"secret-v3")
+    trust.rotate("node-a", ver3, grace_s=0.0, now_s=1130.0)
+    with pytest.raises(UriBusAuthError, match="MESH_BAD_SIGNATURE"):
+        trust.verify(emergency_old, now_s=1130.0)
+
+    trust.revoke("node-a")
+    with pytest.raises(UriBusAuthError, match="MESH_UNTRUSTED"):
+        trust.verify(signer.sign({"k": 4}, now_s=1131.0, nonce="n-7"), now_s=1131.0)
+
+
+def test_ed25519_signer_round_trip() -> None:
+    pytest.importorskip("cryptography")
+    signer = UriBusSigner.generate_ed25519("edge-ed")
+    trust = UriBusTrustStore(max_skew_s=30.0)
+    trust.enroll("edge-ed", signer.verifier, alg="ed25519", roles=("*",))
+    msg = signer.sign({"op": "ping"}, now_s=2000.0, nonce="ed-1")
+    assert trust.verify(msg, now_s=2000.0) == "edge-ed"
+    with pytest.raises(UriBusAuthError, match="MESH_ROLE_FORBIDDEN"):
+        trust.assert_roles("edge-ed", ["system"])
+
+
+def test_multinode_signed_routing_and_cloud_local_only_isolation(tmp_path: Path) -> None:
+    transport = InMemoryUriTransport()
+    trust = UriBusTrustStore(max_skew_s=30.0)
+    s_central = UriBusSigner("central", b"k-central")
+    s_cloud = UriBusSigner("cloud-1", b"k-cloud")
+    trust.enroll("central", s_central.verifier, roles=("assistant", "device"))
+    trust.enroll("cloud-1", s_cloud.verifier, roles=("assistant",))
+
+    reconnected = []
+    transport.on_reconnect(lambda: reconnected.append("ok"))
+    assert transport.notify_reconnected() == 1 and reconnected == ["ok"]
+
+    cloud_events: list[str] = []
+    local_events: list[str] = []
+    transport.subscribe(">", lambda subj, msg: cloud_events.append(subj), subscriber_site="cloud")
+    transport.subscribe("urtl.>", lambda subj, msg: local_events.append(subj), subscriber_site="local")
+
+    with (
+        closing(UrtLogStore(tmp_path / "central")) as c_store,
+        closing(UrtLogStore(tmp_path / "cloud")) as cl_store,
+    ):
+        central = UriBus(c_store, node_id="central", site="local", tenant="demo", transport=transport, signer=s_central, trust=trust)
+        cloud = UriBus(cl_store, node_id="cloud-1", site="cloud", tenant="demo", transport=transport, signer=s_cloud, trust=trust)
+        central.register_handler(
+            "proc://evops/cmd/arrival/geofence.report/v1",
+            lambda args, env: {"ring": args["ring"], "node": "central"},
+            sensitivity="restricted",
+            placement_mode="local-only",
+        )
+        # Call initiated on cloud routes over Poa to central; restricted local fact stays off cloud!
+        res = cloud.call("proc://evops/cmd/arrival/geofence.report/v1", {"ring": "km2"}, actor="user:ola", roles=("assistant",))
+        assert res["ok"] is True and res["result"] == {"ring": "km2", "node": "central"}
+        assert any(s.startswith("urtl.demo.log.") for s in local_events)
+        assert not any(s.startswith("urtl.") for s in cloud_events)
+
+        # Standalone cloud node refuses local-only execution when no transport peer exists.
+        cloud.close()
+        cloud_isolated = UriBus(cl_store, node_id="cloud-only", site="cloud", tenant="demo")
+        with pytest.raises(UriBusPlacementError, match="PLACEMENT_LOCAL_ONLY"):
+            cloud_isolated.call("proc://evops/cmd/arrival/geofence.report/v1", {"ring": "km1"}, placement_mode="local-only")
+        central.close()
+
+
+def test_plan_before_execute_durable_idempotency_payload_guard_and_recovery(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    executed: list[str] = []
+
+    with closing(UrtLogStore(state_dir)) as store:
+        bus1 = UriBus(store, node_id="n1", tenant="demo")
+        bus1.register_handler("tellmesh://device/*/ping", lambda args, env: executed.append(str(args["id"])) or {"seen": args["id"]})
+
+        with pytest.raises(PayloadTooLargeError):
+            bus1.call("tellmesh://device/cam1/ping", {"blob": "x" * 70_000}, actor="heyasa")
+
+        first = bus1.call("tellmesh://device/cam1/ping", {"id": "a1"}, actor="heyasa", idempotency_key="idem-1")
+        assert first["schema"] == URIBUS_SCHEMA and first["ok"] and first["replayed"] is False
+        assert first["plan_event_id"].startswith("uribus-plan-")
+        assert first["log_event_id"].startswith("uribus-log-")
+        assert executed == ["a1"]
+
+        # Simulate crash after PLAN acceptance before execution.
+        planned = bus1.call("tellmesh://device/cam2/ping", {"id": "a2"}, actor="heyasa", plan_only=True)
+        assert planned["status"] == "planned"
+        assert executed == ["a1"]
+
+        # Priority lanes preempt telemetry heartbeats.
+        bus1.enqueue("tlm.demo.sensor.hb", {"device": "s1", "seq": 1})
+        bus1.enqueue("tlm.demo.sensor.hb", {"device": "s1", "seq": 2})
+        bus1.enqueue("poa.demo.evops.cmd.safety.alarm.v1", {"tier": 2})
+        items = bus1.drain_all()
+        assert [p for p, _, _ in items] == [LanePriority.P0_ALARM, LanePriority.P5_TELEMETRY]
+        assert items[1][2]["seq"] == 2
+
+    # Fresh store + UriBus instance simulates process restart: idempotency & recovery work durably!
+    with closing(UrtLogStore(state_dir)) as store2:
+        bus2 = UriBus(store2, node_id="n1-restarted", tenant="demo")
+        bus2.register_handler("tellmesh://device/*/ping", lambda args, env: executed.append(str(args["id"])) or {"seen": args["id"]})
+
+        replay = bus2.call("tellmesh://device/cam1/ping", {"id": "a1"}, actor="heyasa", idempotency_key="idem-1")
+        assert replay["replayed"] is True and replay["result"] == {"seen": "a1"}
+        assert executed == ["a1"]
+
+        with pytest.raises(UriBusConflictError, match="IDEMPOTENCY_CONFLICT"):
+            bus2.call("tellmesh://device/cam1/ping", {"id": "DIFFERENT"}, actor="heyasa", idempotency_key="idem-1")
+
+        ctx = _ctx("heyasa")
+        before = bus2.recover_unsettled_plans(ctx, tenant="demo", reexecute=False)
+        assert before["unsettled_count"] == 1
+        assert before["unsettled"][0]["event_id"] == planned["plan_event_id"]
+
+        after = bus2.recover_unsettled_plans(ctx, tenant="demo", reexecute=True)
+        assert after["recovered_count"] == 1
+        assert after["recovered"][0]["plan_event_id"] == planned["plan_event_id"]
+        assert executed == ["a1", "a2"]
+
+        clean = bus2.recover_unsettled_plans(ctx, tenant="demo", reexecute=False)
+        assert clean["unsettled_count"] == 0
+
+
+def test_loopback_rest_mcp_and_cli_surfaces(tmp_path: Path) -> None:
+    state_dir = tmp_path / "rest"
+    with pytest.raises(UriBusPlacementError, match="REMOTE_LOOPBACK_REFUSED"):
+        HttpLoopbackUriTransport("http://example.com:18799")
+
+    with (
+        closing(UrtLogStore(state_dir)) as store,
+        closing(UnifiedRegistry(state_dir, policy=store.policy)) as reg,
+    ):
+        facade = UrtServiceFacade(store, UrnVault(state_dir / "vault", policy=store.policy), reg)
+        srv = build_rest_server(facade, host="127.0.0.1", port=0, default_ctx=_ctx("heyasa"))
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            client = HttpLoopbackUriTransport(f"http://127.0.0.1:{port}", principal="heyasa", roles=("assistant",))
+            st = client.status()
+            assert st["schema"] == "uritime.uribus.status/v1"
+            assert "proc://uribus/system/ping" in st["handlers"]
+
+            res = client.call("proc://uribus/system/ping", {"hello": "bus"}, idempotency_key="rest-1")
+            assert res["ok"] is True and res["result"]["pong"] is True
+
+            pl = client.call("proc://uribus/system/ping", {"hello": "pending"}, plan_only=True)
+            assert pl["status"] == "planned"
+            rec = client.recover(reexecute=True)
+            assert rec["recovered_count"] == 1
+
+            with pytest.raises(UriBusError) as exc:
+                client.call("proc://uribus/system/ping", {"big": "x" * 70_000})
+            assert exc.value.status_http == 413
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        mcp = UrtMcpServer(facade, _ctx("heyasa"))
+        tools_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
+        assert {"uribus_status", "uribus_call", "uribus_recover"} <= tool_names
+
+        mcp_call = mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "uribus_call", "arguments": {"uri": "proc://uribus/system/ping", "arguments": {"n": 7}}},
+            }
+        )
+        assert mcp_call["result"]["structuredContent"]["result"]["echo"] == {"n": 7}
+
+    assert cli_main(["--state", str(state_dir), "uribus", "status"]) == 0
+    assert cli_main(["--state", str(state_dir), "uribus", "call", "--uri", "proc://uribus/system/ping", "--args-json", '{"cli":1}']) == 0
+    assert cli_main(["--state", str(state_dir), "uribus", "recover"]) == 0

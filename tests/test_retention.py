@@ -14,11 +14,17 @@ from urtlog.store import UrtLogStore
 _US_PER_DAY = 86_400 * 1_000_000
 
 
-def _make_record(idx: int, at_us: int, *, summary: str | None = None) -> UrtEventRecord:
+def _make_record(
+    idx: int,
+    at_us: int,
+    *,
+    source: str = "pilot",
+    summary: str | None = None,
+) -> UrtEventRecord:
     return UrtEventRecord(
         event_id=f"evt-ret-{idx:04d}",
         kind="log",
-        source="pilot",
+        source=source,
         urt=UrtTime(at_us=at_us),
         uri=OperationUri.parse(f"proc://heyasa/pilot/step-{idx:04d}"),
         inputs=(DataRef(urn=f"urn:uritime:pilot:in:{idx:04d}", role="input"),),
@@ -42,6 +48,10 @@ def test_retention_policy_rejects_invalid_inputs() -> None:
         RetentionPolicy(max_events=-1)
     with pytest.raises(ValueError, match="max_events"):
         RetentionPolicy(max_events=True)
+    with pytest.raises(ValueError, match="preserve_sources"):
+        RetentionPolicy(max_events=5, preserve_sources=("",))
+    with pytest.raises(ValueError, match="preserve_sources"):
+        RetentionPolicy(max_events=5, preserve_sources=("  ",))
 
 
 def test_dry_run_predicts_pruning_without_mutating_store(tmp_path: Path) -> None:
@@ -138,3 +148,67 @@ def test_combined_policy_and_cli_module_entrypoint(tmp_path: Path, capsys: pytes
     assert report.events_after == 2
     assert report.removed_events == 6
     assert report.jsonl_bytes_after < report.jsonl_bytes_before
+
+
+def test_preserve_sources_retains_evaluations_during_noisy_burst(tmp_path: Path) -> None:
+    base_us = 1_795_000_000_000_000
+    with UrtLogStore(tmp_path) as store:
+        for idx in range(3):
+            store.append(_make_record(idx, base_us + idx * 1_000_000, source="operation-evaluator"))
+        for idx in range(3, 13):
+            store.append(_make_record(idx, base_us + idx * 1_000_000, source="willman.rest"))
+
+    report = compact_state_dir(
+        tmp_path,
+        max_events=5,
+        preserve_sources=("operation-evaluator",),
+        vacuum=True,
+    )
+    assert report.events_before == 13
+    assert report.events_after == 5
+    assert report.removed_events == 8
+
+    with UrtLogStore(tmp_path) as store:
+        rows = store.conn.execute("SELECT event_id, source FROM events ORDER BY at_us, seq").fetchall()
+        assert [(r["event_id"], r["source"]) for r in rows] == [
+            ("evt-ret-0000", "operation-evaluator"),
+            ("evt-ret-0001", "operation-evaluator"),
+            ("evt-ret-0002", "operation-evaluator"),
+            ("evt-ret-0011", "willman.rest"),
+            ("evt-ret-0012", "willman.rest"),
+        ]
+        jsonl_ids = [json.loads(line)["event_id"] for line in store.jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert jsonl_ids == [
+            "evt-ret-0000",
+            "evt-ret-0001",
+            "evt-ret-0002",
+            "evt-ret-0011",
+            "evt-ret-0012",
+        ]
+
+
+def test_preserve_sources_cli_flag_and_cap(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    base_us = 1_795_000_000_000_000
+    with UrtLogStore(tmp_path) as store:
+        for idx in range(4):
+            store.append(_make_record(idx, base_us + idx * 1_000_000, source="operation-evaluator"))
+
+    rc = retention_main(
+        [
+            "--state",
+            str(tmp_path),
+            "--max-events",
+            "2",
+            "--preserve-source",
+            "operation-evaluator",
+            "--no-vacuum",
+        ]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["events_before"] == 4
+    assert out["events_after"] == 2
+    assert out["removed_events"] == 2
+    with UrtLogStore(tmp_path) as store:
+        ids = [r["event_id"] for r in store.conn.execute("SELECT event_id FROM events ORDER BY at_us, seq")]
+        assert ids == ["evt-ret-0002", "evt-ret-0003"]

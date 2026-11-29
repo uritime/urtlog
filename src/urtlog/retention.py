@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Iterable
 
 from . import chain, event_journal
 
@@ -28,6 +28,7 @@ _US_PER_DAY = 86_400 * 1_000_000
 class RetentionPolicy:
     keep_days: float | None = None
     max_events: int | None = None
+    preserve_sources: tuple[str, ...] = ()
     vacuum: bool = True
     dry_run: bool = False
     now_us: int | None = None
@@ -46,6 +47,18 @@ class RetentionPolicy:
         if self.now_us is not None:
             if isinstance(self.now_us, bool) or not isinstance(self.now_us, int) or self.now_us < 0:
                 raise ValueError("now_us must be a non-negative integer microsecond timestamp")
+        if isinstance(self.preserve_sources, (str, bytes)) or not isinstance(self.preserve_sources, tuple):
+            raise ValueError("preserve_sources must be a tuple of non-empty strings")
+        if any(not isinstance(src, str) or not src.strip() for src in self.preserve_sources):
+            raise ValueError("preserve_sources must contain non-empty strings")
+
+
+def _normalize_preserve_sources(sources: Iterable[str] | None) -> tuple[str, ...]:
+    if sources is None:
+        return ()
+    if isinstance(sources, (str, bytes)):
+        raise ValueError("preserve_sources must be an iterable of non-empty strings")
+    return tuple(src.strip() if isinstance(src, str) else src for src in sources)
 
 
 @dataclass(frozen=True)
@@ -94,6 +107,7 @@ def compact_store(
     *,
     keep_days: float | None = None,
     max_events: int | None = None,
+    preserve_sources: Iterable[str] | None = None,
     vacuum: bool = True,
     dry_run: bool = False,
     now_us: int | None = None,
@@ -102,6 +116,7 @@ def compact_store(
     policy = RetentionPolicy(
         keep_days=keep_days,
         max_events=max_events,
+        preserve_sources=_normalize_preserve_sources(preserve_sources),
         vacuum=vacuum,
         dry_run=dry_run,
         now_us=now_us,
@@ -114,7 +129,7 @@ def compact_store(
 
     transaction = nullcontext(store.conn) if policy.dry_run else store._event_transaction()
     with transaction as conn:
-        rows = conn.execute("SELECT event_id, at_us FROM events ORDER BY at_us, seq").fetchall()
+        rows = conn.execute("SELECT event_id, at_us, source FROM events ORDER BY at_us, seq").fetchall()
         events_before = len(rows)
         kept = rows
         if policy.keep_days is not None:
@@ -122,7 +137,24 @@ def compact_store(
             cutoff_us = reference_us - int(policy.keep_days * _US_PER_DAY)
             kept = [row for row in kept if row["at_us"] >= cutoff_us]
         if policy.max_events is not None:
-            kept = kept[-policy.max_events :] if policy.max_events > 0 else []
+            if policy.max_events <= 0:
+                kept = []
+            elif policy.preserve_sources:
+                preserved_set = set(policy.preserve_sources)
+                preserved = [row for row in kept if row["source"] in preserved_set]
+                if len(preserved) >= policy.max_events:
+                    kept = preserved[-policy.max_events :]
+                else:
+                    remaining = policy.max_events - len(preserved)
+                    others = [row for row in kept if row["source"] not in preserved_set]
+                    kept_other_ids = {row["event_id"] for row in others[-remaining:]}
+                    kept = [
+                        row
+                        for row in kept
+                        if row["source"] in preserved_set or row["event_id"] in kept_other_ids
+                    ]
+            else:
+                kept = kept[-policy.max_events :]
         kept_ids = {row["event_id"] for row in kept}
         removed_ids = [row["event_id"] for row in rows if row["event_id"] not in kept_ids]
         events_after = len(kept)
@@ -187,6 +219,7 @@ def compact_state_dir(
     *,
     keep_days: float | None = None,
     max_events: int | None = None,
+    preserve_sources: Iterable[str] | None = None,
     vacuum: bool = True,
     dry_run: bool = False,
     now_us: int | None = None,
@@ -199,6 +232,7 @@ def compact_state_dir(
             store,
             keep_days=keep_days,
             max_events=max_events,
+            preserve_sources=preserve_sources,
             vacuum=vacuum,
             dry_run=dry_run,
             now_us=now_us,
@@ -213,6 +247,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state", type=Path, required=True, help="URTLog state directory")
     parser.add_argument("--keep-days", type=float, default=None, help="Retain events newer than N days")
     parser.add_argument("--max-events", type=int, default=None, help="Retain at most N most-recent events")
+    parser.add_argument(
+        "--preserve-source",
+        action="append",
+        default=[],
+        dest="preserve_sources",
+        help="Preserve events from this source before trimming excess events under --max-events",
+    )
     parser.add_argument("--no-vacuum", action="store_true", help="Skip SQLite VACUUM and WAL truncation")
     parser.add_argument("--dry-run", action="store_true", help="Compute retention counts without modifying files")
     args = parser.parse_args(argv)
@@ -220,6 +261,7 @@ def main(argv: list[str] | None = None) -> int:
         args.state,
         keep_days=args.keep_days,
         max_events=args.max_events,
+        preserve_sources=tuple(args.preserve_sources),
         vacuum=not args.no_vacuum,
         dry_run=args.dry_run,
     )

@@ -44,6 +44,21 @@ def _ctx(principal: str = "heyasa") -> AccessContext:
     )
 
 
+def test_facade_keeps_protected_brief_on_authorized_read_surfaces(tmp_path: Path) -> None:
+    viewer = AccessContext(principal="viewer", roles=frozenset({"assistant"}))
+    with (
+        closing(UrtLogStore(tmp_path)) as store,
+        closing(UnifiedRegistry(tmp_path, policy=store.policy)) as registry,
+    ):
+        vault = UrnVault(tmp_path / "vault", policy=store.policy)
+        facade = UrtServiceFacade(store, vault, registry)
+
+        with pytest.raises(UriBusNotFoundError) as refusal:
+            facade.uribus_call(viewer, {"uri": "proc://uribus/brief/get"})
+
+        assert refusal.value.code == "NO_HANDLER"
+
+
 def test_subject_matches_and_cross_domain_poa_subjects() -> None:
     assert subject_matches("poa.demo.evops.cmd.facility.report.v1", "poa.demo.>")
     assert subject_matches("poa.demo.evops.cmd.facility.report.v1", "poa.*.evops.*.*.report.v1")

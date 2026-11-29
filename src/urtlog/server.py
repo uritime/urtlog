@@ -80,14 +80,6 @@ class UrtServiceFacade:
             "proc://uribus/system/ping",
             lambda args, env: {"pong": True, "node": "urtlog-rest", "echo": args},
         )
-        self.uribus.register_handler(
-            "proc://uribus/brief/get",
-            lambda args, env: self.store.heyasa_brief(
-                AccessContext(principal=env.actor, roles=frozenset({"assistant"}), groups=frozenset({"ops"})),
-                now_us=_now_us(),
-                repository=args.get("repository"),
-            ),
-        )
 
     def uribus_status(self, ctx: AccessContext) -> dict[str, Any]:
         return {**self.uribus.status(), "principal": ctx.principal}

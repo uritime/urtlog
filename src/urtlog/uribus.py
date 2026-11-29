@@ -1,0 +1,424 @@
+"""Unified UriBus: governed process bus combining URT PLAN->LOG, 9-lane routing, signatures, and transport."""
+from __future__ import annotations
+
+import base64, hashlib, hmac, ipaddress, json, threading, time, uuid
+from collections import OrderedDict
+from datetime import datetime, timezone
+from fnmatch import fnmatchcase
+from typing import Any, Callable, Iterable
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+from .adapters import PolyglotUriCatalog
+from .dsl import Custody, DataRef, OperationUri, UrtEventRecord, UrtTime
+from .mesh_comm import CommandEnvelope, LanePriority, PayloadTooLargeError, PriorityLaneQueue, TelemetryWindow, enforce_inline_payload_limit, poa_bus_subject, urt_bus_subject
+from .security import AccessContext, UrnVault
+from .store import UrtLogStore
+
+URIBUS_SCHEMA = "uritime.uribus/v1"
+
+
+class UriBusError(RuntimeError):
+    """Structured fail-closed bus error aligned with EventOps & URTLog contracts."""
+    default_http = 400
+    def __init__(self, code: str, message: str, *, status_http: int | None = None, retryable: bool = False) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code, self.message, self.retryable = code, message, bool(retryable)
+        self.status_http = int(self.default_http if status_http is None else status_http)
+    def as_dict(self) -> dict[str, Any]: return {"code": self.code, "message": self.message, "retryable": self.retryable}
+
+class UriBusAuthError(UriBusError): default_http = 403
+class UriBusConflictError(UriBusError): default_http = 409
+class UriBusPlacementError(UriBusError): default_http = 422
+
+class UriBusNotFoundError(UriBusError):
+    def __init__(self, code: str, message: str, *, retryable: bool = False) -> None:
+        super().__init__(code, message, status_http=503 if retryable else 404, retryable=retryable)
+
+
+def canonical_bus_bytes(obj: Any) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+
+def _now_us() -> int: return int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+
+def subject_matches(subject: str, pattern: str) -> bool:
+    """Match dot-delimited bus subject (`poa.t...`) against NATS `*` / `>` wildcards."""
+    if not subject or not pattern: return False
+    if pattern == ">": return True
+    s_toks, p_toks = subject.split("."), pattern.split(".")
+    for idx, tok in enumerate(p_toks):
+        if tok == ">": return idx == len(p_toks) - 1 and len(s_toks) > idx
+        if idx >= len(s_toks) or (tok != "*" and tok != s_toks[idx]): return False
+    return len(p_toks) == len(s_toks)
+
+def uri_matches(uri_raw: str, patterns: Iterable[str]) -> bool:
+    return any(p == "*" or fnmatchcase(uri_raw, p) for p in patterns)
+
+def _ed25519_pair(seed: bytes | None = None):
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    except ImportError as exc:  # pragma: no cover - optional extra
+        raise UriBusError("ED25519_UNAVAILABLE", "cryptography package required for ed25519") from exc
+    priv = Ed25519PrivateKey.from_private_bytes(seed) if seed is not None else Ed25519PrivateKey.generate()
+    return priv, base64.b64encode(priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode("ascii")
+
+
+class UriBusSigner:
+    """Envelope signer supporting zero-dep `hmac-sha256` and optional `ed25519`."""
+    def __init__(self, node_id: str, secret_or_seed: bytes | str, *, alg: str = "hmac-sha256") -> None:
+        self.node_id, self.alg = node_id, alg.lower()
+        raw = secret_or_seed.encode("utf-8") if isinstance(secret_or_seed, str) else bytes(secret_or_seed)
+        if self.alg == "hmac-sha256": self._secret, self.verifier = raw, base64.b64encode(raw).decode("ascii")
+        elif self.alg == "ed25519": self._priv, self.verifier = _ed25519_pair(raw if len(raw) == 32 else hashlib.sha256(raw).digest())
+        else: raise ValueError(f"unsupported signature algorithm: {alg}")
+
+    @classmethod
+    def generate_ed25519(cls, node_id: str) -> "UriBusSigner":
+        priv, _ = _ed25519_pair()
+        from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
+        return cls(node_id, priv.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()), alg="ed25519")
+
+    def rotate(self, new_secret_or_seed: bytes | str) -> tuple[str, str]:
+        old, nxt = self.verifier, UriBusSigner(self.node_id, new_secret_or_seed, alg=self.alg)
+        self.verifier = nxt.verifier
+        if self.alg == "hmac-sha256": self._secret = nxt._secret
+        else: self._priv = nxt._priv
+        return self.verifier, old
+
+    def sign(self, body: dict[str, Any], *, now_s: float | None = None, nonce: str | None = None) -> dict[str, Any]:
+        ts = float(time.time() if now_s is None else now_s)
+        hdr = {"node": self.node_id, "ts": ts, "nonce": nonce or uuid.uuid4().hex, "alg": self.alg}
+        msg = canonical_bus_bytes({"body": body, "sig": hdr})
+        raw = hmac.new(self._secret, msg, hashlib.sha256).digest() if self.alg == "hmac-sha256" else self._priv.sign(msg)
+        return {"body": body, "sig": {**hdr, "value": base64.b64encode(raw).decode("ascii")}}
+
+
+class UriBusTrustStore:
+    """Node trust registry with bounded nonce replay cache, clock skew check, and key-rotation grace window."""
+    def __init__(self, *, max_skew_s: float = 30.0, max_nonces: int = 10_000) -> None:
+        self.max_skew_s, self.max_nonces = float(max_skew_s), max(16, int(max_nonces))
+        self._nodes: dict[str, dict[str, Any]] = {}
+        self._nonces: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._lock = threading.RLock()
+
+    def _norm_verifier(self, verifier: str | bytes, alg: str) -> str:
+        if isinstance(verifier, bytes): return verifier.decode("ascii") if alg == "ed25519" else base64.b64encode(verifier).decode("ascii")
+        return verifier
+
+    def enroll(self, node_id: str, verifier: str | bytes, *, alg: str = "hmac-sha256", roles: Iterable[str] = ("node",), active: bool = True) -> None:
+        a = alg.lower()
+        with self._lock:
+            self._nodes[node_id] = {"alg": a, "verifier": self._norm_verifier(verifier, a), "previous_verifier": None, "grace_until_s": 0.0, "roles": frozenset(roles), "active": bool(active)}
+
+    def rotate(self, node_id: str, new_verifier: str | bytes, *, grace_s: float = 300.0, now_s: float | None = None) -> None:
+        with self._lock:
+            entry = self._nodes.get(node_id)
+            if not entry: raise UriBusNotFoundError("MESH_UNTRUSTED", f"unknown node {node_id}")
+            cur_ts = time.time() if now_s is None else float(now_s)
+            entry["previous_verifier"] = entry["verifier"] if grace_s > 0 else None
+            entry["grace_until_s"] = cur_ts + float(grace_s) if grace_s > 0 else 0.0
+            entry["verifier"] = self._norm_verifier(new_verifier, entry["alg"])
+
+    def revoke(self, node_id: str) -> None:
+        with self._lock:
+            if node_id in self._nodes: self._nodes[node_id].update({"active": False, "previous_verifier": None})
+
+    def _verify_sig(self, alg: str, verifier_b64: str, msg: bytes, sig_b64: str) -> bool:
+        try:
+            raw_sig = base64.b64decode(sig_b64.encode("ascii"), validate=True)
+            key_bytes = base64.b64decode(verifier_b64.encode("ascii"), validate=True)
+            if alg == "hmac-sha256": return hmac.compare_digest(hmac.new(key_bytes, msg, hashlib.sha256).digest(), raw_sig)
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+            Ed25519PublicKey.from_public_bytes(key_bytes).verify(raw_sig, msg)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def verify(self, envelope: dict[str, Any], *, now_s: float | None = None) -> str:
+        sig = envelope.get("sig") if isinstance(envelope, dict) else None
+        if not isinstance(sig, dict) or "body" not in envelope: raise UriBusAuthError("MESH_MALFORMED", "missing signed body/sig", status_http=400)
+        node_id, alg, nonce, val, ts = str(sig.get("node") or ""), str(sig.get("alg") or "").lower(), str(sig.get("nonce") or ""), str(sig.get("value") or ""), sig.get("ts")
+        if not node_id or not nonce or not val or not isinstance(ts, (int, float)) or isinstance(ts, bool):
+            raise UriBusAuthError("MESH_MALFORMED", "incomplete signature header", status_http=400)
+        with self._lock:
+            entry = self._nodes.get(node_id)
+            if not entry or not entry["active"]: raise UriBusAuthError("MESH_UNTRUSTED", f"node {node_id} not trusted or revoked", status_http=401)
+            if entry["alg"] != alg: raise UriBusAuthError("MESH_BAD_SIGNATURE", f"algorithm mismatch for {node_id}", status_http=401)
+            cur_ts = time.time() if now_s is None else float(now_s)
+            if abs(cur_ts - float(ts)) > self.max_skew_s: raise UriBusAuthError("MESH_STALE", f"clock skew exceeds {self.max_skew_s}s", status_http=401)
+            if (node_id, nonce) in self._nonces: raise UriBusAuthError("MESH_REPLAY", f"duplicate nonce for {node_id}", status_http=401)
+            msg = canonical_bus_bytes({"body": envelope["body"], "sig": {"node": node_id, "ts": ts, "nonce": nonce, "alg": alg}})
+            valid = self._verify_sig(alg, entry["verifier"], msg, val) or (
+                bool(entry["previous_verifier"]) and cur_ts <= entry["grace_until_s"] and self._verify_sig(alg, entry["previous_verifier"], msg, val)
+            )
+            if not valid: raise UriBusAuthError("MESH_BAD_SIGNATURE", f"invalid signature from {node_id}", status_http=401)
+            self._nonces[(node_id, nonce)] = cur_ts
+            while len(self._nonces) > self.max_nonces: self._nonces.popitem(last=False)
+            return node_id
+
+    def assert_roles(self, node_id: str, claimed_roles: Iterable[str]) -> None:
+        claimed = [r for r in claimed_roles if r]
+        if not claimed: return
+        with self._lock:
+            entry = self._nodes.get(node_id)
+            if not entry or not entry["active"]: raise UriBusAuthError("MESH_UNTRUSTED", f"node {node_id} not trusted", status_http=401)
+            allowed = entry["roles"]
+            if "*" in allowed:
+                if "system" in claimed and "system" not in allowed: raise UriBusAuthError("MESH_ROLE_FORBIDDEN", "system role cannot be claimed via wildcard")
+                return
+            denied = [r for r in claimed if r not in allowed]
+            if denied: raise UriBusAuthError("MESH_ROLE_FORBIDDEN", f"node {node_id} cannot claim roles {denied}")
+
+
+class InMemoryUriTransport:
+    """Process-local multi-node pub/sub + request/reply transport enforcing `deny_cloud_exports`."""
+    def __init__(self, *, deny_cloud_exports: tuple[str, ...] = ("urtl.>", "tlml.>")) -> None:
+        self.deny_cloud_exports = tuple(deny_cloud_exports)
+        self._subs: list[dict[str, Any]] = []
+        self._rr_cursor: dict[tuple[str, str], int] = {}
+        self._reconnect_cbs: list[Callable[[], None]] = []
+        self._lock = threading.RLock()
+
+    def on_reconnect(self, cb: Callable[[], None]) -> None:
+        with self._lock: self._reconnect_cbs.append(cb)
+
+    def notify_reconnected(self) -> int:
+        with self._lock: cbs = list(self._reconnect_cbs)
+        for cb in cbs: cb()
+        return len(cbs)
+
+    def subscribe(self, pattern: str, handler: Callable[[str, Any], Any], *, queue: str | None = None, subscriber_site: str = "local") -> Callable[[], None]:
+        sub = {"pattern": pattern, "handler": handler, "queue": queue, "site": subscriber_site}
+        with self._lock: self._subs.append(sub)
+        return lambda: self._subs.remove(sub) if sub in self._subs else None
+
+    def _candidates(self, subject: str, *, for_request: bool = False) -> list[dict[str, Any]]:
+        is_local_only = any(subject_matches(subject, p) for p in self.deny_cloud_exports)
+        with self._lock:
+            direct: list[dict[str, Any]] = []
+            groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for s in self._subs:
+                if (is_local_only and s["site"] == "cloud") or not subject_matches(subject, s["pattern"]): continue
+                groups.setdefault((s["queue"], s["pattern"]), []).append(s) if s["queue"] else direct.append(s)
+            for key, members in groups.items():
+                idx = self._rr_cursor.get(key, 0) % len(members)
+                self._rr_cursor[key] = idx + 1
+                ordered = members[idx:] + members[:idx]
+                direct.extend(ordered if for_request else [ordered[0]])
+            return direct
+
+    def publish(self, subject: str, message: Any) -> int:
+        targets = self._candidates(subject, for_request=False)
+        for s in targets: s["handler"](subject, message)
+        return len(targets)
+
+    def request(self, subject: str, message: Any) -> dict[str, Any]:
+        for s in self._candidates(subject, for_request=True):
+            try: reply = s["handler"](subject, message)
+            except UriBusNotFoundError as exc:
+                if exc.code == "NO_HANDLER": continue
+                raise
+            if isinstance(reply, dict): return reply
+        raise UriBusNotFoundError("NO_RESPONDERS", f"no responder for {subject}", retryable=True)
+
+
+class HttpLoopbackUriTransport:
+    """Zero-dependency HTTP client for the shared loopback `uritime-urtlog-api` `/v1/uribus/*` bus."""
+    def __init__(self, base_url: str = "http://127.0.0.1:18799", *, principal: str = "heyasa", roles: Iterable[str] = ("assistant",), clearance: str = "internal", timeout_s: float = 10.0, allow_remote: bool = False) -> None:
+        host = urlsplit(base_url.rstrip("/")).hostname or ""
+        if not allow_remote and host != "localhost":
+            try:
+                if not ipaddress.ip_address(host).is_loopback: raise UriBusPlacementError("REMOTE_LOOPBACK_REFUSED", f"refusing non-loopback host {host}")
+            except ValueError as exc:
+                raise UriBusPlacementError("REMOTE_LOOPBACK_REFUSED", f"refusing non-loopback host {host}") from exc
+        self.base_url, self.principal, self.roles, self.clearance, self.timeout_s = base_url.rstrip("/"), principal, tuple(roles), clearance, float(timeout_s)
+
+    def _req(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        headers = {"Accept": "application/json", "X-Urtlog-Principal": self.principal, "X-Urtlog-Roles": ",".join(self.roles), "X-Urtlog-Clearance": self.clearance}
+        data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
+        if data is not None: headers["Content-Type"] = "application/json"
+        try:
+            with urlopen(Request(self.base_url + path, data=data, method=method, headers=headers), timeout=self.timeout_s) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            try: err = json.loads(exc.read().decode("utf-8", errors="replace"))
+            except json.JSONDecodeError: err = {}
+            raise UriBusError(str(err.get("code") or f"HTTP_{exc.code}"), str(err.get("message") or err.get("error") or f"HTTP {exc.code}"), status_http=exc.code) from None
+
+    def status(self) -> dict[str, Any]: return self._req("GET", "/v1/uribus/status")
+    def call(self, uri: str, arguments: dict[str, Any] | None = None, *, tenant: str = "default", idempotency_key: str | None = None, plan_only: bool = False) -> dict[str, Any]:
+        payload: dict[str, Any] = {"uri": uri, "arguments": arguments or {}, "tenant": tenant, "plan_only": plan_only}
+        if idempotency_key: payload["idempotency_key"] = idempotency_key
+        return self._req("POST", "/v1/uribus/call", payload)
+    def recover(self, *, tenant: str | None = None, reexecute: bool = False, limit: int = 200) -> dict[str, Any]:
+        return self._req("POST", "/v1/uribus/recover", {"tenant": tenant, "reexecute": reexecute, "limit": limit})
+
+
+class UriBus:
+    """Unified URI process bus backed by URTLog PLAN->LOG persistence, priority lanes, and mesh signatures."""
+    def __init__(
+        self, store: UrtLogStore, *, node_id: str = "local", site: str = "local", tenant: str = "default",
+        transport: InMemoryUriTransport | None = None, signer: UriBusSigner | None = None, trust: UriBusTrustStore | None = None,
+        catalog: PolyglotUriCatalog | None = None, vault: UrnVault | None = None, max_args_bytes: int = 65_536,
+    ) -> None:
+        self.store, self.node_id, self.site, self.tenant = store, node_id, site, tenant
+        self.transport, self.signer, self.trust, self.catalog, self.vault = transport, signer, trust, catalog, vault
+        self.max_args_bytes, self.lanes, self.telemetry = int(max_args_bytes), PriorityLaneQueue(), TelemetryWindow()
+        self._handlers: list[dict[str, Any]] = []
+        self._idem_cache: dict[str, tuple[str, dict[str, Any]]] = {}
+        self._unsubs: list[Callable[[], None]] = []
+        self._lock = threading.RLock()
+        if transport is not None: self.attach(transport)
+
+    def attach(self, transport: InMemoryUriTransport) -> None:
+        self.transport = transport
+        self._unsubs.append(transport.subscribe(f"poa.{self.tenant}.>", self._on_poa_message, queue="uribus", subscriber_site=self.site))
+
+    def close(self) -> None:
+        for fn in self._unsubs: fn()
+        self._unsubs.clear()
+
+    def register_handler(self, uri_pattern: str, fn: Callable[[dict[str, Any], CommandEnvelope], Any], *, allowed_roles: Iterable[str] | None = None, sensitivity: str = "internal", placement_mode: str = "any") -> None:
+        with self._lock:
+            self._handlers.append({"pattern": uri_pattern, "fn": fn, "roles": None if allowed_roles is None else frozenset(allowed_roles), "sensitivity": sensitivity, "placement_mode": placement_mode})
+
+    def _match_handler(self, uri_raw: str) -> dict[str, Any] | None:
+        with self._lock: return next((h for h in self._handlers if uri_matches(uri_raw, (h["pattern"],))), None)
+
+    def _idem_id(self, tenant: str, actor: str, uri_raw: str, key: str) -> str:
+        return hashlib.sha256(f"{tenant}\x00{actor}\x00{uri_raw}\x00{key}".encode("utf-8")).hexdigest()[:24]
+
+    def _lookup_idempotent(self, idem_id: str) -> tuple[str, dict[str, Any]] | None:
+        with self._lock:
+            if idem_id in self._idem_cache: return self._idem_cache[idem_id]
+        input_digest: str | None = None
+        for row in self.store.conn.execute("SELECT record_json FROM events WHERE source = 'uribus' ORDER BY seq DESC LIMIT 500"):
+            meta = json.loads(row["record_json"]).get("metadata") or {}
+            if meta.get("idem_id") != idem_id: continue
+            input_digest = str(meta.get("input_digest") or input_digest or "")
+            if isinstance(meta.get("receipt"), dict):
+                receipt = dict(meta["receipt"])
+                with self._lock: self._idem_cache[idem_id] = (input_digest, receipt)
+                return input_digest, receipt
+        return None
+
+    def _on_poa_message(self, subject: str, message: Any) -> dict[str, Any]:
+        payload = message
+        if isinstance(message, dict) and "sig" in message and "body" in message:
+            if self.trust is None: raise UriBusAuthError("MESH_UNTRUSTED", "received signed message without trust store", status_http=401)
+            sender = self.trust.verify(message)
+            payload = message["body"]
+            self.trust.assert_roles(sender, payload.get("roles") or ())
+        uri_raw = str(payload.get("uri") or "")
+        if self._match_handler(uri_raw) is None: raise UriBusNotFoundError("NO_HANDLER", f"no handler on {self.node_id} for {uri_raw}", retryable=True)
+        return self.call(
+            uri_raw, payload.get("arguments") or {}, actor=str(payload.get("actor") or "remote"), roles=tuple(payload.get("roles") or ()),
+            tenant=str(payload.get("tenant") or self.tenant), idempotency_key=payload.get("idempotency_key"),
+            sensitivity=payload.get("sensitivity"), placement_mode=payload.get("placement_mode"),
+            causation_id=payload.get("causation_id"), parent_run_id=payload.get("parent_run_id"), _remote_hop=True,
+        )
+
+    def _execute_local(self, op_uri: OperationUri, args: dict[str, Any], env: CommandEnvelope, *, roles: Iterable[str]) -> Any:
+        handler = self._match_handler(op_uri.raw)
+        if handler is None: raise UriBusNotFoundError("NO_HANDLER", f"no handler registered for {op_uri.raw}")
+        allowed, role_set = handler["roles"], set(roles)
+        if allowed is not None and "*" not in allowed and "system" not in role_set and not (allowed & role_set):
+            raise UriBusAuthError("FORBIDDEN", f"roles {sorted(role_set)} not allowed for {op_uri.raw}")
+        return handler["fn"](args, env)
+
+    def call(
+        self, uri: str | OperationUri, arguments: dict[str, Any] | None = None, *, actor: str = "system",
+        roles: Iterable[str] = (), tenant: str | None = None, idempotency_key: str | None = None,
+        sensitivity: str | None = None, placement_mode: str | None = None, causation_id: str | None = None,
+        parent_run_id: str | None = None, plan_only: bool = False, _remote_hop: bool = False,
+    ) -> dict[str, Any]:
+        op_uri = uri if isinstance(uri, OperationUri) else OperationUri.parse(uri)
+        eff_tenant, args = tenant or self.tenant, dict(arguments or {})
+        enforce_inline_payload_limit(args, max_bytes=self.max_args_bytes)
+        handler = self._match_handler(op_uri.raw)
+        eff_sens = sensitivity or (handler["sensitivity"] if handler else "internal")
+        eff_place = placement_mode or (handler["placement_mode"] if handler else "any")
+        if eff_sens in {"restricted", "secret"} and not placement_mode and eff_place == "any": eff_place = "local-only"
+        if eff_place == "local-only" and self.site == "cloud" and (handler is not None or _remote_hop or self.transport is None or plan_only):
+            raise UriBusPlacementError("PLACEMENT_LOCAL_ONLY", f"{op_uri.raw} cannot execute on cloud node")
+        input_digest = hashlib.sha256(canonical_bus_bytes({"uri": op_uri.raw, "args": args})).hexdigest()
+        idem_id = self._idem_id(eff_tenant, actor, op_uri.raw, idempotency_key) if idempotency_key else None
+        if idem_id and (prior := self._lookup_idempotent(idem_id)) is not None:
+            if prior[0] != input_digest: raise UriBusConflictError("IDEMPOTENCY_CONFLICT", "idempotency key reused with different arguments")
+            return {**prior[1], "replayed": True}
+        if handler is None and not _remote_hop and self.transport is not None and not plan_only:
+            fwd = {"uri": op_uri.raw, "arguments": args, "actor": actor, "roles": list(roles), "tenant": eff_tenant, "idempotency_key": idempotency_key, "sensitivity": sensitivity, "placement_mode": placement_mode, "causation_id": causation_id, "parent_run_id": parent_run_id}
+            return self.transport.request(poa_bus_subject(op_uri, eff_tenant), self.signer.sign(fwd) if self.signer else fwd)
+        command_id = uuid.uuid4().hex
+        plan_id = f"uribus-plan-{command_id[:16]}"
+        plan_rec = UrtEventRecord(
+            event_id=plan_id, kind="intent", source="uribus", urt=UrtTime(at_us=_now_us()), uri=op_uri, status="planned", stage="commissioned",
+            actor=actor, sensitivity=eff_sens, owner_principal=actor, causation_id=causation_id, run_id=command_id, parent_run_id=parent_run_id or command_id,
+            summary=f"PLAN {op_uri.raw}", metadata={"tenant": eff_tenant, "arguments": args, "roles": list(roles), "idempotency_key": idempotency_key, "idem_id": idem_id, "input_digest": input_digest, "placement_mode": eff_place},
+            custody=Custody(commissioned_by=actor, executed_by=f"uribus:{self.node_id}"),
+        )
+        self.store.append(plan_rec)
+        if plan_only:
+            return {"schema": URIBUS_SCHEMA, "ok": True, "status": "planned", "uri": op_uri.raw, "tenant": eff_tenant, "command_id": command_id, "plan_event_id": plan_id, "node": self.node_id, "replayed": False}
+        cmd_env = CommandEnvelope(uri=op_uri, arguments=args, actor=actor, command_id=command_id, correlation_id=parent_run_id or command_id, tenant=eff_tenant, causation_id=plan_id, idempotency_key=idempotency_key, placement_mode=eff_place, max_args_bytes=self.max_args_bytes)
+        return self._finish_execution(plan_rec, cmd_env, roles=roles, idem_id=idem_id, input_digest=input_digest)
+
+    def _finish_execution(self, plan_rec: UrtEventRecord, cmd_env: CommandEnvelope, *, roles: Iterable[str], idem_id: str | None, input_digest: str) -> dict[str, Any]:
+        log_id = f"uribus-log-{plan_rec.event_id.removeprefix('uribus-plan-')}"
+        subj = urt_bus_subject(plan_rec.uri, cmd_env.tenant, mode="log", cloud_allowed=(plan_rec.sensitivity not in {"restricted", "secret"} and cmd_env.placement_mode != "local-only"))
+        err_dict, result, raised = None, None, None
+        try: result = self._execute_local(plan_rec.uri, cmd_env.arguments, cmd_env, roles=roles)
+        except UriBusError as exc: err_dict, raised = exc.as_dict(), exc
+        except Exception as exc: err_dict = {"code": "EXECUTION_ERROR", "message": str(exc)[:240], "retryable": False}  # noqa: BLE001
+        ok = err_dict is None
+        receipt: dict[str, Any] = {
+            "schema": URIBUS_SCHEMA, "ok": ok, "status": "succeeded" if ok else "failed", "uri": plan_rec.uri.raw, "tenant": cmd_env.tenant,
+            "actor": cmd_env.actor, "command_id": cmd_env.command_id, "plan_event_id": plan_rec.event_id, "log_event_id": log_id,
+            "node": self.node_id, "subject": subj, "replayed": False, ("result" if ok else "error"): result if ok else err_dict,
+        }
+        digest = f"sha256:{hashlib.sha256(canonical_bus_bytes(receipt)).hexdigest()}"
+        log_rec = UrtEventRecord(
+            event_id=log_id, kind="log", source="uribus", urt=UrtTime(at_us=max(_now_us(), plan_rec.urt.at_us + 1)), uri=plan_rec.uri,
+            outputs=(DataRef(urn=f"urn:uribus:{cmd_env.tenant}:receipt:{plan_rec.event_id}", role="receipt", digest=digest, sensitivity=plan_rec.sensitivity),),
+            status="succeeded" if ok else "failed", stage="completed", log_type="lifecycle" if ok else "error", actor=f"uribus:{self.node_id}",
+            sensitivity=plan_rec.sensitivity, owner_principal=cmd_env.actor, causation_id=plan_rec.event_id, run_id=cmd_env.command_id, parent_run_id=plan_rec.parent_run_id,
+            summary=f"LOG {plan_rec.uri.raw} -> {'succeeded' if ok else err_dict['code']}",
+            metadata={"tenant": cmd_env.tenant, "idem_id": idem_id, "input_digest": input_digest, "receipt": receipt},
+            custody=Custody(commissioned_by=cmd_env.actor, executed_by=f"uribus:{self.node_id}"),
+        )
+        self.store.append(log_rec)
+        if idem_id and ok:
+            with self._lock: self._idem_cache[idem_id] = (input_digest, receipt)
+        if self.transport is not None:
+            msg = {"subject": subj, "record": log_rec.to_dict(), "receipt": receipt}
+            self.transport.publish(subj, self.signer.sign(msg) if self.signer is not None else msg)
+        if raised is not None: raise raised
+        return receipt
+
+    def recover_unsettled_plans(self, ctx: AccessContext, *, tenant: str | None = None, reexecute: bool = False, limit: int = 200) -> dict[str, Any]:
+        plans, settled = self.store.query(ctx, kind="intent", source="uribus", limit=limit, order_asc=True), self.store.settled_plan_statuses()
+        unsettled, recovered = [], []
+        for row in plans:
+            pid = str(row["event_id"])
+            if pid in settled: continue
+            meta = row.get("metadata") or {}
+            row_tenant = str(meta.get("tenant") or self.tenant)
+            if tenant and row_tenant != tenant: continue
+            unsettled.append({"event_id": pid, "uri": row["uri"]["raw"], "tenant": row_tenant, "run_id": row.get("run_id")})
+            if not reexecute or (plan_rec := self.store.get_record(pid)) is None or self._match_handler(plan_rec.uri.raw) is None: continue
+            cmd_env = CommandEnvelope(uri=plan_rec.uri, arguments=dict(meta.get("arguments") or {}), actor=plan_rec.actor, command_id=str(plan_rec.run_id or pid), correlation_id=str(plan_rec.parent_run_id or plan_rec.run_id or pid), tenant=row_tenant, causation_id=pid, idempotency_key=meta.get("idempotency_key"), placement_mode=str(meta.get("placement_mode") or "any"), max_args_bytes=self.max_args_bytes)
+            recovered.append(self._finish_execution(plan_rec, cmd_env, roles=tuple(meta.get("roles") or ()), idem_id=meta.get("idem_id"), input_digest=str(meta.get("input_digest") or "")))
+        return {"schema": "uritime.uribus.recovery/v1", "inspected": len(plans), "unsettled_count": len(unsettled), "recovered_count": len(recovered), "unsettled": unsettled, "recovered": recovered}
+
+    def enqueue(self, subject: str, payload: dict[str, Any], *, urgent: bool = False) -> LanePriority: return self.lanes.push(subject, payload, urgent=urgent)
+    def drain_all(self) -> list[tuple[LanePriority, str, dict[str, Any]]]:
+        items: list[tuple[LanePriority, str, dict[str, Any]]] = []
+        while len(self.lanes): items.append(self.lanes.pop())
+        return items
+    def publish_telemetry(self, device_id: str, metric: str, value: Any, *, at_s: float | None = None) -> bool:
+        return self.telemetry.ingest(device_id, metric, value, at_s=time.time() if at_s is None else at_s)
+    def status(self) -> dict[str, Any]:
+        with self._lock: patterns = sorted(h["pattern"] for h in self._handlers)
+        return {"schema": "uritime.uribus.status/v1", "node": self.node_id, "site": self.site, "tenant": self.tenant, "handlers": patterns, "lanes": self.lanes.stats(), "transport": type(self.transport).__name__ if self.transport else "local-store"}

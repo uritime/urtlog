@@ -24,6 +24,14 @@ from .executor import UrtExecutor
 from .registry import UnifiedRegistry
 from .security import AccessContext, UrnVault
 from .store import UrtLogStore
+from .table_view import (
+    TableFilter,
+    compute_column_widths,
+    extract_table_row,
+    fetch_table_events,
+    render_event_table,
+    resolve_terminal_width,
+)
 from .uribus import PayloadTooLargeError, UriBus, UriBusError
 
 
@@ -249,6 +257,71 @@ class UrtServiceFacade:
             now_us=_now_us(),
         )
 
+    def events_query(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+        since_raw = params.get("since")
+        until_raw = params.get("until")
+        rows = self.store.query(
+            ctx,
+            kind=params.get("kind"),
+            source=params.get("source"),
+            repository=params.get("repository") or params.get("repo"),
+            op_prefix=params.get("op_prefix"),
+            res_prefix=params.get("res_prefix"),
+            time_prefix=params.get("time_prefix"),
+            call_prefix=params.get("call_prefix"),
+            stage=params.get("stage"),
+            log_type=params.get("log_type"),
+            status=params.get("status"),
+            input_urn=params.get("input_urn"),
+            output_urn=params.get("output_urn"),
+            since_us=parse_utc_us(str(since_raw)) if since_raw else None,
+            until_us=parse_utc_us(str(until_raw)) if until_raw else None,
+            text_query=params.get("text") or params.get("text_query"),
+            limit=int(params.get("limit", 100)),
+        )
+        return {"count": len(rows), "events": rows}
+
+    def events_table(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+        since_raw = params.get("since")
+        until_raw = params.get("until")
+        filters = TableFilter(
+            kind=params.get("kind"),
+            source=params.get("source"),
+            repository=params.get("repository") or params.get("repo"),
+            op_prefix=params.get("op_prefix"),
+            res_prefix=params.get("res_prefix"),
+            time_prefix=params.get("time_prefix"),
+            call_prefix=params.get("call_prefix"),
+            stage=params.get("stage"),
+            log_type=params.get("log_type"),
+            status=params.get("status"),
+            input_urn=params.get("input_urn"),
+            output_urn=params.get("output_urn"),
+            since_us=parse_utc_us(str(since_raw)) if since_raw else None,
+            until_us=parse_utc_us(str(until_raw)) if until_raw else None,
+            text_query=params.get("text") or params.get("text_query"),
+        )
+        after_raw = params.get("after_seq")
+        after_seq = int(after_raw) if after_raw is not None and str(after_raw).strip() != "" else None
+        limit = max(1, min(500, int(params.get("limit", 20))))
+        width_raw = params.get("width")
+        resolved_width = resolve_terminal_width(int(width_raw) if width_raw is not None and str(width_raw).strip() != "" else 120)
+        ascii_raw = params.get("ascii", False)
+        ascii_mode = ascii_raw if isinstance(ascii_raw, bool) else str(ascii_raw).strip().lower() in {"1", "true", "on", "yes"}
+
+        items, next_seq = fetch_table_events(self.store, ctx, filters=filters, after_seq=after_seq, limit=limit)
+        widths = compute_column_widths(resolved_width)
+        rows = [extract_table_row(evt, seq=seq, urt_width=widths[1]) for seq, evt in items]
+        rendered = render_event_table(items, width=resolved_width, ascii_mode=ascii_mode, use_color=False)
+        return {
+            "schema": "uritime.urtlog.table/v1",
+            "count": len(rows),
+            "last_seq": next_seq,
+            "width": resolved_width,
+            "rows": rows,
+            "table": rendered,
+        }
+
 
 def build_rest_server(
     facade: UrtServiceFacade,
@@ -305,21 +378,19 @@ def build_rest_server(
                     if parsed.path == "/v1/registry":
                         return self._send(200, facade.registry_search(ctx, q))
                     if parsed.path == "/v1/events":
-                        rows = facade.store.query(
-                            ctx,
-                            kind=q.get("kind"),
-                            source=q.get("source"),
-                            repository=q.get("repository"),
-                            op_prefix=q.get("op_prefix"),
-                            res_prefix=q.get("res_prefix"),
-                            time_prefix=q.get("time_prefix"),
-                            call_prefix=q.get("call_prefix"),
-                            stage=q.get("stage"),
-                            log_type=q.get("log_type"),
-                            status=q.get("status"),
-                            limit=int(q.get("limit", 100)),
-                        )
-                        return self._send(200, {"count": len(rows), "events": rows})
+                        return self._send(200, facade.events_query(ctx, q))
+                    if parsed.path == "/v1/events/table":
+                        result = facade.events_table(ctx, q)
+                        if q.get("format") == "text":
+                            body = (result["table"] + "\n").encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "text/plain; charset=utf-8")
+                            self.send_header("X-Urtlog-Last-Seq", str(result["last_seq"]))
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
+                        return self._send(200, result)
                     if parsed.path == "/v1/logic-tree":
                         tree = facade.store.logic_tree(
                             ctx,
@@ -525,6 +596,46 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "urtlog_query",
+        "description": "Query URTLog events under caller ACLs via URT/URI/URN prefix families and status filters.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["log", "intent"]},
+                "source": {"type": "string"},
+                "repository": {"type": "string"},
+                "op_prefix": {"type": "string"},
+                "res_prefix": {"type": "string"},
+                "time_prefix": {"type": "string"},
+                "call_prefix": {"type": "string"},
+                "stage": {"type": "string"},
+                "status": {"type": "string"},
+                "text": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "urtlog_table",
+        "description": "Render or incrementally tail the 2-line-per-event URTLog table (Line 1 addresses, Line 2 clamped values).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "after_seq": {"type": "integer"},
+                "limit": {"type": "integer"},
+                "width": {"type": "integer"},
+                "ascii": {"type": "boolean"},
+                "kind": {"type": "string", "enum": ["log", "intent"]},
+                "source": {"type": "string"},
+                "repository": {"type": "string"},
+                "op_prefix": {"type": "string"},
+                "status": {"type": "string"},
+                "stage": {"type": "string"},
+                "text": {"type": "string"},
+            },
+        },
+    },
 ]
 
 
@@ -624,6 +735,10 @@ class UrtMcpServer:
                     data = self.facade.uribus_call(self.ctx, args)
                 elif name == "uribus_recover":
                     data = self.facade.uribus_recover(self.ctx, args)
+                elif name == "urtlog_query":
+                    data = self.facade.events_query(self.ctx, args)
+                elif name == "urtlog_table":
+                    data = self.facade.events_table(self.ctx, args)
                 else:
                     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"unknown tool: {name}"}}
                 return {

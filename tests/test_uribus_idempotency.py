@@ -7,7 +7,7 @@ from threading import Barrier
 
 import pytest
 
-from urtlog import UriBus, UrtLogStore, event_journal
+from urtlog import UrtLogStore, event_journal
 from urtlog.dsl import OperationUri, UrtEventRecord, UrtTime
 from urtlog.retention import compact_store
 from urtlog.uribus_idempotency import UriBusIdempotency
@@ -62,22 +62,20 @@ def test_pre_upgrade_receipt_remains_replayable_after_many_later_events(tmp_path
     with UrtLogStore(tmp_path) as store:
         store.conn.execute('DROP TABLE uribus_idempotency')
         store.conn.execute('DROP INDEX idx_events_uribus_idem_key')
-        bus = UriBus(store)
-        bus.register_handler(READ_STATUS.raw, lambda args, env: {'ready': True})
-        old_receipt = bus.call(READ_STATUS, idempotency_key='old-key')
-        log = store.get_record(old_receipt['log_event_id'])
+        plan = _plan('legacy', idem_id='old-key')
+        log = _log(plan)
         filler = [
             replace(log, event_id=f'filler-{idx}', causation_id=None, metadata={})
             for idx in range(501)
         ]
-        assert store.append_many(filler) == len(filler)
-        bus.close()
+        assert store.append_many([plan, log, *filler]) == len(filler) + 2
 
     with UrtLogStore(tmp_path) as store:
         retry_plan = _plan('retry', idem_id=log.metadata['idem_id'], digest=log.metadata['input_digest'])
         replay = UriBusIdempotency(store).claim(retry_plan)
         assert replay.status == 'replayed'
-        assert replay.receipt == old_receipt
+        assert replay.plan_event_id == plan.event_id
+        assert replay.receipt == log.metadata['receipt']
         assert store.get_record(retry_plan.event_id) is None
 
 

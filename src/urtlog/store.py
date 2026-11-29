@@ -11,7 +11,7 @@ import sqlite3
 import time
 from typing import Any, Iterable
 
-from . import chain, event_journal
+from . import chain, event_journal, settlements
 from .dsl import (
     Custody,
     DataRef,
@@ -240,7 +240,7 @@ class UrtLogStore:
         self.conn.row_factory = sqlite3.Row
         try:
             self.conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
-            _run_with_lock_retry(lambda: self.conn.executescript(_SCHEMA_SQL + event_journal.SCHEMA + chain.SCHEMA))
+            _run_with_lock_retry(lambda: self.conn.executescript(_SCHEMA_SQL + event_journal.SCHEMA + chain.SCHEMA + settlements.SCHEMA))
             if recover_journal and event_journal.needs_recovery(self.conn):
                 self._recover_event_journal()
             if chain.needs_backfill(self.conn):
@@ -638,17 +638,8 @@ class UrtLogStore:
         return _record_from_json(row["record_json"])
 
     def settled_plan_statuses(self) -> dict[str, str]:
-        rows = self.conn.execute(
-            """
-            SELECT causation_id, status
-            FROM events
-            WHERE kind = 'log'
-              AND causation_id IS NOT NULL
-              AND status IN ('succeeded', 'failed', 'canceled')
-            ORDER BY seq ASC
-            """
-        ).fetchall()
-        return {str(row["causation_id"]): str(row["status"]) for row in rows}
+        with self._event_connection() as conn:
+            return settlements.latest_statuses(conn)
 
     def trace_lineage(self, urn: str, ctx: AccessContext, *, max_depth: int = 8) -> dict[str, Any]:
         producers = self.query(ctx, output_urn=urn, limit=100)

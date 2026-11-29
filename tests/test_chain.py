@@ -184,3 +184,76 @@ def test_first_archived_payload_owns_a_reused_legacy_id(tmp_path):
             with pytest.raises(ValueError, match="EVENT-ID-CONFLICT"):
                 store.append(later, strict=True)
         assert store.verify_chain()["links"] == 2
+
+
+def test_archived_plan_outcomes_use_chain_order_across_checkpoints(tmp_path):
+    from dataclasses import replace
+    from urtlog.retention import compact_store
+    from urtlog.security import AccessContext
+
+    plan = replace(_rec(1), kind="intent", source="planner", status="planned", stage="commissioned")
+    older = replace(_rec(2), source="older", status="failed", causation_id=plan.event_id)
+    newer = replace(_rec(3, T0 - DAY), status="succeeded", causation_id=plan.event_id)
+    ctx = AccessContext(principal="audit", roles=frozenset({"admin"}), max_sensitivity="secret")
+    with UrtLogStore(tmp_path) as store:
+        store.append_many((plan, older, newer))
+        assert store.settled_plan_statuses()[plan.event_id] == "succeeded"
+        compact_store(store, max_events=2, preserve_sources=["planner", "older"], vacuum=False)
+        assert store.get_record(plan.event_id) and store.get_record(newer.event_id) is None
+    with UrtLogStore(tmp_path) as reopened:
+        assert reopened.settled_plan_statuses()[plan.event_id] == "succeeded"
+        assert reopened.plan_dag(ctx)["steps"] == []
+        assert [step["event_id"] for step in reopened.plan_dag(ctx, include_settled=True)["steps"]] == [plan.event_id]
+        compact_store(reopened, max_events=1, preserve_sources=["planner"], vacuum=False)
+        assert reopened.settled_plan_statuses()[plan.event_id] == "succeeded"
+        reopened.append(replace(_rec(4, T0 - 2 * DAY), status="canceled", causation_id=plan.event_id))
+        assert reopened.settled_plan_statuses()[plan.event_id] == "canceled"
+
+
+def test_settlement_projection_verifies_legacy_archive_and_recovers(tmp_path):
+    from dataclasses import replace
+    import pytest
+
+    with UrtLogStore(tmp_path) as store:
+        store.append(replace(_rec(1), status="failed", causation_id="plan-a"))
+        store.append(replace(_rec(2), status="started", causation_id="plan-b"))
+        store.append(replace(_rec(3), kind="intent", status="canceled", causation_id="plan-c"))
+        report = store.compact(max_events=0, vacuum=False)
+        store.conn.executescript("DROP TABLE archived_settlements; DROP TABLE settlement_checkpoints;")
+    with UrtLogStore(tmp_path) as store:
+        archive = Path(report["archive_path"])
+        content = archive.read_bytes()
+        archive.write_bytes(content + b"extra")
+        with pytest.raises(ValueError, match="ARCHIVE-DIGEST"):
+            store.settled_plan_statuses()
+        assert store.conn.execute("SELECT count(*) FROM settlement_checkpoints").fetchone()[0] == 0
+        archive.write_bytes(content)
+        assert store.settled_plan_statuses() == {"plan-a": "failed"}
+        assert store.conn.execute("SELECT count(*) FROM settlement_checkpoints").fetchone()[0] == 1
+
+
+def test_slow_settlement_backfill_allows_concurrent_appends(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+    from threading import Event
+    from urtlog import settlements
+
+    reading, appended = Event(), Event()
+    original = settlements._outcomes
+
+    def wait_for_writer(path, digest):
+        reading.set()
+        assert appended.wait(5), "archive scan blocked a writer"
+        yield from original(path, digest)
+
+    with UrtLogStore(tmp_path) as store, ThreadPoolExecutor(max_workers=1) as pool:
+        store.append(replace(_rec(1), status="failed", causation_id="plan-a"))
+        store.compact(max_events=0, vacuum=False)
+        monkeypatch.setattr(settlements, "_outcomes", wait_for_writer)
+        pending = pool.submit(store.settled_plan_statuses)
+        assert reading.wait(5)
+        try:
+            store.append(replace(_rec(2), status="canceled", causation_id="plan-a"))
+        finally:
+            appended.set()
+        assert pending.result(timeout=5) == {"plan-a": "canceled"}

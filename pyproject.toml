@@ -22,6 +22,7 @@ dev = ["pytest>=8.0"]
 
 [project.scripts]
 urtlog = "urtlog.cli:main"
+uritime-urtlog = "urtlog.cli:main"
 urtlog-mcp = "urtlog.cli:main_mcp"
 urtlog-api = "urtlog.cli:main_rest"
 

@@ -37,6 +37,23 @@ class UriBusNotFoundError(UriBusError):
         super().__init__(code, message, status_http=503 if retryable else 404, retryable=retryable)
 
 
+def _replayed_typed_error(receipt: dict[str, Any]) -> UriBusError | None:
+    error = receipt.get("error")
+    if receipt.get("ok") is not False or not isinstance(error, dict):
+        return None
+    code, message = error.get("code"), error.get("message")
+    if not isinstance(code, str) or not code or not isinstance(message, str):
+        return None
+    retryable = error.get("retryable") is True
+    status = error.get("status_http")
+    if type(status) is not int or not 400 <= status <= 599:
+        # These legacy outcomes were returned as structured receipts.
+        if code in {"EXECUTION_ERROR", "RECONCILE_FAILED"}:
+            return None
+        status = {"FORBIDDEN": 403, "NO_HANDLER": 503 if retryable else 404}.get(code, 500)
+    return UriBusError(code, message, status_http=status, retryable=retryable)
+
+
 def canonical_bus_bytes(obj: Any) -> bytes:
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
 
@@ -391,6 +408,8 @@ class UriBus:
     ) -> dict[str, Any]:
         if idem_id and (prior := self._lookup_idempotent(idem_id)) is not None:
             if prior[0] != input_digest: raise UriBusConflictError("IDEMPOTENCY_CONFLICT", "idempotency key reused with different arguments")
+            if failure := _replayed_typed_error(prior[1]):
+                raise failure
             return {**prior[1], "replayed": True}
         if handler is None and not _remote_hop and self.transport is not None and not plan_only:
             fwd = {"uri": op_uri.raw, "arguments": args, "actor": actor, "roles": list(roles), "tenant": eff_tenant, "idempotency_key": idempotency_key, "sensitivity": sensitivity, "placement_mode": placement_mode, "causation_id": causation_id, "parent_run_id": parent_run_id}
@@ -422,7 +441,8 @@ class UriBus:
                 err_dict = {"code": "RECONCILE_FAILED", "message": "source state could not settle plan", "retryable": True}
         else:
             try: result = self._execute_local(plan_rec.uri, cmd_env.arguments, cmd_env, roles=roles)
-            except UriBusError as exc: err_dict, raised = exc.as_dict(), exc
+            except UriBusError as exc:
+                err_dict, raised = {**exc.as_dict(), "status_http": exc.status_http}, exc
             except Exception as exc: err_dict = {"code": "EXECUTION_ERROR", "message": str(exc)[:240], "retryable": False}  # noqa: BLE001
         from .uribus_pilot import store_uribus_result_in_vault
         ok = err_dict is None

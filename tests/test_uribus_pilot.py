@@ -1,0 +1,282 @@
+"""Tests for UriBus sandbox pilot, PLAN->LOG metrics, UrnVault separation, concurrency, and recovery."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import hashlib
+import json
+from pathlib import Path
+import threading
+import time
+
+import pytest
+
+from urtlog import (
+    AccessContext,
+    AccessDeniedError,
+    Custody,
+    DataRef,
+    HttpLoopbackUriTransport,
+    InMemoryUriTransport,
+    OperationUri,
+    UriBus,
+    UriBusAuthError,
+    UriBusConflictError,
+    UriBusSigner,
+    UriBusTrustStore,
+    UnifiedRegistry,
+    UrtEventRecord,
+    UrtLogStore,
+    UrtMcpServer,
+    UrtServiceFacade,
+    UrtTime,
+    UrnVault,
+    build_rest_server,
+)
+from urtlog.cli import main as cli_main
+
+
+def _ctx(principal: str = "heyasa", roles: frozenset[str] = frozenset({"assistant", "ops"})) -> AccessContext:
+    return AccessContext(
+        principal=principal,
+        roles=roles,
+        groups=frozenset({"ops"}) if "ops" in roles else frozenset(),
+        max_sensitivity="restricted",
+    )
+
+
+def _seed_sandbox_check(store: UrtLogStore, *, status: str = "succeeded", event_id: str = "shs-check-1") -> None:
+    store.append(
+        UrtEventRecord(
+            event_id=event_id,
+            kind="log",
+            source="proc://shs/router/repo_test_completed",
+            urt=UrtTime(at_us=int(time.time() * 1_000_000)),
+            uri=OperationUri.parse("proc://shs/router/repo_test_completed"),
+            outputs=(
+                DataRef(
+                    urn="urn:shs:sandbox:repo_test:1",
+                    role="result",
+                    digest="sha-256;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    sensitivity="internal",
+                ),
+            ),
+            status=status,
+            stage="completed",
+            log_type="lifecycle",
+            actor="shs:runner",
+            sensitivity="internal",
+            owner_principal="heyasa",
+            repository="heyasa/willman",
+            summary=f"Sandbox check {status}",
+            custody=Custody(commissioned_by="heyasa", executed_by="shs:runner"),
+        )
+    )
+
+
+def test_sandbox_last_check_pilot_over_signed_mesh_and_vault(tmp_path: Path) -> None:
+    state_a, state_b = tmp_path / "node-a", tmp_path / "node-b"
+    net = InMemoryUriTransport()
+    trust_a, trust_b = UriBusTrustStore(), UriBusTrustStore()
+    key_a, key_b = b"node-a-test-hmac-key-00000000000", b"node-b-test-hmac-key-00000000000"
+    s_a, s_b = UriBusSigner("node-a", key_a), UriBusSigner("node-b", key_b)
+    for store_trust in (trust_a, trust_b):
+        store_trust.enroll("node-a", key_a, roles=("assistant",))
+        store_trust.enroll("node-b", key_b, roles=("node", "assistant"))
+
+    with (
+        closing(UrtLogStore(state_a)) as store_a,
+        closing(UrtLogStore(state_b)) as store_b,
+    ):
+        _seed_sandbox_check(store_b, event_id="shs-check-live-1")
+        vault_b = UrnVault(state_b / "vault", policy=store_b.policy)
+        bus_a = UriBus(store_a, node_id="node-a", tenant="prod", transport=net, signer=s_a, trust=trust_a, register_builtins=False)
+        bus_b = UriBus(store_b, node_id="node-b", tenant="prod", transport=net, signer=s_b, trust=trust_b, vault=vault_b, register_builtins=True)
+        try:
+            res = bus_a.call(
+                "proc://uribus/sandbox/last-check",
+                {"service": "shs"},
+                actor="node-a",
+                roles=("assistant",),
+                idempotency_key="pilot-1",
+            )
+            assert res["ok"] is True
+            assert res["replayed"] is False
+            assert res["node"] == "node-b"
+            assert res["plan_event_id"].startswith("uribus-plan-")
+            assert res["log_event_id"] == f"uribus-log-{res['plan_event_id'].removeprefix('uribus-plan-')}"
+            assert res["result"]["found"] is True
+            assert res["result"]["event_id"] == "shs-check-live-1"
+            assert res["result"]["repository"] == "heyasa/willman"
+
+            raw, meta = vault_b.get(res["result_urn"], _ctx("node-a"))
+            assert meta["digest"] == res["result_digest"]
+            assert json.loads(raw.decode("utf-8"))["event_id"] == "shs-check-live-1"
+
+            # Foreign principal is denied access to the owner's UrnVault result blob.
+            with pytest.raises(AccessDeniedError):
+                vault_b.get(res["result_urn"], _ctx("foreign-intruder", roles=frozenset({"viewer"})))
+
+            # Unauthorized role is refused before executing handler.
+            with pytest.raises(UriBusAuthError):
+                bus_b.call("proc://uribus/sandbox/last-check", {"service": "shs"}, actor="guest-1", roles=("guest",))
+
+            # Idempotent replay returns original receipt without creating a second PLAN/LOG execution.
+            before_count = store_b.conn.execute("SELECT COUNT(*) FROM events WHERE source = 'uribus'").fetchone()[0]
+            replay = bus_a.call(
+                "proc://uribus/sandbox/last-check",
+                {"service": "shs"},
+                actor="node-a",
+                roles=("assistant",),
+                idempotency_key="pilot-1",
+            )
+            after_count = store_b.conn.execute("SELECT COUNT(*) FROM events WHERE source = 'uribus'").fetchone()[0]
+            assert replay["replayed"] is True
+            assert replay["plan_event_id"] == res["plan_event_id"]
+            assert after_count == before_count
+        finally:
+            bus_a.close()
+            bus_b.close()
+
+
+def test_concurrent_idempotency_executes_once_and_restricted_vault_redacts_metadata(tmp_path: Path) -> None:
+    calls = 0
+    calls_lock = threading.Lock()
+    with closing(UrtLogStore(tmp_path / "conc")) as store:
+        vault = UrnVault(tmp_path / "conc" / "vault", policy=store.policy)
+        bus = UriBus(store, node_id="local-conc", vault=vault, register_builtins=False)
+
+        def run_op(args: dict, env) -> dict:
+            nonlocal calls
+            time.sleep(0.02)
+            with calls_lock:
+                calls += 1
+                seq = calls
+            return {"seq": seq, "confidential_note": "private-payload-value", "arg": args.get("x")}
+
+        bus.register_handler("proc://test/op/secret", run_op, allowed_roles=("assistant",), sensitivity="restricted", placement_mode="local-only")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [
+                pool.submit(
+                    bus.call,
+                    "proc://test/op/secret",
+                    {"x": 42},
+                    actor="heyasa",
+                    roles=("assistant",),
+                    idempotency_key="race-1",
+                )
+                for _ in range(8)
+            ]
+            results = [f.result() for f in futs]
+
+        assert calls == 1
+        assert sum(1 for r in results if not r["replayed"]) == 1
+        assert sum(1 for r in results if r["replayed"]) == 7
+        first = next(r for r in results if not r["replayed"])
+        raw, meta = vault.get(first["result_urn"], _ctx("heyasa"))
+        assert meta["digest"] == first["result_digest"]
+        assert json.loads(raw.decode("utf-8"))["confidential_note"] == "private-payload-value"
+        with pytest.raises(AccessDeniedError):
+            vault.get(first["result_urn"], _ctx("other-user", roles=frozenset({"assistant"})))
+
+        log_row = store.get_record(first["log_event_id"])
+        assert log_row is not None
+        stored_result = log_row.metadata["receipt"]["result"]
+        assert stored_result["redacted"] is True
+        assert stored_result["vault_urn"] == first["result_urn"]
+        assert "private-payload-value" not in json.dumps(log_row.to_dict())
+
+        with pytest.raises(UriBusConflictError, match="IDEMPOTENCY_CONFLICT"):
+            bus.call("proc://test/op/secret", {"x": 99}, actor="heyasa", roles=("assistant",), idempotency_key="race-1")
+
+
+def test_recovery_reconciles_source_state_and_enforces_current_caller_grant(tmp_path: Path) -> None:
+    exec_calls: list[str] = []
+    with closing(UrtLogStore(tmp_path / "rec")) as store:
+        bus = UriBus(store, node_id="rec-node", tenant="demo", register_builtins=False)
+        bus.register_handler("proc://demo/tx/apply", lambda args, env: {"tx": args["id"]}, allowed_roles=("ops",))
+        planned = bus.call("proc://demo/tx/apply", {"id": "tx-1"}, actor="alice", roles=("ops",), plan_only=True)
+
+        # Foreign unprivileged caller cannot reconcile/re-execute Alice's unsettled plan.
+        denied = bus.recover_unsettled_plans(_ctx("mallory", roles=frozenset({"viewer"})), tenant="demo", reexecute=True)
+        assert denied["recovered_count"] == 0
+
+        # Restarted bus with read-only reconcile_fn settles from source without re-executing handler.
+        bus2 = UriBus(store, node_id="rec-node-2", tenant="demo", register_builtins=False)
+        bus2.register_handler(
+            "proc://demo/tx/apply",
+            lambda args, env: exec_calls.append(args["id"]) or {"tx": args["id"]},
+            allowed_roles=("ops",),
+            reconcile_fn=lambda args, env: (True, {"tx": args["id"], "source_state": "already_committed"}),
+        )
+        # Same owner without ops role still cannot bypass handler role gate on current caller context.
+        no_role = bus2.recover_unsettled_plans(_ctx("alice", roles=frozenset({"assistant"})), tenant="demo", reexecute=True)
+        assert no_role["recovered_count"] == 0
+        assert no_role["skipped_unauthorized"] == [planned["plan_event_id"]]
+        assert exec_calls == []
+
+        settled = bus2.recover_unsettled_plans(_ctx("alice", roles=frozenset({"ops"})), tenant="demo", reexecute=True)
+        assert settled["recovered_count"] == 1
+        assert settled["recovered"][0]["reconciled_from_source"] is True
+        assert settled["recovered"][0]["result"]["source_state"] == "already_committed"
+        assert exec_calls == []
+
+
+def test_plan_to_log_metrics_and_rest_mcp_cli_pilot(tmp_path: Path) -> None:
+    state_dir = tmp_path / "surfaces"
+    with (
+        closing(UrtLogStore(state_dir)) as store,
+        closing(UnifiedRegistry(state_dir, policy=store.policy)) as reg,
+    ):
+        _seed_sandbox_check(store, event_id="shs-surface-1")
+        vault = UrnVault(state_dir / "vault", policy=store.policy)
+        facade = UrtServiceFacade(store, vault, reg)
+        facade.uribus.register_handler("proc://test/fail", lambda args, env: (_ for _ in ()).throw(RuntimeError("boom")))
+        srv = build_rest_server(facade, host="127.0.0.1", port=0, default_ctx=_ctx("heyasa"))
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            client = HttpLoopbackUriTransport(f"http://127.0.0.1:{port}", principal="heyasa", roles=("assistant",))
+            st = client.status()
+            assert {"proc://uribus/sandbox/last-check", "proc://uribus/metrics/plan-to-log"} <= set(st["handlers"])
+
+            sandbox_rest = client.call("proc://uribus/sandbox/last-check", {"service": "shs"}, idempotency_key="rest-sbx-1")
+            assert sandbox_rest["ok"] is True
+            assert sandbox_rest["result"]["event_id"] == "shs-surface-1"
+            assert sandbox_rest["result_digest"].startswith("ni:///sha-256;")
+            assert hashlib.sha256(vault.get(sandbox_rest["result_urn"], _ctx("heyasa"))[0]).hexdigest()
+
+            pending = client.call("proc://uribus/system/ping", {"p": 1}, plan_only=True)
+            assert pending["status"] == "planned"
+            failed = client.call("proc://test/fail", {})
+            assert failed["ok"] is False
+
+            metrics_rest = client.call("proc://uribus/metrics/plan-to-log", {"window_seconds": 3600})
+            m = metrics_rest["result"]
+            assert m["schema"] == "uritime.uribus.plan-to-log-metrics/v1"
+            assert m["plans_total"] >= 3
+            assert m["settled_succeeded"] >= 1
+            assert m["settled_failed"] == 1
+            assert m["unsettled_pending"] == 1
+            assert pending["plan_event_id"] in m["unsettled_plan_ids"]
+            assert m["blocker_counts"].get("EXECUTION_ERROR", 0) == 1
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        mcp = UrtMcpServer(facade, _ctx("heyasa"))
+        mcp_resp = mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "uribus_call", "arguments": {"uri": "proc://uribus/sandbox/last-check", "arguments": {"service": "shs"}}},
+            }
+        )
+        assert mcp_resp["result"]["structuredContent"]["result"]["event_id"] == "shs-surface-1"
+
+    with pytest.raises(UriBusAuthError):
+        cli_main(["--state", str(state_dir), "uribus", "call", "--uri", "proc://uribus/sandbox/last-check", "--args-json", '{"service":"shs"}'])
+    assert cli_main(["--state", str(state_dir), "--role", "assistant", "uribus", "call", "--uri", "proc://uribus/sandbox/last-check", "--args-json", '{"service":"shs"}']) == 0
+    assert cli_main(["--state", str(state_dir), "--role", "assistant", "uribus", "call", "--uri", "proc://uribus/metrics/plan-to-log"]) == 0

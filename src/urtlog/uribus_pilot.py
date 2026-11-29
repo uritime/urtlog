@@ -1,0 +1,255 @@
+"""UriBus pilot handlers: read-only sandbox last-check query and PLAN->LOG telemetry metrics."""
+from __future__ import annotations
+
+from collections import Counter
+from datetime import datetime, timezone
+from math import ceil
+from typing import Any
+
+from .dsl import DataRef
+from .security_acl import AccessContext
+from .store import UrtLogStore
+
+_SANDBOX_SERVICES = ("shs", "twinpilot", "sandbox")
+_TERMINAL_STATUSES = frozenset({"succeeded", "failed", "canceled"})
+
+
+def _now_us() -> int:
+    return int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+
+
+def _matches_sandbox_event(row: dict[str, Any], *, service: str | None) -> bool:
+    uri = row.get("uri") or {}
+    uri_svc = str(uri.get("service") or "").lower()
+    src = str(row.get("source") or "").lower()
+    if service:
+        target = service.strip().lower()
+        return uri_svc == target or target in src
+    return uri_svc in _SANDBOX_SERVICES or "shs" in src or "twinpilot" in src or "sandbox" in src
+
+
+def _event_sort_key(row: dict[str, Any]) -> tuple[int, int]:
+    status = str(row.get("status") or "").lower()
+    kind = str(row.get("kind") or "").lower()
+    is_terminal = 1 if (kind == "log" and status in _TERMINAL_STATUSES) else 0
+    at_us = int((row.get("urt") or {}).get("at_us") or 0)
+    return (is_terminal, at_us)
+
+
+def query_last_sandbox_check(
+    store: UrtLogStore,
+    ctx: AccessContext,
+    *,
+    service: str | None = None,
+    repository: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Read the newest ACL-visible SHS/TwinPilot/sandbox check event from UrtLogStore."""
+    bounded = max(1, min(int(limit), 500))
+    candidates: list[dict[str, Any]] = []
+    services = (service.strip().lower(),) if service and service.strip() else _SANDBOX_SERVICES
+    for svc in services:
+        candidates.extend(
+            store.query(ctx, kind="log", uri_service=svc, repository=repository, limit=bounded, order_asc=False)
+        )
+    filtered = [row for row in candidates if _matches_sandbox_event(row, service=service)]
+    if not filtered:
+        fallback = store.query(ctx, repository=repository, limit=min(500, bounded * 4), order_asc=False)
+        filtered = [row for row in fallback if _matches_sandbox_event(row, service=service)]
+
+    if not filtered:
+        return {
+            "schema": "uritime.uribus.sandbox-last-check/v1",
+            "found": False,
+            "service": service,
+            "repository": repository,
+            "check": None,
+        }
+
+    # Prefer newest terminal log event first, then fall back to newest matching event.
+    latest = max(filtered, key=lambda row: (_event_sort_key(row)[0], _event_sort_key(row)[1]))
+    uri = latest.get("uri") or {}
+    urt = latest.get("urt") or {}
+    outputs = latest.get("outputs") or []
+    return {
+        "schema": "uritime.uribus.sandbox-last-check/v1",
+        "found": True,
+        "event_id": latest.get("event_id"),
+        "kind": latest.get("kind"),
+        "status": latest.get("status"),
+        "stage": latest.get("stage"),
+        "source": latest.get("source"),
+        "uri": uri.get("raw"),
+        "service": uri.get("service"),
+        "repository": latest.get("repository"),
+        "actor": latest.get("actor"),
+        "at_us": urt.get("at_us"),
+        "causation_id": latest.get("causation_id"),
+        "run_id": latest.get("run_id"),
+        "summary": latest.get("summary"),
+        "outputs": [
+            {k: out.get(k) for k in ("urn", "role", "digest", "sensitivity") if out.get(k) is not None}
+            for out in outputs
+            if isinstance(out, dict)
+        ],
+    }
+
+
+def compute_plan_to_log_metrics(
+    store: UrtLogStore,
+    ctx: AccessContext,
+    *,
+    window_seconds: int = 86400,
+    tenant: str | None = None,
+    source: str | None = "uribus",
+    exclude_plan_id: str | None = None,
+    limit: int = 1000,
+) -> dict[str, Any]:
+    """Compute ACL-filtered PLAN->LOG conversion, latency percentiles, blockers, and pending plans."""
+    since_us = _now_us() - max(1, int(window_seconds)) * 1_000_000
+    bounded = max(1, min(int(limit), 5000))
+    plans = store.query(ctx, kind="intent", source=source or None, since_us=since_us, limit=bounded, order_asc=True)
+    settled = store.settled_plan_statuses()
+    logs_by_causation: dict[str, dict[str, Any]] = {}
+    for log_row in store.query(ctx, kind="log", source=source or None, since_us=since_us, limit=bounded, order_asc=False):
+        cid = str(log_row.get("causation_id") or "")
+        if cid and cid not in logs_by_causation and str(log_row.get("status") or "").lower() in _TERMINAL_STATUSES:
+            logs_by_causation[cid] = log_row
+
+    counts: Counter[str] = Counter()
+    blocker_counts: Counter[str] = Counter()
+    latencies_ms: list[float] = []
+    unsettled_plan_ids: list[str] = []
+    plans_total = 0
+
+    for row in plans:
+        pid = str(row["event_id"])
+        if exclude_plan_id and pid == exclude_plan_id:
+            continue
+        meta = row.get("metadata") or {}
+        if tenant and str(meta.get("tenant") or "default") != tenant:
+            continue
+        plans_total += 1
+        status = settled.get(pid)
+        log_row = logs_by_causation.get(pid)
+        if status is None and log_row is not None:
+            status = str(log_row.get("status") or "").lower()
+        if status in _TERMINAL_STATUSES:
+            counts[status] += 1
+            plan_us = int((row.get("urt") or {}).get("at_us") or 0)
+            log_us = int(((log_row or {}).get("urt") or {}).get("at_us") or 0)
+            if plan_us > 0 and log_us >= plan_us:
+                latencies_ms.append((log_us - plan_us) / 1000.0)
+            if status == "failed" and log_row is not None:
+                err = ((log_row.get("metadata") or {}).get("receipt") or {}).get("error") or {}
+                code = str(err.get("code") or log_row.get("summary") or "failed")
+                blocker_counts[code] += 1
+        else:
+            counts["pending"] += 1
+            if len(unsettled_plan_ids) < 50:
+                unsettled_plan_ids.append(pid)
+
+    settled_total = counts["succeeded"] + counts["failed"] + counts["canceled"]
+    latencies_ms.sort()
+    median_ms = round(latencies_ms[len(latencies_ms) // 2], 3) if latencies_ms else None
+    p95_idx = max(0, ceil(0.95 * len(latencies_ms)) - 1) if latencies_ms else 0
+    p95_ms = round(latencies_ms[p95_idx], 3) if latencies_ms else None
+    return {
+        "schema": "uritime.uribus.plan-to-log-metrics/v1",
+        "window_seconds": int(window_seconds),
+        "tenant": tenant,
+        "source": source or None,
+        "plans_total": plans_total,
+        "settled_total": settled_total,
+        "settled_succeeded": counts["succeeded"],
+        "settled_failed": counts["failed"],
+        "settled_canceled": counts["canceled"],
+        "unsettled_pending": counts["pending"],
+        "conversion_rate": round(settled_total / plans_total, 4) if plans_total else 0.0,
+        "success_rate": round(counts["succeeded"] / plans_total, 4) if plans_total else 0.0,
+        "median_plan_to_log_ms": median_ms,
+        "p95_plan_to_log_ms": p95_ms,
+        "blocker_counts": dict(blocker_counts),
+        "unsettled_plan_ids": unsettled_plan_ids,
+    }
+
+
+def store_uribus_result_in_vault(
+    vault: Any,
+    *,
+    tenant: str,
+    plan_id: str,
+    sensitivity: str,
+    actor: str,
+    receipt: dict[str, Any],
+    result: Any,
+    force_vault: bool = False,
+) -> tuple[DataRef | None, dict[str, Any]]:
+    """Persist sensitive or vault-backed UriBus results in UrnVault and redact inline restricted payloads."""
+    if vault is None or (sensitivity not in {"restricted", "secret"} and not force_vault):
+        return None, receipt
+    result_urn = f"urn:uribus:{tenant}:result:{plan_id}"
+    payload = result if isinstance(result, (dict, bytes, str)) else {"value": result}
+    ref = vault.put(
+        result_urn,
+        payload,
+        sensitivity=sensitivity,
+        owner_principal=actor,
+        commissioned_by=actor,
+        allowed_principals=frozenset({actor}),
+    )
+    receipt["result_urn"], receipt["result_digest"] = result_urn, ref.digest
+    stored = (
+        {**receipt, "result": {"vault_urn": result_urn, "digest": ref.digest, "redacted": True}}
+        if sensitivity in {"restricted", "secret"}
+        else receipt
+    )
+    return DataRef(urn=result_urn, role="result", digest=ref.digest, sensitivity=sensitivity), stored
+
+
+def recovery_grant_allowed(
+    ctx: AccessContext,
+    *,
+    owner_principal: str | None,
+    handler_roles: frozenset[str] | None,
+) -> bool:
+    """Verify current caller identity and roles before reconciling or re-executing an unsettled plan."""
+    caller_roles = set(ctx.roles)
+    owner_ok = ctx.principal == owner_principal or bool({"system", "ops"} & caller_roles)
+    role_ok = handler_roles is None or "*" in handler_roles or "system" in caller_roles or bool(handler_roles & caller_roles)
+    return owner_ok and role_ok
+
+
+def register_uribus_pilot_handlers(bus: Any) -> None:
+    """Register the read-only sandbox last-check pilot and PLAN->LOG telemetry handlers on a UriBus."""
+
+    def _caller_ctx(actor: str) -> AccessContext:
+        return AccessContext(principal=actor, roles=frozenset({"assistant"}), groups=frozenset(), max_sensitivity="internal")
+
+    bus.register_handler(
+        "proc://uribus/sandbox/last-check",
+        lambda args, env: query_last_sandbox_check(
+            bus.store,
+            _caller_ctx(env.actor),
+            service=args.get("service"),
+            repository=args.get("repository"),
+            limit=int(args.get("limit", 50)),
+        ),
+        allowed_roles=("assistant", "ops", "admin", "node", "system"),
+        sensitivity="internal",
+        store_result_in_vault=True,
+    )
+    bus.register_handler(
+        "proc://uribus/metrics/plan-to-log",
+        lambda args, env: compute_plan_to_log_metrics(
+            bus.store,
+            _caller_ctx(env.actor),
+            window_seconds=int(args.get("window_seconds", 86400)),
+            tenant=args.get("tenant"),
+            source=args.get("source", "uribus"),
+            exclude_plan_id=env.causation_id,
+            limit=int(args.get("limit", 1000)),
+        ),
+        allowed_roles=("assistant", "ops", "admin", "node", "system"),
+        sensitivity="internal",
+    )

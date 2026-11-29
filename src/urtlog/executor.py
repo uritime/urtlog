@@ -428,7 +428,7 @@ class UrtExecutor:
             decoded_inputs: dict[str, Any] = {}
             resolved_in_refs: list[DataRef] = []
             missing_urns: list[str] = []
-            denied_urn: str | None = None
+            input_failure: tuple[str, str, str] | None = None
             for ref in plan.inputs:
                 try:
                     raw_bytes, meta = self.vault.get(ref.urn, ctx, run_id=run_id, at_us=now_us)
@@ -436,7 +436,16 @@ class UrtExecutor:
                     missing_urns.append(ref.urn)
                     continue
                 except AccessDeniedError:
-                    denied_urn = ref.urn
+                    input_failure = (
+                        "access_denied_urn_in", ref.urn,
+                        f"access_denied: caller cannot dereference input URN '{ref.urn}'",
+                    )
+                    break
+                if ref.digest is not None and ref.digest != meta["digest"]:
+                    input_failure = (
+                        "input_digest_mismatch", ref.urn,
+                        f"verified input URN '{ref.urn}' differs from the digest declared in the plan",
+                    )
                     break
                 raw_inputs[ref.urn] = raw_bytes
                 try:
@@ -453,7 +462,8 @@ class UrtExecutor:
                     )
                 )
 
-            if denied_urn is not None:
+            if input_failure is not None:
+                reason, urn, summary = input_failure
                 log_rec = self._emit_log(
                     plan,
                     ctx,
@@ -462,11 +472,11 @@ class UrtExecutor:
                     status="failed",
                     start_us=now_us,
                     log_type="security",
-                    summary=f"access_denied: caller cannot dereference input URN '{denied_urn}'",
-                    metadata={"reason": "access_denied_urn_in", "urn": denied_urn},
+                    summary=summary,
+                    metadata={"reason": reason, "urn": urn},
                 )
                 settled[plan_id] = "failed"
-                failed.append({"plan_id": plan_id, "log_id": log_rec.event_id, "reason": "access_denied_urn_in"})
+                failed.append({"plan_id": plan_id, "log_id": log_rec.event_id, "reason": reason})
                 continue
 
             if missing_urns:

@@ -1,0 +1,28 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-068",
+  "summary": "Read OQLLM endpoints and D1 model from the environment",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-068/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/benchmark.py",
+    "src/urtlog/cli.py",
+    "src/urtlog/decision.py",
+    "src/urtlog/standards.py",
+    "tests/test_standards.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

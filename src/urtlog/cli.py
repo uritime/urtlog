@@ -274,7 +274,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_dec = sub.add_parser("decide-d1", help="Invoke local Liquid AI D1 (d1:3b/d1-ultra) over live URTLog + Registry")
     p_dec.add_argument("goal")
-    p_dec.add_argument("--model", default="d1:3b")
+    p_dec.add_argument("--model", help="Decision model (default: URTLOG_D1_MODEL or d1:3b)")
     p_dec.add_argument("--transport", default="oqllm", choices=("oqllm", "ollama-systemone"))
     p_dec.add_argument("--base-url")
     p_dec.add_argument("--repo")
@@ -287,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
     p_std.add_argument("--repo", required=True, type=Path, help="Repository checkout to advise")
     p_std.add_argument("--wellman", default="wellman", help="Installed Wellmanifest runtime executable")
     p_std.add_argument("--no-d1", action="store_true", help="Record rule decisions only")
-    p_std.add_argument("--d1-url", default="http://127.0.0.1:11437", help="Loopback oqllm origin for /v1/decide")
+    p_std.add_argument("--d1-url", help="Loopback oqllm origin for /v1/decide (default: URTLOG_OQLLM_URL)")
     p_std.add_argument("--d1-timeout", type=float, default=120.0, help="Seconds per D1 review (max 300)")
 
     p_rest = sub.add_parser("serve-rest", help="Serve loopback REST API (/v1/poa/registry, /v1/logic-tree, /v1/decide)")

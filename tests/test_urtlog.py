@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -692,6 +693,45 @@ def test_executor_fail_closed_security_effects_misfire_and_waiting_inputs(tmp_pa
         vault.put("urn:uritime:missing:later", {"arrived": True}, owner_principal="heyasa")
         report2 = executor.run_due(HEYASA, now_us=parse_utc_us("2026-11-20T18:06:00Z"))
         assert [e["plan_id"] for e in report2["executed"]] == [p_wait.event_id]
+
+
+@pytest.mark.parametrize(
+    ("pinned", "changed", "expected"),
+    [(True, False, b"original"), (True, True, None), (False, True, b"updated")],
+)
+def test_executor_binds_input_to_digest_in_plan(tmp_path: Path, pinned: bool, changed: bool, expected: bytes | None) -> None:
+    uri = "proc://demo/op/read"
+    urn = "urn:uritime:input:for-plan"
+    calls = []
+    catalog = PolyglotUriCatalog()
+
+    def read_input(_ctx, inputs):
+        calls.append(inputs[urn])
+        return {"read": True}
+
+    catalog.register_python(uri, read_input, effects=("read",))
+    plan = parse_dsl_line(
+        f"PLAN URT(at=2026-11-20T18:00:00Z) URI({uri}) URN_IN({urn}) URN_OUT(none) STATUS(planned)",
+        owner_principal=HEYASA.principal,
+    )
+    with UrtClient(tmp_path, source="test") as client:
+        stored = client.vault.put(urn, b"original", owner_principal=HEYASA.principal)
+        if pinned:
+            plan = replace(plan, inputs=(replace(plan.inputs[0], digest=stored.digest),))
+        client.store.append(plan)
+        if changed:
+            client.vault.put(urn, b"updated", owner_principal=HEYASA.principal)
+
+        executor = UrtExecutor(client.store, client.vault, catalog)
+        report = executor.run_due(HEYASA, now_us=parse_utc_us("2026-11-20T18:05:00Z"))
+
+        if expected is None:
+            assert calls == []
+            assert [failure["reason"] for failure in report["failed"]] == ["input_digest_mismatch"]
+            assert client.store.settled_plan_statuses()[plan.event_id] == "failed"
+        else:
+            assert calls == [expected]
+            assert [row["plan_id"] for row in report["executed"]] == [plan.event_id]
 
 
 def test_v2_prefix_trees_in_flight_logs_custody_and_group_access_audit(tmp_path: Path) -> None:

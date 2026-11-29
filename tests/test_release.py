@@ -1,11 +1,13 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+from pathlib import Path
+import shutil
 import subprocess
 
 import pytest
 
-from urtlog.release import stage_release
+from urtlog.release import main, stage_release
 
 
 def _git(repository, *args):
@@ -109,3 +111,38 @@ def test_concurrent_staging_serves_one_complete_release(source, tmp_path):
         attempts = [executor.submit(stage_release, repository, revision, target) for _ in range(2)]
     assert {attempt.result()["state"] for attempt in attempts} == {"staged", "verified"}
     assert stage_release(repository, revision, target)["state"] == "verified"
+
+
+def test_canary_imports_staged_source_and_returns_terminal_readback(source, tmp_path, capsys):
+    repository, _ = source
+    shutil.copytree(
+        Path(__file__).resolve().parents[1] / "src" / "urtlog", repository / "src" / "urtlog",
+        dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    revision = _commit(repository)
+    _git(repository, "update-ref", "refs/remotes/origin/main", revision)
+    target = tmp_path / "release"
+    args = ["--repository", str(repository), "--revision", revision, "--destination", str(target), "--smoke"]
+
+    assert main(args) == 0
+    staged = json.loads(capsys.readouterr().out)
+    assert staged["state"] == "staged"
+    assert staged["smoke"] == {
+        "revision": revision, "version": "0.4.0", "health": 200, "event_id": staged["smoke"]["event_id"],
+    }
+    assert staged["smoke"]["event_id"].endswith("-done")
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "verified"
+    assert not list(tmp_path.glob(".urtlog-smoke-*"))
+
+
+def test_canary_fails_if_staged_package_cannot_start(source, tmp_path, capsys):
+    repository, revision = source
+    target = tmp_path / "release"
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--repository", str(repository), "--revision", revision, "--destination", str(target), "--smoke"])
+
+    assert exc.value.code == 1
+    assert capsys.readouterr().out == ""
+    assert not list(tmp_path.glob(".urtlog-smoke-*"))

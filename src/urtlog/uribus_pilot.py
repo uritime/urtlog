@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timezone
+import json
 from math import ceil
 from typing import Any
 
-from .dsl import DataRef
+from .dsl import DataRef, UrtEventRecord
 from .security_acl import AccessContext
 from .store import UrtLogStore
 
@@ -19,6 +20,8 @@ def _now_us() -> int:
 
 
 def _matches_sandbox_event(row: dict[str, Any], *, service: str | None) -> bool:
+    if "uri" in row.get("redacted_fields", ()):
+        return False
     uri = row.get("uri") or {}
     uri_svc = str(uri.get("service") or "").lower()
     src = str(row.get("source") or "").lower()
@@ -36,26 +39,62 @@ def _event_sort_key(row: dict[str, Any]) -> tuple[int, int]:
     return (is_terminal, at_us)
 
 
+def _latest_shs_repo_test(
+    store: UrtLogStore, ctx: AccessContext, repository: str, suite: str | None
+) -> dict[str, Any] | None:
+    # Native router receipts may keep the repository solely in the test input.
+    # Filter before ordering so unrelated suites cannot exhaust the caller's limit.
+    sql = """
+        SELECT record_json FROM events
+        WHERE kind = 'log' AND status IN ('succeeded', 'failed', 'canceled')
+          AND uri_raw = source AND source IN (
+              'proc://shs/router/repo_test_completed', 'proc://shs/router/repo_test_failed'
+          )
+          AND coalesce(repository, json_extract(record_json, '$.metadata.out.input.repository')) = ?
+    """
+    params = [repository]
+    if suite is not None:
+        sql += " AND json_extract(record_json, '$.metadata.out.input.suite') = ?"
+        params.append(suite)
+
+    for row in store.conn.execute(sql + " ORDER BY at_us DESC, seq DESC", params):
+        record = UrtEventRecord.from_dict(json.loads(row["record_json"]))
+        visible = store.policy.project_record(record, ctx)
+        if visible is not None and "uri" not in visible.get("redacted_fields", ()):
+            return {**visible, "repository": repository}
+    return None
+
+
 def query_last_sandbox_check(
     store: UrtLogStore,
     ctx: AccessContext,
     *,
     service: str | None = None,
     repository: str | None = None,
+    suite: str | None = None,
     limit: int = 50,
 ) -> dict[str, Any]:
     """Read the newest ACL-visible SHS/TwinPilot/sandbox check event from UrtLogStore."""
     bounded = max(1, min(int(limit), 500))
-    candidates: list[dict[str, Any]] = []
     services = (service.strip().lower(),) if service and service.strip() else _SANDBOX_SERVICES
-    for svc in services:
-        candidates.extend(
-            store.query(ctx, kind="log", uri_service=svc, repository=repository, limit=bounded, order_asc=False)
-        )
-    filtered = [row for row in candidates if _matches_sandbox_event(row, service=service)]
-    if not filtered:
-        fallback = store.query(ctx, repository=repository, limit=min(500, bounded * 4), order_asc=False)
-        filtered = [row for row in fallback if _matches_sandbox_event(row, service=service)]
+    filtered: list[dict[str, Any]] = []
+    if suite is not None:
+        if not isinstance(suite, str) or not suite.strip() or not repository or "shs" not in services:
+            raise ValueError("suite requires a repository, a non-empty suite name and SHS")
+    else:
+        candidates = [
+            row for svc in services
+            for row in store.query(ctx, kind="log", uri_service=svc, repository=repository, limit=bounded, order_asc=False)
+        ]
+        filtered = [row for row in candidates if _matches_sandbox_event(row, service=service)]
+        if not filtered:
+            fallback = store.query(ctx, repository=repository, limit=min(500, bounded * 4), order_asc=False)
+            filtered = [row for row in fallback if _matches_sandbox_event(row, service=service)]
+
+    if repository and "shs" in services:
+        native = _latest_shs_repo_test(store, ctx, repository, suite)
+        if native is not None:
+            filtered.insert(0, native)
 
     if not filtered:
         return {
@@ -63,11 +102,12 @@ def query_last_sandbox_check(
             "found": False,
             "service": service,
             "repository": repository,
+            **({"suite": suite} if suite is not None else {}),
             "check": None,
         }
 
     # Prefer newest terminal log event first, then fall back to newest matching event.
-    latest = max(filtered, key=lambda row: (_event_sort_key(row)[0], _event_sort_key(row)[1]))
+    latest = max(filtered, key=_event_sort_key)
     uri = latest.get("uri") or {}
     urt = latest.get("urt") or {}
     outputs = latest.get("outputs") or []
@@ -82,6 +122,7 @@ def query_last_sandbox_check(
         "uri": uri.get("raw"),
         "service": uri.get("service"),
         "repository": latest.get("repository"),
+        **({"suite": suite} if suite is not None else {}),
         "actor": latest.get("actor"),
         "at_us": urt.get("at_us"),
         "causation_id": latest.get("causation_id"),
@@ -233,6 +274,7 @@ def register_uribus_pilot_handlers(bus: Any) -> None:
             _caller_ctx(env.actor),
             service=args.get("service"),
             repository=args.get("repository"),
+            suite=args.get("suite"),
             limit=int(args.get("limit", 50)),
         ),
         allowed_roles=("assistant", "ops", "admin", "node", "system"),

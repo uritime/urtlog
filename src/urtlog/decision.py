@@ -15,6 +15,7 @@ import hashlib
 import ipaddress
 import json
 import math
+import os
 import time
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
@@ -28,6 +29,21 @@ from .security import AccessContext
 from .store import UrtLogStore
 
 DECISION_MODELS = frozenset({"d1:3b", "d1-ultra"})
+
+
+def d1_model() -> str:
+    """Default local decision model; override with URTLOG_D1_MODEL (must stay in DECISION_MODELS)."""
+    return os.getenv("URTLOG_D1_MODEL", "d1:3b")
+
+
+def oqllm_origin() -> str:
+    """Loopback oqllm origin for /v1/decide; override with URTLOG_OQLLM_URL."""
+    return os.getenv("URTLOG_OQLLM_URL", "http://127.0.0.1:11437")
+
+
+def ollama_origin() -> str:
+    """Loopback Ollama origin for /v1/systemone; override with URTLOG_OLLAMA_URL."""
+    return os.getenv("URTLOG_OLLAMA_URL", "http://127.0.0.1:11434")
 ABSTENTION_OPTIONS: dict[str, str] = {
     "NO_MATCH": "None of the registered operations match the current goal or evidence.",
     "CLARIFY": "Critical input or ownership evidence is missing; ask or inspect before acting.",
@@ -101,11 +117,12 @@ class UrtDecisionAdvisor:
         catalog: PolyglotUriCatalog | None = None,
         allowed_effects: frozenset[str] = frozenset({"pure", "read"}),
         include_mutating_proposals: bool = False,
-        model: str = "d1:3b",
-        transport: str = "oqllm",  # "oqllm" (127.0.0.1:11437/v1/decide) | "ollama-systemone" (127.0.0.1:11434/v1/systemone)
+        model: str | None = None,
+        transport: str = "oqllm",  # "oqllm" (/v1/decide) | "ollama-systemone" (/v1/systemone)
         base_url: str | None = None,
         post_json: Callable[[str, str, dict[str, Any], float], dict[str, Any]] = _post_loopback_json,
     ) -> None:
+        model = model or d1_model()
         if model not in DECISION_MODELS:
             raise ValueError(f"unsupported local decision model '{model}'; allowed: {sorted(DECISION_MODELS)}")
         if transport not in {"oqllm", "ollama-systemone"}:
@@ -117,7 +134,7 @@ class UrtDecisionAdvisor:
         self.include_mutating_proposals = bool(include_mutating_proposals)
         self.model = model
         self.transport = transport
-        default_url = "http://127.0.0.1:11437" if transport == "oqllm" else "http://127.0.0.1:11434"
+        default_url = oqllm_origin() if transport == "oqllm" else ollama_origin()
         self.origin = _validate_loopback_origin(base_url or default_url)
         self._post_json = post_json
 

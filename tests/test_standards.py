@@ -115,3 +115,18 @@ def test_decide_standards_reviews_only_undecided_items(tmp_path):
     assert report["recorded"] == 2 and report["registered_operations"] == 2
     assert list(report["d1_reviews"]) == ["ticket-002--data"] and len(seen) == 1
     assert report["execution_allowed"] is False
+
+
+def test_d1_endpoint_and_model_come_from_the_environment(monkeypatch):
+    from urtlog.decision import d1_model, oqllm_origin
+    assert (oqllm_origin(), d1_model()) == ("http://127.0.0.1:11437", "d1:3b")
+    monkeypatch.setenv("URTLOG_OQLLM_URL", "http://127.0.0.1:19999")
+    monkeypatch.setenv("URTLOG_D1_MODEL", "d1-ultra")
+    seen = {}
+
+    def post(origin, path, payload, timeout):
+        seen.update(origin=origin, model=payload["model"])
+        return {"answers": {"standards_review": "NO_MATCH"}, "probabilities": {"standards_review": {"NO_MATCH": 1.0}}}
+
+    standards.d1_review({"id": "a"}, post_json=post)
+    assert seen == {"origin": "http://127.0.0.1:19999", "model": "d1-ultra"}

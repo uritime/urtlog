@@ -6,6 +6,7 @@ from contextlib import closing
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import statistics
@@ -13,7 +14,7 @@ import tempfile
 import time
 from typing import Any
 
-from .decision import UrtDecisionAdvisor
+from .decision import UrtDecisionAdvisor, d1_model
 from .dsl import format_utc_us
 from .executor import PolyglotUriCatalog
 from .poa_catalog import validate_snapshot
@@ -209,8 +210,8 @@ def run_d1_registry_benchmark(
     *,
     cases: Sequence[BenchmarkCase] = BENCHMARK_CASES,
     processes: Sequence[FleetProcessSpec] = FLEET_BENCHMARK_PROCESSES,
-    base_url: str = "http://127.0.0.1:11439",
-    model: str = "d1:3b",
+    base_url: str | None = None,
+    model: str | None = None,
     transport: str = "oqllm",
     post_json: Callable[[str, str, dict[str, Any], float], dict[str, Any]] | None = None,
     timeout_seconds: float = 15.0,
@@ -218,6 +219,8 @@ def run_d1_registry_benchmark(
     state_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run an isolated end-to-end Liquid D1 + UnifiedRegistry URI selection benchmark."""
+    base_url = base_url or os.getenv("URTLOG_BENCH_GATEWAY_URL", "http://127.0.0.1:11439")
+    model = model or d1_model()
     ctx = AccessContext(principal="heyasa", roles=frozenset({"assistant"}), max_sensitivity="internal")
     temp_ctx = tempfile.TemporaryDirectory(prefix="urtlog-d1-bench-") if state_dir is None else None
     target_dir = Path(temp_ctx.name) if temp_ctx is not None else Path(state_dir)  # type: ignore[arg-type]

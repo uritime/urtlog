@@ -17,7 +17,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
-from .decision import ABSTENTION_OPTIONS, _post_loopback_json, _validate_loopback_origin, _validate_probabilities
+from .decision import (ABSTENTION_OPTIONS, _post_loopback_json, _validate_loopback_origin, _validate_probabilities,
+                       d1_model, oqllm_origin)
 from .dsl import Custody, DataRef, OperationUri, UrtEventRecord, UrtTime
 from .registry import RegistryEntry, UnifiedRegistry
 from .store import UrtLogStore
@@ -61,10 +62,11 @@ def run_wellman_advise(repo: Path, *, wellman: str = "wellman", runner: Runner =
     return advice
 
 
-def d1_review(action: dict[str, Any], *, origin: str = "http://127.0.0.1:11437", model: str = "d1:3b",
+def d1_review(action: dict[str, Any], *, origin: str | None = None, model: str | None = None,
               timeout: float = 120.0, post_json: Callable[..., dict[str, Any]] = _post_loopback_json) -> dict[str, Any]:
     """Ask local D1 to choose among the standard's review options; advisory, may abstain."""
     options = {**REVIEW_OPTIONS, **ABSTENTION_OPTIONS}
+    origin, model = origin or oqllm_origin(), model or d1_model()
     payload = {
         "model": model, "offline": True, "timeout": timeout,
         "state": {"subject": action.get("subject"), "standard": action.get("standard"), "rule": action.get("rule"),
@@ -145,7 +147,7 @@ def register_decision_operations(registry: UnifiedRegistry, advice: dict[str, An
 
 def decide_standards(store: UrtLogStore, state_dir: Path, repo: Path, *, use_d1: bool = True, wellman: str = "wellman",
                      runner: Runner = subprocess.run, post_json: Callable[..., dict[str, Any]] = _post_loopback_json,
-                     d1_origin: str = "http://127.0.0.1:11437", d1_timeout: float = 120.0,
+                     d1_origin: str | None = None, d1_timeout: float = 120.0,
                      now_us: int | None = None) -> dict[str, Any]:
     advice = run_wellman_advise(repo, wellman=wellman, runner=runner)
     reviews = {}

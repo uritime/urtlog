@@ -4,6 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
+from itertools import count
 import json
 from pathlib import Path
 import threading
@@ -72,6 +73,59 @@ def _seed_sandbox_check(store: UrtLogStore, *, status: str = "succeeded", event_
             custody=Custody(commissioned_by="heyasa", executed_by="shs:runner"),
         )
     )
+
+
+def test_scoped_native_shs_receipts_use_visible_terminal_test_input(tmp_path: Path) -> None:
+    from urtlog.uribus_pilot import query_last_sandbox_check
+
+    repository = "maskservice/domains"
+    suite = "tests/test_urtlog_bridge.py"
+    with closing(UrtLogStore(tmp_path)) as store:
+        sequence = count(1)
+
+        def append(action, repo, test_suite, *, canonical=None, sensitivity="internal"):
+            uri = f"proc://shs/router/{action}"
+            stamp = next(sequence)
+            event_id = f"receipt-{stamp}"
+            store.append(UrtEventRecord(
+                event_id=event_id, kind="log", source=uri, uri=OperationUri.parse(uri),
+                urt=UrtTime(at_us=stamp), repository=canonical, actor="shs",
+                status="failed" if action == "repo_test_failed" else "succeeded",
+                sensitivity=sensitivity, owner_principal="shs",
+                metadata={"out": {"input": {"repository": repo, "suite": test_suite}}},
+            ))
+            return event_id
+
+        append("repo_test_completed", repository, suite)
+        failed = append("repo_test_failed", repository, suite)
+        append("repo_test_completed", "elsewhere/repo", suite)
+        append("repo_test_completed", repository, suite, canonical="elsewhere/repo")
+        other_suite = append("repo_test_completed", repository, "tests/test_other.py")
+        append("repo_test_working", repository, suite)
+        append("repo_test_completed", repository, suite, sensitivity="secret")
+        ctx = AccessContext(principal="reader", roles=frozenset({"assistant"}), max_sensitivity="internal")
+        filters = dict(service="shs", repository=repository, limit=1)
+        latest = query_last_sandbox_check(store, ctx, **filters)
+        assert latest["found"] and latest["event_id"] == other_suite
+        result = query_last_sandbox_check(store, ctx, suite=suite, **filters)
+        assert result["found"] and result["event_id"] == failed and result["status"] == "failed"
+        assert result["repository"] == repository and result["suite"] == suite
+        assert not query_last_sandbox_check(store, ctx, suite="unknown", **filters)["found"]
+        with closing(UnifiedRegistry(tmp_path, policy=store.policy)) as registry:
+            facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault", policy=store.policy), registry)
+            request = {"uri": "proc://uribus/sandbox/last-check", "arguments": {**filters, "suite": suite},
+                       "idempotency_key": "native-receipt"}
+            try:
+                first = facade.uribus_call(ctx, request)
+                repeat = facade.uribus_call(ctx, request)
+                assert first["result"] == result and repeat["replayed"]
+                assert first["result_digest"] == repeat["result_digest"]
+                assert store.get_record(first["log_event_id"]).causation_id == first["plan_event_id"]
+            finally:
+                facade.uribus.close()
+        assert store.get_record(failed).repository is None
+        with pytest.raises(ValueError):
+            query_last_sandbox_check(store, ctx, suite=suite)
 
 
 def test_sandbox_last_check_pilot_over_signed_mesh_and_vault(tmp_path: Path) -> None:

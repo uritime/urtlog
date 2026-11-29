@@ -413,10 +413,15 @@ def record_operation_evaluation(
     ts_us = _now_us() if at_us is None else int(at_us)
     digest_payload = json.dumps(
         {
-            "evaluation": evaluation.to_dict(),
+            "subject_event_id": evaluation.subject_event_id,
+            "target_urn": evaluation.target_urn,
+            "repository": evaluation.repository,
+            "executor": evaluation.executor,
+            "outcome": evaluation.outcome,
+            "failure_class": evaluation.failure_class,
+            "failure_fingerprint": evaluation.failure_fingerprint,
             "owner_principal": owner_principal,
             "actor": actor,
-            "at_us": ts_us,
         },
         sort_keys=True,
         separators=(",", ":"),

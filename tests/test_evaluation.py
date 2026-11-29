@@ -646,3 +646,78 @@ def test_closed_and_merged_issue_targets_trip_circuit_breaker_as_policy_conflict
             assert verdict["allow_retry"] is False
             assert verdict["recommended_action"] == "escalate_owner"
             assert verdict["latest_failure_class"] == "policy_conflict"
+
+
+def test_record_operation_evaluation_is_idempotent_across_timestamp_and_duration_retries(tmp_path):
+    base_us = 1_795_950_000_000_000
+    target_urn = "urn:uritime:willman:semcod/fixos:issue-248"
+    with UrtLogStore(tmp_path / "urtlog") as store:
+        ctx = _ctx()
+        ev1 = build_operation_evaluation(
+            subject_event_id="ee296161-9065-4d1e-91df-94b5d74c5dd1",
+            target_urn=target_urn,
+            repository="semcod/fixos",
+            outcome="succeeded",
+            executor="willman",
+            duration_ms=19_350.0,
+            progress_delta=1,
+            state_clean=True,
+        )
+        ev2_retry = build_operation_evaluation(
+            subject_event_id="ee296161-9065-4d1e-91df-94b5d74c5dd1",
+            target_urn=target_urn,
+            repository="semcod/fixos",
+            outcome="succeeded",
+            executor="willman",
+            duration_ms=22_865.0,
+            progress_delta=1,
+            state_clean=True,
+        )
+        rec1 = record_operation_evaluation(store, ev1, owner_principal="willman", actor="willman", at_us=base_us)
+        rec2 = record_operation_evaluation(
+            store, ev2_retry, owner_principal="willman", actor="willman", at_us=base_us + 30_000_000
+        )
+        assert rec1.event_id == rec2.event_id
+
+        sc = executor_scorecard(store, ctx, repository="semcod/fixos", now_us=base_us + 40_000_000)
+        assert len(sc["executors"]) == 1
+        assert sc["executors"][0]["attempts"] == 1
+        assert sc["executors"][0]["succeeded"] == 1
+
+        # Transitioning the same subject_event_id from blocked -> succeeded produces a distinct event_id.
+        ev_blocked = build_operation_evaluation(
+            subject_event_id="ee296161-9065-4d1e-91df-94b5d74c5dd1",
+            target_urn=target_urn,
+            repository="semcod/fixos",
+            outcome="blocked",
+            executor="willman",
+            duration_ms=5_000.0,
+            progress_delta=0,
+            state_clean=True,
+            reason_code="Project observe adapter exited 143",
+        )
+        rec_blocked = record_operation_evaluation(
+            store, ev_blocked, owner_principal="willman", actor="willman", at_us=base_us + 35_000_000
+        )
+        assert rec_blocked.event_id != rec1.event_id
+        sc_after = executor_scorecard(store, ctx, repository="semcod/fixos", now_us=base_us + 40_000_000)
+        assert sc_after["executors"][0]["attempts"] == 2
+
+        # Distinct attempts on the same failing target still accumulate and trip the circuit breaker.
+        fail_urn = "urn:uritime:ticket:autogrammar/doql:retry-test"
+        for idx in range(2):
+            ev_fail = build_operation_evaluation(
+                subject_event_id=f"attempt-{idx}",
+                target_urn=fail_urn,
+                repository="autogrammar/doql",
+                outcome="failed",
+                executor="codex",
+                duration_ms=1_000.0 + idx * 500.0,
+                progress_delta=0,
+                state_clean=True,
+                reason_code="tests_failed",
+            )
+            record_operation_evaluation(store, ev_fail, owner_principal="heyasa", at_us=base_us + idx * 10_000_000)
+        verdict = evaluate_circuit_breaker(store, ctx, target_urn=fail_urn, repository="autogrammar/doql", now_us=base_us + 30_000_000)
+        assert verdict["tripped"] is True
+        assert verdict["consecutive_zero_progress_repeats"] == 2

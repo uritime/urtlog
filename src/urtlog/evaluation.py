@@ -121,6 +121,8 @@ _FAILURE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "primary checkout head differs",
         "primary checkout is dirty",
         "project_plan_existing_work_requires_reconciliation",
+        "project has reserved work or unresolved ownership",
+        "project_plan_snapshot_changed",
         "project_intake_refused:observe",
         "revision_conflict",
         "split_brain",

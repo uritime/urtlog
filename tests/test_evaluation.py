@@ -606,3 +606,43 @@ def test_shs_policy_blocked_outcome_escalates_owner():
     )
     assert ev.failure_class == "policy_conflict"
     assert ev.next_action == "escalate_owner"
+
+
+def test_closed_and_merged_issue_targets_trip_circuit_breaker_as_policy_conflict(tmp_path):
+    reasons = [
+        ("urn:uritime:willman:heyasa/willman:issue-816", "ISSUE_CLOSED: Selected GitHub issue is closed"),
+        (
+            "urn:uritime:willman:heyasa/willman:issue-820",
+            "diagnostic: project_plan_target_unavailable:selected_issue_source_merged; selected issue source is already merged",
+        ),
+    ]
+    base_us = 1_795_900_000_000_000
+    with UrtLogStore(tmp_path / "urtlog") as store:
+        ctx = _ctx()
+        for idx, (target_urn, reason_code) in enumerate(reasons):
+            ev = build_operation_evaluation(
+                subject_event_id=f"willman-closed-{idx}",
+                target_urn=target_urn,
+                repository="heyasa/willman",
+                outcome="blocked",
+                executor="willman",
+                duration_ms=250.0,
+                progress_delta=0,
+                state_clean=True,
+                reason_code=reason_code,
+            )
+            assert ev.failure_class == "policy_conflict"
+            assert ev.next_action == "escalate_owner"
+            record_operation_evaluation(store, ev, owner_principal="heyasa", at_us=base_us + idx * 10_000)
+
+            verdict = evaluate_circuit_breaker(
+                store,
+                ctx,
+                target_urn=target_urn,
+                repository="heyasa/willman",
+                now_us=base_us + idx * 10_000 + 5_000,
+            )
+            assert verdict["tripped"] is True
+            assert verdict["allow_retry"] is False
+            assert verdict["recommended_action"] == "escalate_owner"
+            assert verdict["latest_failure_class"] == "policy_conflict"

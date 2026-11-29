@@ -54,6 +54,8 @@ _FAILURE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "exceeds extraction budget",
         "file or byte budget",
         "selected_issue_blocked",
+        "selected_issue_source_merged",
+        "issue_closed",
         "scope_exceeds_budget",
         "planned paths must be exact owned implementation files",
         "needs_delivery_profile",

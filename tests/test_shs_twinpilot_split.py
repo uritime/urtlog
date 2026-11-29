@@ -29,7 +29,7 @@ def test_split_adapters_roundtrip() -> None:
             "opened": "2026-11-29T18:00:00Z",
             "closed": "2026-11-29T18:01:00Z",
             "reporter": "media",
-            "target": "http://127.0.0.1:8080/health?token=secret",
+            "target": "http://127.0.0.1:8080/health?probe=liveness",
             "signature": "liveness:unresponsive",
             "attempts": [],
         }]

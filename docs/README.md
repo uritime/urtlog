@@ -7,9 +7,10 @@ Indeks dokumentacji technicznej i analiz operacyjnych repozytorium `uritime/urtl
 - [Pochodzenie zdarzeń i adresy wejścia oraz wyjścia](INFORMATION/EVENT_PROVENANCE.md) — jak powiązać obserwację sensora z wykonaniem procesu i odczytać wynik z CLI.
 - [Test SDK w aplikacji i zadaniu CI](analysis/sdk-reuse.md) — powtarzalny pomiar dwóch producentów i weryfikacji łańcucha. [Manifest dowodów](analysis/sdk-reuse.report.json).
 
-## Architektura
+## Architektura i refaktoryzacja
 
 - [Architektura `uritime/urtlog`](ARCHITECTURE.md) — model `URT x URI x URN_IN x URN_OUT`, rejestr POA i dwutrybowy DSL dla Heyasa.
+- [Plan ekstrakcji warstwy TellMesh na bazie urtlog i evops](REFACTORING/TELLMESH_EVOPS_URTLOG_EXTRACTION.md) — granica domen `oqllm`/`tellmesh`/`heyasa`, wzorce z `urtlog` i `evops` oraz kolejność migracji.
 
 ## Analizy (`docs/ANALYSIS/`)
 

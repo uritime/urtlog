@@ -262,15 +262,20 @@ class UriBus:
         self, store: UrtLogStore, *, node_id: str = "local", site: str = "local", tenant: str = "default",
         transport: InMemoryUriTransport | None = None, signer: UriBusSigner | None = None, trust: UriBusTrustStore | None = None,
         catalog: PolyglotUriCatalog | None = None, vault: UrnVault | None = None, max_args_bytes: int = 65_536,
+        register_builtins: bool = True,
     ) -> None:
         self.store, self.node_id, self.site, self.tenant = store, node_id, site, tenant
         self.transport, self.signer, self.trust, self.catalog, self.vault = transport, signer, trust, catalog, vault
         self.max_args_bytes, self.lanes, self.telemetry = int(max_args_bytes), PriorityLaneQueue(), TelemetryWindow()
         self._handlers: list[dict[str, Any]] = []
         self._idem_cache: dict[str, tuple[str, dict[str, Any]]] = {}
+        self._idem_locks: dict[str, threading.Lock] = {}
         self._unsubs: list[Callable[[], None]] = []
         self._lock = threading.RLock()
         if transport is not None: self.attach(transport)
+        if register_builtins:
+            from .uribus_pilot import register_uribus_pilot_handlers
+            register_uribus_pilot_handlers(self)
 
     def attach(self, transport: InMemoryUriTransport) -> None:
         self.transport = transport
@@ -280,9 +285,18 @@ class UriBus:
         for fn in self._unsubs: fn()
         self._unsubs.clear()
 
-    def register_handler(self, uri_pattern: str, fn: Callable[[dict[str, Any], CommandEnvelope], Any], *, allowed_roles: Iterable[str] | None = None, sensitivity: str = "internal", placement_mode: str = "any") -> None:
+    def register_handler(
+        self, uri_pattern: str, fn: Callable[[dict[str, Any], CommandEnvelope], Any],
+        *, allowed_roles: Iterable[str] | None = None, sensitivity: str = "internal", placement_mode: str = "any",
+        store_result_in_vault: bool = False,
+        reconcile_fn: Callable[[dict[str, Any], CommandEnvelope], tuple[bool, Any]] | None = None,
+    ) -> None:
         with self._lock:
-            self._handlers.append({"pattern": uri_pattern, "fn": fn, "roles": None if allowed_roles is None else frozenset(allowed_roles), "sensitivity": sensitivity, "placement_mode": placement_mode})
+            self._handlers.append({
+                "pattern": uri_pattern, "fn": fn, "roles": None if allowed_roles is None else frozenset(allowed_roles),
+                "sensitivity": sensitivity, "placement_mode": placement_mode,
+                "store_result_in_vault": bool(store_result_in_vault), "reconcile_fn": reconcile_fn,
+            })
 
     def _match_handler(self, uri_raw: str) -> dict[str, Any] | None:
         with self._lock: return next((h for h in self._handlers if uri_matches(uri_raw, (h["pattern"],))), None)
@@ -290,18 +304,26 @@ class UriBus:
     def _idem_id(self, tenant: str, actor: str, uri_raw: str, key: str) -> str:
         return hashlib.sha256(f"{tenant}\x00{actor}\x00{uri_raw}\x00{key}".encode("utf-8")).hexdigest()[:24]
 
+    def _idem_lock(self, idem_id: str) -> threading.Lock:
+        with self._lock:
+            if idem_id not in self._idem_locks:
+                if len(self._idem_locks) >= 4096:
+                    self._idem_locks.pop(next(iter(self._idem_locks)))
+                self._idem_locks[idem_id] = threading.Lock()
+            return self._idem_locks[idem_id]
+
     def _lookup_idempotent(self, idem_id: str) -> tuple[str, dict[str, Any]] | None:
         with self._lock:
             if idem_id in self._idem_cache: return self._idem_cache[idem_id]
-        input_digest: str | None = None
-        for row in self.store.conn.execute("SELECT record_json FROM events WHERE source = 'uribus' ORDER BY seq DESC LIMIT 500"):
-            meta = json.loads(row["record_json"]).get("metadata") or {}
-            if meta.get("idem_id") != idem_id: continue
-            input_digest = str(meta.get("input_digest") or input_digest or "")
-            if isinstance(meta.get("receipt"), dict):
-                receipt = dict(meta["receipt"])
-                with self._lock: self._idem_cache[idem_id] = (input_digest, receipt)
-                return input_digest, receipt
+            input_digest: str | None = None
+            for row in self.store.conn.execute("SELECT record_json FROM events WHERE source = 'uribus' ORDER BY seq DESC LIMIT 500"):
+                meta = json.loads(row["record_json"]).get("metadata") or {}
+                if meta.get("idem_id") != idem_id: continue
+                input_digest = str(meta.get("input_digest") or input_digest or "")
+                if isinstance(meta.get("receipt"), dict):
+                    receipt = dict(meta["receipt"])
+                    self._idem_cache[idem_id] = (input_digest, receipt)
+                    return input_digest, receipt
         return None
 
     def _on_poa_message(self, subject: str, message: Any) -> dict[str, Any]:
@@ -345,6 +367,28 @@ class UriBus:
             raise UriBusPlacementError("PLACEMENT_LOCAL_ONLY", f"{op_uri.raw} cannot execute on cloud node")
         input_digest = hashlib.sha256(canonical_bus_bytes({"uri": op_uri.raw, "args": args})).hexdigest()
         idem_id = self._idem_id(eff_tenant, actor, op_uri.raw, idempotency_key) if idempotency_key else None
+        if idem_id is not None:
+            with self._idem_lock(idem_id):
+                return self._dispatch_call(
+                    op_uri, args, handler=handler, actor=actor, roles=roles, eff_tenant=eff_tenant,
+                    eff_sens=eff_sens, eff_place=eff_place, idempotency_key=idempotency_key, idem_id=idem_id,
+                    input_digest=input_digest, sensitivity=sensitivity, placement_mode=placement_mode,
+                    causation_id=causation_id, parent_run_id=parent_run_id, plan_only=plan_only, _remote_hop=_remote_hop,
+                )
+        return self._dispatch_call(
+            op_uri, args, handler=handler, actor=actor, roles=roles, eff_tenant=eff_tenant,
+            eff_sens=eff_sens, eff_place=eff_place, idempotency_key=idempotency_key, idem_id=None,
+            input_digest=input_digest, sensitivity=sensitivity, placement_mode=placement_mode,
+            causation_id=causation_id, parent_run_id=parent_run_id, plan_only=plan_only, _remote_hop=_remote_hop,
+        )
+
+    def _dispatch_call(
+        self, op_uri: OperationUri, args: dict[str, Any], *, handler: dict[str, Any] | None,
+        actor: str, roles: Iterable[str], eff_tenant: str, eff_sens: str, eff_place: str,
+        idempotency_key: str | None, idem_id: str | None, input_digest: str,
+        sensitivity: str | None, placement_mode: str | None, causation_id: str | None,
+        parent_run_id: str | None, plan_only: bool, _remote_hop: bool,
+    ) -> dict[str, Any]:
         if idem_id and (prior := self._lookup_idempotent(idem_id)) is not None:
             if prior[0] != input_digest: raise UriBusConflictError("IDEMPOTENCY_CONFLICT", "idempotency key reused with different arguments")
             return {**prior[1], "replayed": True}
@@ -365,41 +409,61 @@ class UriBus:
         cmd_env = CommandEnvelope(uri=op_uri, arguments=args, actor=actor, command_id=command_id, correlation_id=parent_run_id or command_id, tenant=eff_tenant, causation_id=plan_id, idempotency_key=idempotency_key, placement_mode=eff_place, max_args_bytes=self.max_args_bytes)
         return self._finish_execution(plan_rec, cmd_env, roles=roles, idem_id=idem_id, input_digest=input_digest)
 
-    def _finish_execution(self, plan_rec: UrtEventRecord, cmd_env: CommandEnvelope, *, roles: Iterable[str], idem_id: str | None, input_digest: str) -> dict[str, Any]:
+    def _finish_execution(
+        self, plan_rec: UrtEventRecord, cmd_env: CommandEnvelope, *, roles: Iterable[str],
+        idem_id: str | None, input_digest: str, preobserved_result: tuple[bool, Any] | None = None,
+    ) -> dict[str, Any]:
         log_id = f"uribus-log-{plan_rec.event_id.removeprefix('uribus-plan-')}"
         subj = urt_bus_subject(plan_rec.uri, cmd_env.tenant, mode="log", cloud_allowed=(plan_rec.sensitivity not in {"restricted", "secret"} and cmd_env.placement_mode != "local-only"))
         err_dict, result, raised = None, None, None
-        try: result = self._execute_local(plan_rec.uri, cmd_env.arguments, cmd_env, roles=roles)
-        except UriBusError as exc: err_dict, raised = exc.as_dict(), exc
-        except Exception as exc: err_dict = {"code": "EXECUTION_ERROR", "message": str(exc)[:240], "retryable": False}  # noqa: BLE001
+        if preobserved_result is not None:
+            settled, result = preobserved_result
+            if not settled:
+                err_dict = {"code": "RECONCILE_FAILED", "message": "source state could not settle plan", "retryable": True}
+        else:
+            try: result = self._execute_local(plan_rec.uri, cmd_env.arguments, cmd_env, roles=roles)
+            except UriBusError as exc: err_dict, raised = exc.as_dict(), exc
+            except Exception as exc: err_dict = {"code": "EXECUTION_ERROR", "message": str(exc)[:240], "retryable": False}  # noqa: BLE001
+        from .uribus_pilot import store_uribus_result_in_vault
         ok = err_dict is None
         receipt: dict[str, Any] = {
             "schema": URIBUS_SCHEMA, "ok": ok, "status": "succeeded" if ok else "failed", "uri": plan_rec.uri.raw, "tenant": cmd_env.tenant,
             "actor": cmd_env.actor, "command_id": cmd_env.command_id, "plan_event_id": plan_rec.event_id, "log_event_id": log_id,
             "node": self.node_id, "subject": subj, "replayed": False, ("result" if ok else "error"): result if ok else err_dict,
         }
+        if preobserved_result is not None and ok: receipt["reconciled_from_source"] = True
+        handler = self._match_handler(plan_rec.uri.raw)
+        result_ref, stored_receipt = (
+            store_uribus_result_in_vault(
+                self.vault, tenant=cmd_env.tenant, plan_id=plan_rec.event_id, sensitivity=plan_rec.sensitivity,
+                actor=cmd_env.actor, receipt=receipt, result=result, force_vault=bool(handler and handler.get("store_result_in_vault")),
+            ) if ok else (None, receipt)
+        )
         digest = f"sha256:{hashlib.sha256(canonical_bus_bytes(receipt)).hexdigest()}"
+        outputs: list[DataRef] = [DataRef(urn=f"urn:uribus:{cmd_env.tenant}:receipt:{plan_rec.event_id}", role="receipt", digest=digest, sensitivity=plan_rec.sensitivity)]
+        if result_ref is not None: outputs.append(result_ref)
         log_rec = UrtEventRecord(
             event_id=log_id, kind="log", source="uribus", urt=UrtTime(at_us=max(_now_us(), plan_rec.urt.at_us + 1)), uri=plan_rec.uri,
-            outputs=(DataRef(urn=f"urn:uribus:{cmd_env.tenant}:receipt:{plan_rec.event_id}", role="receipt", digest=digest, sensitivity=plan_rec.sensitivity),),
-            status="succeeded" if ok else "failed", stage="completed", log_type="lifecycle" if ok else "error", actor=f"uribus:{self.node_id}",
-            sensitivity=plan_rec.sensitivity, owner_principal=cmd_env.actor, causation_id=plan_rec.event_id, run_id=cmd_env.command_id, parent_run_id=plan_rec.parent_run_id,
-            summary=f"LOG {plan_rec.uri.raw} -> {'succeeded' if ok else err_dict['code']}",
-            metadata={"tenant": cmd_env.tenant, "idem_id": idem_id, "input_digest": input_digest, "receipt": receipt},
+            outputs=tuple(outputs), status="succeeded" if ok else "failed", stage="completed", log_type="lifecycle" if ok else "error",
+            actor=f"uribus:{self.node_id}", sensitivity=plan_rec.sensitivity, owner_principal=cmd_env.actor, causation_id=plan_rec.event_id,
+            run_id=cmd_env.command_id, parent_run_id=plan_rec.parent_run_id, summary=f"LOG {plan_rec.uri.raw} -> {'succeeded' if ok else err_dict['code']}",
+            metadata={"tenant": cmd_env.tenant, "idem_id": idem_id, "input_digest": input_digest, "receipt": stored_receipt},
             custody=Custody(commissioned_by=cmd_env.actor, executed_by=f"uribus:{self.node_id}"),
         )
         self.store.append(log_rec)
         if idem_id and ok:
             with self._lock: self._idem_cache[idem_id] = (input_digest, receipt)
         if self.transport is not None:
-            msg = {"subject": subj, "record": log_rec.to_dict(), "receipt": receipt}
+            msg = {"subject": subj, "record": log_rec.to_dict(), "receipt": stored_receipt}
             self.transport.publish(subj, self.signer.sign(msg) if self.signer is not None else msg)
         if raised is not None: raise raised
         return receipt
 
     def recover_unsettled_plans(self, ctx: AccessContext, *, tenant: str | None = None, reexecute: bool = False, limit: int = 200) -> dict[str, Any]:
+        from .uribus_pilot import recovery_grant_allowed
         plans, settled = self.store.query(ctx, kind="intent", source="uribus", limit=limit, order_asc=True), self.store.settled_plan_statuses()
-        unsettled, recovered = [], []
+        unsettled, recovered, skipped_unauthorized = [], [], []
+        caller_roles = set(ctx.roles)
         for row in plans:
             pid = str(row["event_id"])
             if pid in settled: continue
@@ -407,10 +471,21 @@ class UriBus:
             row_tenant = str(meta.get("tenant") or self.tenant)
             if tenant and row_tenant != tenant: continue
             unsettled.append({"event_id": pid, "uri": row["uri"]["raw"], "tenant": row_tenant, "run_id": row.get("run_id")})
-            if not reexecute or (plan_rec := self.store.get_record(pid)) is None or self._match_handler(plan_rec.uri.raw) is None: continue
+            if not reexecute or (plan_rec := self.store.get_record(pid)) is None or (handler := self._match_handler(plan_rec.uri.raw)) is None: continue
+            if not recovery_grant_allowed(ctx, owner_principal=plan_rec.owner_principal, handler_roles=handler["roles"]):
+                skipped_unauthorized.append(pid)
+                continue
             cmd_env = CommandEnvelope(uri=plan_rec.uri, arguments=dict(meta.get("arguments") or {}), actor=plan_rec.actor, command_id=str(plan_rec.run_id or pid), correlation_id=str(plan_rec.parent_run_id or plan_rec.run_id or pid), tenant=row_tenant, causation_id=pid, idempotency_key=meta.get("idempotency_key"), placement_mode=str(meta.get("placement_mode") or "any"), max_args_bytes=self.max_args_bytes)
-            recovered.append(self._finish_execution(plan_rec, cmd_env, roles=tuple(meta.get("roles") or ()), idem_id=meta.get("idem_id"), input_digest=str(meta.get("input_digest") or "")))
-        return {"schema": "uritime.uribus.recovery/v1", "inspected": len(plans), "unsettled_count": len(unsettled), "recovered_count": len(recovered), "unsettled": unsettled, "recovered": recovered}
+            reconcile_fn, idem_id, input_digest = handler.get("reconcile_fn"), meta.get("idem_id"), str(meta.get("input_digest") or "")
+            lock = self._idem_lock(idem_id) if idem_id else None
+            if lock is not None: lock.acquire()
+            try:
+                preobserved = reconcile_fn(cmd_env.arguments, cmd_env) if reconcile_fn is not None else None
+                pre = preobserved if (preobserved is not None and preobserved[0]) else None
+                recovered.append(self._finish_execution(plan_rec, cmd_env, roles=caller_roles, idem_id=idem_id, input_digest=input_digest, preobserved_result=pre))
+            finally:
+                if lock is not None: lock.release()
+        return {"schema": "uritime.uribus.recovery/v1", "inspected": len(plans), "unsettled_count": len(unsettled), "recovered_count": len(recovered), "unsettled": unsettled, "recovered": recovered, "skipped_unauthorized": skipped_unauthorized}
 
     def enqueue(self, subject: str, payload: dict[str, Any], *, urgent: bool = False) -> LanePriority: return self.lanes.push(subject, payload, urgent=urgent)
     def drain_all(self) -> list[tuple[LanePriority, str, dict[str, Any]]]:

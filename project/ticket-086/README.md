@@ -18,6 +18,8 @@ SESSION_EXECUTION_AUTHORIZATION: The user requested continuation of the URI Bus 
 - [x] AC-02: A reopened store finds a pre-upgrade receipt outside the newest 500 bus events.
 - [x] AC-03: Claim and terminal receipt use the event journal transaction. A key with mismatched input is rejected and a lost terminal payload cannot trigger another execution.
 
+- [x] AC-04: Separate worker processes share one reservation. Hard process exit before PLAN commit or after PLAN or LOG commit leaves only the committed records, and replay follows the journal state after reopening.
+
 ## Integration boundary
 
 The storage layer reserves a key before executing a handler and commits its

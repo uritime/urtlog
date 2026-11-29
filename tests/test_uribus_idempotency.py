@@ -1,5 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import json
+import multiprocessing
+import os
 from threading import Barrier
 
 import pytest
@@ -115,3 +118,101 @@ def test_failed_journal_stage_rolls_back_terminal_claim(tmp_path, monkeypatch):
         keys.finish(log)
         assert keys.claim(_plan('after-finish')).receipt == log.metadata['receipt']
         assert store.verify_chain()['ok']
+
+
+def _claim_in_process(state, plan_name, barrier, results):
+    with UrtLogStore(state) as store:
+        barrier.wait(timeout=20)
+        claim = UriBusIdempotency(store).claim(_plan(plan_name))
+        results.put((claim.status, claim.plan_event_id))
+
+
+def test_only_one_process_claims_the_key(tmp_path):
+    with UrtLogStore(tmp_path):
+        pass
+
+    ctx = multiprocessing.get_context('spawn')
+    barrier = ctx.Barrier(2)
+    results = ctx.Queue()
+    workers = [
+        ctx.Process(target=_claim_in_process, args=(tmp_path, name, barrier, results))
+        for name in ('left-process', 'right-process')
+    ]
+    try:
+        for worker in workers:
+            worker.start()
+        acquired, waiting = sorted(results.get(timeout=25) for _ in workers)
+        assert acquired[0] == 'acquired'
+        assert waiting == ('in_progress', acquired[1])
+        for worker in workers:
+            worker.join(timeout=10)
+            assert worker.exitcode == 0
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.kill()
+                worker.join(timeout=5)
+        results.close()
+        results.join_thread()
+
+    with UrtLogStore(tmp_path) as store:
+        assert store.verify_chain()['links'] == 1
+        assert store.get_record(acquired[1]).kind == 'intent'
+
+
+def _exit_during_journal_write(state, stage):
+    def exit_now(*args):
+        os._exit(70)
+
+    with UrtLogStore(state) as store:
+        keys = UriBusIdempotency(store)
+        if stage == 'before-plan-commit':
+            event_journal.stage_append = exit_now
+        else:
+            store._recover_event_journal = exit_now
+        if stage == 'after-log-commit':
+            keys.finish(_log(_plan('initial')))
+        else:
+            keys.claim(_plan('initial'))
+
+
+@pytest.mark.parametrize(
+    ('stage', 'retry_status', 'recovered_ids'),
+    [
+        ('before-plan-commit', 'acquired', []),
+        ('after-plan-commit', 'in_progress', ['plan-initial']),
+        ('after-log-commit', 'replayed', ['plan-initial', 'log-plan-initial']),
+    ],
+)
+def test_abrupt_exit_preserves_only_committed_plan_and_log(tmp_path, stage, retry_status, recovered_ids):
+    with UrtLogStore(tmp_path) as store:
+        journal = store.jsonl_path
+        if stage == 'after-log-commit':
+            assert UriBusIdempotency(store).claim(_plan('initial')).status == 'acquired'
+
+    worker = multiprocessing.get_context('spawn').Process(target=_exit_during_journal_write, args=(tmp_path, stage))
+    worker.start()
+    try:
+        worker.join(timeout=20)
+        assert worker.exitcode == 70
+    finally:
+        if worker.is_alive():
+            worker.kill()
+            worker.join(timeout=5)
+
+    def journal_ids():
+        if not journal.exists():
+            return []
+        return [json.loads(line)['event_id'] for line in journal.read_text().splitlines()]
+
+    assert journal_ids() == (['plan-initial'] if stage == 'after-log-commit' else [])
+    with UrtLogStore(tmp_path) as store:
+        assert journal_ids() == recovered_ids
+        retry = UriBusIdempotency(store).claim(_plan('retry'))
+        assert retry.status == retry_status
+        if retry_status == 'replayed':
+            assert retry.receipt == _log(_plan('initial')).metadata['receipt']
+        expected_ids = recovered_ids or ['plan-retry']
+        assert journal_ids() == expected_ids
+        chain = store.verify_chain()
+        assert chain['ok'] and chain['links'] == len(expected_ids)

@@ -22,5 +22,67 @@
   "stacks": [],
   "dependsOn": [],
   "conflictsWith": [],
-  "integrationTicket": null
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "ca1b17cdea64fdd10003091528698322eaaa4288",
+    "targetBranch": "main",
+    "outcome": "Deliver Compact v2 TellMesh extraction blueprint in docs/REFACTORING/TELLMESH_EVOPS_URTLOG_EXTRACTION.md, link it in docs/README.md, and add runtime/mesh error runbooks in error/README.md.",
+    "nonGoals": [
+      "Modify src/urtlog runtime behavior or add external runtime dependencies"
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 25,
+    "budgets": {
+      "maxImplementationFiles": 5,
+      "maxAffectedComponents": 2,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Keep cross-domain TellMesh/EvOps/URTLog refactoring documentation under docs/REFACTORING/ with Compact v2 schema validation and place operational URTLOG-* runbooks under error/README.md.",
+      "components": [
+        {
+          "name": "urtlog-docs",
+          "paths": [
+            "docs/README.md",
+            "docs/REFACTORING/TELLMESH_EVOPS_URTLOG_EXTRACTION.md"
+          ]
+        },
+        {
+          "name": "urtlog-error-runbooks",
+          "paths": [
+            "error/README.md"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the ticket-069 commits."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 -B /home/tom/github/wellmanifest/docs/docs/standard/check.py --root . --standard-revision b536d012cde20a27fbc9ff2b3dfc8c80bfc075a0 --complete --base ca1b17cdea64fdd10003091528698322eaaa4288 --deliverable docs/REFACTORING/TELLMESH_EVOPS_URTLOG_EXTRACTION.md --prepared-plan .subactor/receipts/tellmesh-evops-urtlog-extraction.plan.json"
+        ],
+        "evidence": "Compact v2 document passes pre-generation and completion checks with ready=true and 0 findings."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base main",
+          "wellman check --root ."
+        ],
+        "evidence": "Governance and wellman conformance checks pass with 0 errors."
+      }
+    ]
+  }
 }

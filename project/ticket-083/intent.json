@@ -1,0 +1,80 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-083",
+  "summary": "Add uritime-urtlog CLI script alias in pyproject.toml",
+  "workstream": "integration",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-083/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "pyproject.toml"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "3524b8ff66d94af8f2546395d5289b1fe00c68c6",
+    "targetBranch": "main",
+    "outcome": "Expose uritime-urtlog = \"urtlog.cli:main\" alongside urtlog in pyproject.toml [project.scripts].",
+    "nonGoals": [
+      "Alter URTLog runtime CLI parsing, library modules, or package version."
+    ],
+    "complexity": "XS",
+    "estimatedMinutes": 10,
+    "budgets": {
+      "maxAffectedComponents": 1,
+      "maxImplementationFiles": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Add a console script alias uritime-urtlog = \"urtlog.cli:main\" under [project.scripts] in pyproject.toml.",
+      "components": [
+        {
+          "name": "packaging-entrypoints",
+          "paths": [
+            "pyproject.toml"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Remove the uritime-urtlog line from [project.scripts] in pyproject.toml."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 -c \"import tomllib; assert tomllib.load(open('pyproject.toml','rb'))['project']['scripts']['uritime-urtlog'] == 'urtlog.cli:main'\""
+        ],
+        "evidence": "pyproject.toml declares uritime-urtlog = \"urtlog.cli:main\"."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --actor agent",
+          "PYTHONPATH=src pytest -q",
+          "wellman check"
+        ],
+        "evidence": "Governance gate, full test suite, and Wellman standards check pass."
+      }
+    ]
+  }
+}

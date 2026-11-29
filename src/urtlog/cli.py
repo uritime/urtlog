@@ -35,7 +35,9 @@ from .poa_refresh import (
 from .registry import UnifiedRegistry
 from .security import AccessContext, UrnVault
 from .server import UrtMcpServer, UrtServiceFacade, build_rest_server
+from .shell import add_shell_subparser, run_shell_command
 from .store import UrtLogStore
+from .table_view import add_table_subparser, run_table_command
 
 
 def _ctx_from_args(args: argparse.Namespace) -> AccessContext:
@@ -331,6 +333,9 @@ def main(argv: list[str] | None = None) -> int:
     p_ubus.add_argument("--reexecute", action="store_true")
     p_ubus.add_argument("--limit", type=int, default=200)
 
+    add_table_subparser(sub)
+    add_shell_subparser(sub)
+
     args = parser.parse_args(argv)
     ctx = _ctx_from_args(args)
 
@@ -426,6 +431,10 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(rows, indent=2, ensure_ascii=False))
             return 0
+        if args.cmd == "table":
+            return run_table_command(args, store, ctx)
+        if args.cmd == "shell":
+            return run_shell_command(args, store, ctx)
         if args.cmd == "logic-tree":
             tree = store.logic_tree(
                 ctx,

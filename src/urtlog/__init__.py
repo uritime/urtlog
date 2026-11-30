@@ -9,6 +9,20 @@ from .adapters import (
     adapt_willman_events_sqlite,
 )
 from .decision import ABSTENTION_OPTIONS, DECISION_MODELS, UrtDecisionAdvisor
+from .delegation import (
+    DELEGATION_COMPILE_URI,
+    DELEGATION_SURFACE_SCHEMA,
+    MAX_REGISTRY_OPERATIONS,
+    MAX_REGISTRY_TTL_SECONDS,
+    MCP_REGISTRY_SCHEMA,
+    READ_ONLY_PHASES,
+    VALID_RESOURCE_KINDS,
+    VALID_TASK_PHASES,
+    CompiledDelegationBundle,
+    DelegationTask,
+    ResourceBinding,
+    compile_task_mcp_registry,
+)
 from .dsl import (
     Custody,
     DataRef,
@@ -211,4 +225,16 @@ __all__ = [
     "infer_subject_kind",
     "parse_uriguard_limits",
     "register_service_permission_handler",
+    "CompiledDelegationBundle",
+    "DELEGATION_COMPILE_URI",
+    "DELEGATION_SURFACE_SCHEMA",
+    "DelegationTask",
+    "MAX_REGISTRY_OPERATIONS",
+    "MAX_REGISTRY_TTL_SECONDS",
+    "MCP_REGISTRY_SCHEMA",
+    "READ_ONLY_PHASES",
+    "ResourceBinding",
+    "VALID_RESOURCE_KINDS",
+    "VALID_TASK_PHASES",
+    "compile_task_mcp_registry",
 ]

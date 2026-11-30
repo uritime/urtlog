@@ -266,6 +266,8 @@ class UrtLogStore:
                     _SCHEMA_SQL + event_journal.SCHEMA + chain.SCHEMA + settlements.SCHEMA + uribus_idempotency.SCHEMA
                 )
                 _run_with_lock_retry(lambda: self.conn.executescript(schema))
+            self.conn.execute("PRAGMA temp_store=MEMORY")
+            self.conn.execute("PRAGMA cache_size=-4096")
             if recover_journal and event_journal.needs_recovery(self.conn):
                 self._recover_event_journal()
             if chain.needs_backfill(self.conn):
@@ -297,6 +299,8 @@ class UrtLogStore:
             conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-4096")
             yield conn
 
     @contextmanager
@@ -406,6 +410,9 @@ class UrtLogStore:
         return True
 
     def _append_record(self, record: UrtEventRecord, connection: sqlite3.Connection | None, *, strict: bool = False) -> bool:
+        if connection is None:
+            with self._event_connection() as owned:
+                return self._append_record(record, owned, strict=strict)
         with self._event_transaction(connection) as conn:
             if not self._insert_record_in_tx(conn, record, strict=strict):
                 return False

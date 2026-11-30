@@ -150,6 +150,25 @@ def compute_plan_to_log_metrics(
     since_us = _now_us() - max(1, int(window_seconds)) * 1_000_000
     bounded = max(1, min(int(limit), 5000))
     plans = store.query(ctx, kind="intent", source=source or None, since_us=since_us, limit=bounded, order_asc=True)
+    if not plans:
+        return {
+            "schema": "uritime.uribus.plan-to-log-metrics/v1",
+            "window_seconds": int(window_seconds),
+            "tenant": tenant,
+            "source": source or None,
+            "plans_total": 0,
+            "settled_total": 0,
+            "settled_succeeded": 0,
+            "settled_failed": 0,
+            "settled_canceled": 0,
+            "unsettled_pending": 0,
+            "conversion_rate": 0.0,
+            "success_rate": 0.0,
+            "median_plan_to_log_ms": None,
+            "p95_plan_to_log_ms": None,
+            "blocker_counts": {},
+            "unsettled_plan_ids": [],
+        }
     settled = store.settled_plan_statuses()
     logs_by_causation: dict[str, dict[str, Any]] = {}
     for log_row in store.query(ctx, kind="log", source=source or None, since_us=since_us, limit=bounded, order_asc=False):
@@ -261,6 +280,57 @@ def recovery_grant_allowed(
     return owner_ok and role_ok
 
 
+def compute_uribus_reuse_summary(
+    store: UrtLogStore,
+    ctx: AccessContext,
+    *,
+    window_seconds: int = 3600,
+    tenant: str | None = None,
+    exclude_plan_id: str | None = None,
+    limit: int = 1000,
+) -> dict[str, Any]:
+    """Summarize ACL-visible URTLog data reuse across UriBus, sources, and sandbox services."""
+    bounded_window = max(60, min(int(window_seconds), 7 * 86400))
+    bounded_limit = max(1, min(int(limit), 5000))
+    since_us = _now_us() - bounded_window * 1_000_000
+    rows = store.query(ctx, since_us=since_us, limit=bounded_limit, order_asc=False)
+    sources: Counter[str] = Counter()
+    sandbox_services: Counter[str] = Counter()
+    uribus_events = 0
+    for row in rows:
+        src = str(row.get("source") or "unknown")
+        sources[src] += 1
+        uri_raw = str((row.get("uri") or {}).get("raw") or "")
+        uri_svc = str((row.get("uri") or {}).get("service") or "").lower()
+        if src == "uribus" or uri_raw.startswith("proc://uribus/"):
+            uribus_events += 1
+        if uri_svc in _SANDBOX_SERVICES:
+            sandbox_services[uri_svc] += 1
+    idem_row = store.conn.execute("SELECT COUNT(*) FROM uribus_idempotency").fetchone()
+    idem_count = int(idem_row[0]) if idem_row else 0
+    metrics = compute_plan_to_log_metrics(
+        store,
+        ctx,
+        window_seconds=bounded_window,
+        tenant=tenant,
+        source="uribus",
+        exclude_plan_id=exclude_plan_id,
+        limit=bounded_limit,
+    )
+    sampled = len(rows)
+    return {
+        "schema": "uritime.uribus.reuse-summary/v1",
+        "window_seconds": bounded_window,
+        "events_sampled": sampled,
+        "uribus_events": uribus_events,
+        "uribus_share": round(uribus_events / sampled, 4) if sampled else 0.0,
+        "idempotency_keys_recorded": idem_count,
+        "sources": dict(sources.most_common(12)),
+        "sandbox_services": {svc: sandbox_services.get(svc, 0) for svc in _SANDBOX_SERVICES},
+        "plan_to_log": metrics,
+    }
+
+
 def register_uribus_pilot_handlers(bus: Any) -> None:
     """Register the read-only sandbox last-check pilot and PLAN->LOG telemetry handlers on a UriBus."""
 
@@ -294,4 +364,18 @@ def register_uribus_pilot_handlers(bus: Any) -> None:
         ),
         allowed_roles=("assistant", "ops", "admin", "node", "system"),
         sensitivity="internal",
+    )
+    bus.register_handler(
+        "proc://uribus/telemetry/reuse-summary",
+        lambda args, env: compute_uribus_reuse_summary(
+            bus.store,
+            _caller_ctx(env.actor),
+            window_seconds=int(args.get("window_seconds", 3600)),
+            tenant=args.get("tenant"),
+            exclude_plan_id=env.causation_id,
+            limit=int(args.get("limit", 1000)),
+        ),
+        allowed_roles=("ops", "admin", "system"),
+        sensitivity="internal",
+        store_result_in_vault=False,
     )

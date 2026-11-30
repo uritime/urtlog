@@ -740,10 +740,16 @@ def _adapt_single_evops_entry(
     fallback_hash: str | None = None,
 ) -> UrtEventRecord:
     env = entry.get("envelope") if isinstance(entry.get("envelope"), dict) else {}
-    rec = entry.get("record") if isinstance(entry.get("record"), dict) else entry
-    subject = str(entry.get("subjectUri") or rec.get("subject") or "")
+    nested_rec = env.get("record") if isinstance(env.get("record"), dict) else None
+    has_live_record = isinstance(entry.get("record"), dict) or nested_rec is not None or "envelope" not in entry
+    rec = entry["record"] if isinstance(entry.get("record"), dict) else (nested_rec if nested_rec is not None else (entry if "envelope" not in entry else {}))
+    subject = str(entry.get("subjectUri") or rec.get("subject") or env.get("subjectUri") or "")
+    meta = dict(env.get("meta") or {})
+    event_type = str(rec.get("eventType") or env.get("eventType") or "").strip()
 
-    raw_kind = str(rec.get("kind") or ("PLAN" if rec.get("eventType") == "plan.plan.scheduled" else "LOG")).strip()
+    explicit_kind = rec.get("kind") or (env.get("kind") if not has_live_record else None)
+    is_scheduled = event_type == "plan.plan.scheduled" or (event_type.startswith("plan.") and event_type.endswith(".scheduled"))
+    raw_kind = str(explicit_kind or ("PLAN" if is_scheduled else "LOG")).strip()
     kind = {"LOG": "log", "PLAN": "intent"}.get(raw_kind.upper(), raw_kind.lower())
     planned = kind == "intent"
 
@@ -759,27 +765,50 @@ def _adapt_single_evops_entry(
     if isinstance(at_us, bool) or not isinstance(at_us, int) or at_us <= 0:
         raise ValueError("EventOps record requires occurredAt timestamp")
 
-    sensitivity = str(rec.get("sensitivity") or default_sensitivity)
-    if subject.startswith("urtl.") and sensitivity not in {"restricted", "secret"}:
+    explicit_sens = rec.get("sensitivity") or env.get("sensitivity") or meta.get("sensitivity") or meta.get("classification")
+    sensitivity = str(explicit_sens) if explicit_sens else (default_sensitivity if has_live_record else "restricted")
+    placement_mode = meta["placement"].get("mode") if isinstance(meta.get("placement"), dict) else None
+    if (subject.startswith("urtl.") or placement_mode == "local-only") and sensitivity not in {"restricted", "secret"}:
         sensitivity = "restricted"
 
-    meta = dict(env.get("meta") or {})
-    tenant = str(env.get("tenant") or meta.get("tenant") or "demo")
-    inputs = _convert_evops_refs(rec.get("inputs"), tenant=tenant, sensitivity=sensitivity, planned=planned)
-    outputs = _convert_evops_refs(rec.get("outputs"), tenant=tenant, sensitivity=sensitivity, planned=planned)
-    if not outputs and fallback_hash and isinstance(env.get("eventUrn"), str):
+    tenant = str(rec.get("tenant") or env.get("tenant") or meta.get("tenant") or "demo")
+    inputs = _convert_evops_refs(
+        rec.get("inputs") if "inputs" in rec else env.get("inputs"),
+        tenant=tenant,
+        sensitivity=sensitivity,
+        planned=planned,
+    )
+    if not inputs:
+        stream_val = rec.get("stream") or env.get("stream")
+        if isinstance(stream_val, str) and stream_val.strip():
+            s_clean = stream_val.strip()
+            s_urn = _normalize_evops_urn(s_clean, tenant=tenant) or (
+                f"urn:evops:{_tok(tenant)}:stream:{_SAFE_TOK_RE.sub('-', s_clean).strip('-').lower() or 'stream'}"
+            )
+            inputs = (DataRef(urn=s_urn, role="stream", sensitivity=sensitivity, planned=planned),)
+
+    outputs = _convert_evops_refs(
+        rec.get("outputs") if "outputs" in rec else env.get("outputs"),
+        tenant=tenant,
+        sensitivity=sensitivity,
+        planned=planned,
+    )
+    ev_urn_raw = rec.get("eventUrn") or env.get("eventUrn")
+    hash_raw = fallback_hash or env.get("eventHash") or rec.get("eventHash")
+    if not outputs and isinstance(hash_raw, str) and hash_raw.strip() and isinstance(ev_urn_raw, str) and ev_urn_raw.strip():
+        norm_ev_urn = _normalize_evops_urn(ev_urn_raw, tenant=tenant) or ev_urn_raw.strip()
         outputs = (
             DataRef(
-                urn=env["eventUrn"],
+                urn=norm_ev_urn,
                 role="event",
-                digest=normalize_ni_sha256(fallback_hash),
+                digest=normalize_ni_sha256(hash_raw),
                 sensitivity=sensitivity,
                 planned=planned,
             ),
         )
 
-    status = str(rec.get("status") or ("planned" if planned else "succeeded")).strip().lower()
-    log_type = str(rec.get("log_type") or rec.get("logType") or "lifecycle")
+    status = str(rec.get("status") or env.get("status") or ("planned" if planned else "succeeded")).strip().lower()
+    log_type = str(rec.get("log_type") or rec.get("logType") or env.get("logType") or "lifecycle")
     node = rec.get("node") or meta.get("node")
     cust_raw = rec.get("custody") if isinstance(rec.get("custody"), dict) else {}
     actor_raw = rec.get("actor") or env.get("actor")
@@ -793,7 +822,6 @@ def _adapt_single_evops_entry(
         digest_in = json.dumps({"uri": op_uri.raw, "at": at_us, "data": rec.get("data"), "node": node}, sort_keys=True)
         event_id = f"evops-{hashlib.sha256(digest_in.encode('utf-8')).hexdigest()[:20]}"
 
-    event_type = str(rec.get("eventType") or env.get("eventType") or "")
     extra_meta = {
         k: v
         for k, v in (
@@ -899,11 +927,15 @@ def adapt_evops_sqlite(
         env = json.loads(raw_env)
         if not isinstance(env, dict):
             raise ValueError(f"invalid EventOps envelope JSON at seq={seq}")
-        env.setdefault("seq", seq)
-        env.setdefault("tenant", tenant)
-        env.setdefault("stream", stream)
-        env.setdefault("eventUrn", event_urn)
-        env.setdefault("eventType", event_type)
+        env["seq"] = seq
+        if tenant:
+            env["tenant"] = tenant
+        if stream:
+            env["stream"] = stream
+        if event_urn:
+            env["eventUrn"] = event_urn
+        if event_type:
+            env["eventType"] = event_type
         records.append(
             _adapt_single_evops_entry(
                 {"envelope": env},

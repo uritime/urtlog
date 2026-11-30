@@ -49,14 +49,19 @@ DOMAIN_URIBUS_HANDLERS: tuple[str, ...] = (
     "proc://uribus/profile/conformance",
 )
 
+# Peripheral schemes the device mesh (heyasa-mesh) registers: LAN hosts, audio sinks and
+# sources, GPUs and IPP printers. They are devices, so device discovery and invocation see them.
+_DEVICE_PERIPHERAL_SCHEMES: tuple[str, ...] = ("lan", "audio", "gpu", "ipp")
+
 _DOMAIN_PREFIXES: dict[str, tuple[str, ...]] = {
-    "device": ("dev://", "proc://device/"),
+    "device": ("dev://", "proc://device/", *(f"{s}://" for s in _DEVICE_PERIPHERAL_SCHEMES)),
     "app": ("app://", "proc://app/"),
     "code": ("repo://", "proc://code/"),
 }
 
 _DOMAIN_BTREE_PREFIXES: dict[str, tuple[str, ...]] = {
-    "device": ("op/dev/", "op/proc/device/", "url/dev/"),
+    "device": ("op/dev/", "op/proc/device/", "url/dev/",
+               *(p for s in _DEVICE_PERIPHERAL_SCHEMES for p in (f"op/{s}/", f"url/{s}/"))),
     "app": ("op/app/", "op/proc/app/", "url/app/"),
     "code": ("op/repo/", "op/proc/code/", "url/repo/"),
 }

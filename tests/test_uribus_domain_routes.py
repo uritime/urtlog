@@ -156,6 +156,29 @@ def test_domain_discover_routes_return_scoped_registry_entries_and_reject_cross_
         assert counts.get("intent", 0) >= 4 and counts.get("log", 0) >= 4
 
 
+def test_device_domain_sees_mesh_peripherals_registered_by_heyasa_mesh(tmp_path: Path) -> None:
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade, _ = _seeded_domain_facade(tmp_path, store, reg)
+        for entry_id, address in (
+            ("mesh.audio.sink", "audio://192.168.1.5/sink/hdmi"),
+            ("mesh.lan.root", "lan://192.168.1.9/root/run"),
+            ("mesh.docker.run", "docker://host/app/run"),
+        ):
+            reg.upsert(RegistryEntry(entry_id=entry_id, kind="uri", address=address, owner="heyasa/heyasa",
+                                     system="heyasa-mesh", description=entry_id, effects=("read",)))
+        ctx = _ctx()
+        dev = facade.uribus_call(ctx, {"uri": "proc://uribus/device/discover", "arguments": {}})
+        assert dev["ok"] is True
+        addresses = sorted(i["address"] for i in dev["result"]["items"])
+        assert addresses == ["audio://192.168.1.5/sink/hdmi", "dev://host/sensor/read", "lan://192.168.1.9/root/run"]
+        lan_only = facade.uribus_call(ctx, {"uri": "proc://uribus/device/discover", "arguments": {"prefix": "lan://"}})
+        assert [i["address"] for i in lan_only["result"]["items"]] == ["lan://192.168.1.9/root/run"]
+        app = facade.uribus_call(ctx, {"uri": "proc://uribus/app/discover", "arguments": {}})
+        assert "audio://192.168.1.5/sink/hdmi" not in [i["address"] for i in app["result"]["items"]]
+        docker_as_device = facade.uribus_call(ctx, {"uri": "proc://uribus/device/discover", "arguments": {"prefix": "docker://"}})
+        assert docker_as_device["ok"] is False
+
+
 def test_domain_invoke_enforces_domain_prefix_delegation_and_fail_closed_roles(tmp_path: Path) -> None:
     with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
         facade, bindings = _seeded_domain_facade(tmp_path, store, reg)

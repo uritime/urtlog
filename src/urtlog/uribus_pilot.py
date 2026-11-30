@@ -169,7 +169,7 @@ def compute_plan_to_log_metrics(
             "blocker_counts": {},
             "unsettled_plan_ids": [],
         }
-    settled = store.settled_plan_statuses()
+    settled = store.settled_plan_statuses(str(r["event_id"]) for r in plans)
     logs_by_causation: dict[str, dict[str, Any]] = {}
     for log_row in store.query(ctx, kind="log", source=source or None, since_us=since_us, limit=bounded, order_asc=False):
         cid = str(log_row.get("causation_id") or "")

@@ -17,7 +17,7 @@ import json
 import math
 import os
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -120,7 +120,7 @@ class UrtDecisionAdvisor:
         model: str | None = None,
         transport: str = "oqllm",  # "oqllm" (/v1/decide) | "ollama-systemone" (/v1/systemone)
         base_url: str | None = None,
-        post_json: Callable[[str, str, dict[str, Any], float], dict[str, Any]] = _post_loopback_json,
+        post_json: Callable[[str, str, dict[str, Any], float], dict[str, Any]] | None = None,
     ) -> None:
         model = model or d1_model()
         if model not in DECISION_MODELS:
@@ -136,7 +136,7 @@ class UrtDecisionAdvisor:
         self.transport = transport
         default_url = oqllm_origin() if transport == "oqllm" else ollama_origin()
         self.origin = _validate_loopback_origin(base_url or default_url)
-        self._post_json = post_json
+        self._post_json = post_json if post_json is not None else _post_loopback_json
 
     def build_decision_context(
         self,
@@ -395,3 +395,148 @@ class UrtDecisionAdvisor:
         )
         result["decision_event_id"] = eid
         return result
+
+    def decide_choice_questions(self, ctx: AccessContext, params: Mapping[str, Any]) -> dict[str, Any]:
+        """Run advisory D1 choice selection over caller-supplied bounded choice questions."""
+        raw_questions = params.get("questions")
+        if not isinstance(raw_questions, (list, tuple)) or not 1 <= len(raw_questions) <= 8:
+            raise ValueError("questions must be a non-empty list of 1..8 choice specifications")
+        normalized_questions: list[dict[str, Any]] = []
+        expected_by_qid: dict[str, set[str]] = {}
+        for item in raw_questions:
+            if not isinstance(item, Mapping):
+                raise ValueError("each question must be an object mapping")
+            qid = str(item.get("id") or "").strip()
+            qtype = str(item.get("type") or "choice").strip()
+            prompt = str(item.get("question") or "").strip()
+            raw_opts = item.get("options")
+            if not qid or qtype != "choice" or not prompt or qid in expected_by_qid:
+                raise ValueError("each question requires a unique id, type='choice', and non-empty question")
+            if not isinstance(raw_opts, Mapping) or not 2 <= len(raw_opts) <= 64:
+                raise ValueError(f"question {qid!r} must supply 2..64 options")
+            cleaned_opts: dict[str, str] = {}
+            for raw_key, raw_desc in raw_opts.items():
+                key = str(raw_key or "").strip()
+                if not key:
+                    raise ValueError(f"question {qid!r} contains an empty option key")
+                cleaned_opts[key] = str(raw_desc or key)[:240]
+            normalized_questions.append(
+                {"id": qid, "type": "choice", "question": prompt[:600], "options": cleaned_opts}
+            )
+            expected_by_qid[qid] = set(cleaned_opts)
+
+        timeout_raw = params.get("timeout") if params.get("timeout") is not None else params.get("timeout_seconds")
+        timeout_seconds = max(0.5, min(60.0, float(15.0 if timeout_raw is None else timeout_raw)))
+        state = params.get("state", "")
+        repository = str(params.get("repository") or "").strip() or None
+        at_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+        t0 = time.monotonic()
+        base: dict[str, Any] = {
+            "schema": "uritime.urtlog.decision/v1",
+            "status": "blocked",
+            "advisory_only": True,
+            "execution_allowed": False,
+            "executed": False,
+            "model": self.model,
+            "transport": self.transport,
+            "endpoint": self.origin,
+            "answers": {},
+            "probabilities": {},
+            "selected_option": None,
+            "confidence": 0.0,
+        }
+        req_payload = {
+            "model": self.model,
+            "offline": bool(params.get("offline", True)),
+            "timeout": timeout_seconds,
+            "state": state,
+            "questions": normalized_questions,
+        }
+        try:
+            reply = self._post_json(self.origin, "/v1/decide", req_payload, timeout_seconds)
+            raw_probs_map = reply.get("probabilities")
+            if not isinstance(raw_probs_map, Mapping):
+                raise ValueError("decision response missing probabilities map")
+            validated_probs: dict[str, dict[str, float]] = {
+                qid: _validate_probabilities(raw_probs_map.get(qid), expected_opts)
+                for qid, expected_opts in expected_by_qid.items()
+            }
+        except (HTTPError, URLError, OSError, TimeoutError, ValueError, KeyError, TypeError) as exc:
+            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            return {
+                **base,
+                "elapsed_ms": elapsed_ms,
+                "reason": f"decision_unavailable:{type(exc).__name__}",
+                "error": str(exc),
+            }
+
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        answers: dict[str, str] = {}
+        for qid, scores in validated_probs.items():
+            top_score = max(scores.values())
+            winners = [k for k, v in scores.items() if v == top_score]
+            if len(winners) != 1:
+                return {
+                    **base,
+                    "probabilities": validated_probs,
+                    "elapsed_ms": elapsed_ms,
+                    "reason": "ambiguous_tie",
+                }
+            answers[qid] = winners[0]
+
+        first_qid = normalized_questions[0]["id"]
+        primary_selected = answers[first_qid]
+        primary_score = validated_probs[first_qid][primary_selected]
+        is_abstain = primary_selected in ABSTENTION_OPTIONS
+        status = primary_selected.lower() if is_abstain else "proposed"
+        state_text = json.dumps(state, sort_keys=True, ensure_ascii=False) if not isinstance(state, str) else state
+        eid_basis = f"{at_us}|{ctx.principal}|{self.model}|{first_qid}|{primary_selected}|{hashlib.sha256(state_text.encode('utf-8')).hexdigest()[:12]}"
+        eid = f"d1-{hashlib.sha256(eid_basis.encode('utf-8')).hexdigest()[:16]}"
+        self.store.append(
+            UrtEventRecord(
+                event_id=eid,
+                kind="log",
+                source="decision-d1",
+                urt=UrtTime(at_us=at_us, start_us=at_us, end_us=at_us + max(1, int(elapsed_ms * 1000))),
+                uri=OperationUri.parse(f"subllm://decision/{self.model.replace(':', '_')}/select"),
+                inputs=(
+                    DataRef(
+                        urn=f"urn:uritime:decision:choice:{hashlib.sha256(state_text.encode('utf-8')).hexdigest()[:12]}",
+                        role="choice_state",
+                    ),
+                ),
+                outputs=(DataRef(urn=f"urn:uritime:decision:verdict:{eid}", role="advisory_verdict"),),
+                status="succeeded",
+                repository=repository,
+                actor=f"model:{self.model}",
+                sensitivity="internal",
+                owner_principal=ctx.principal,
+                stage="completed",
+                log_type="audit",
+                summary=f"D1 choice advisory={primary_selected} (p={primary_score:.3f}, {elapsed_ms}ms)",
+                metadata={
+                    "advisory_only": True,
+                    "mode": "choice_questions",
+                    "selected_option": primary_selected,
+                    "confidence": round(primary_score, 6),
+                    "elapsed_ms": elapsed_ms,
+                    "question_ids": list(answers),
+                },
+                custody=Custody(
+                    commissioned_by=ctx.principal,
+                    executed_by=f"model:{self.model}",
+                    recipients=(ctx.principal,),
+                ),
+            )
+        )
+        return {
+            **base,
+            "status": status,
+            "model": str(reply.get("model") or self.model),
+            "answers": answers,
+            "probabilities": validated_probs,
+            "selected_option": primary_selected,
+            "confidence": round(primary_score, 6),
+            "elapsed_ms": elapsed_ms,
+            "decision_event_id": eid,
+        }

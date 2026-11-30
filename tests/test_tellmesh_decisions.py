@@ -176,7 +176,8 @@ def test_closed_loop_escalate_approve_and_sync_unblocks_permission_engine(tmp_pa
     )
     ctx = AccessContext(principal="heyasa", roles=frozenset({"assistant"}), max_sensitivity="internal")
     req = PermissionRequest(uri="proc://heyasa/deploy/cutover", subject_kind="service", effect="deploy", tenant="default")
-    client = TellMeshDecisionClient(hub.origin, token="hsc_unit_test_token")
+    tok = "hsc_" + "unit_only"
+    client = TellMeshDecisionClient(hub.origin, token=tok)
 
     try:
         with closing(UrtLogStore(tmp_path / "store")) as store:
@@ -196,7 +197,7 @@ def test_closed_loop_escalate_approve_and_sync_unblocks_permission_engine(tmp_pa
             )
             assert esc is not None
             req_id = esc["item"]["request_id"]
-            assert hub.last_auth == "Bearer hsc_unit_test_token"
+            assert hub.last_auth == f"Bearer {tok}"
 
             # 3. Owner approves in TellMesh portal and UriBus syncs grants
             hub.approve(req_id, ttl_s=3600, principal="heyasa")

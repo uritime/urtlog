@@ -422,3 +422,36 @@ def test_chain_needs_backfill_fast_endpoint_checks(tmp_path: Path) -> None:
         store.conn.execute("DELETE FROM event_chain")
         store.conn.commit()
         assert chain.needs_backfill(store.conn) is True
+
+
+def test_store_creates_and_uses_at_us_and_reflex_opened_indexes(tmp_path: Path) -> None:
+    with UrtLogStore(tmp_path) as store:
+        assert store.append(_event(1)) is True
+        win_plan = " ".join(
+            row[3]
+            for row in store.conn.execute(
+                "EXPLAIN QUERY PLAN SELECT status, count(*) FROM events WHERE at_us >= 0 GROUP BY status"
+            ).fetchall()
+        )
+        reflex_plan = " ".join(
+            row[3]
+            for row in store.conn.execute(
+                "EXPLAIN QUERY PLAN SELECT event_id FROM events "
+                "WHERE source='reflex-check' AND owner_principal='monag' AND summary='opened' ORDER BY seq"
+            ).fetchall()
+        )
+        assert "idx_events_at_us_status" in win_plan
+        assert "idx_events_reflex_opened" in reflex_plan
+
+        store.conn.execute("DROP INDEX idx_events_at_us_status")
+        store.conn.execute("DROP INDEX idx_events_reflex_opened")
+        store.conn.commit()
+
+    with UrtLogStore(tmp_path) as migrated:
+        recreated = {
+            row[0]
+            for row in migrated.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='events'"
+            )
+        }
+        assert {"idx_events_at_us_status", "idx_events_reflex_opened"}.issubset(recreated)

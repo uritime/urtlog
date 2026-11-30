@@ -77,6 +77,9 @@ CREATE INDEX IF NOT EXISTS idx_events_source_repo ON events(source, repository, 
 CREATE INDEX IF NOT EXISTS idx_events_uri_parts ON events(uri_scheme, uri_service, uri_process, uri_action);
 CREATE INDEX IF NOT EXISTS idx_events_causation ON events(causation_id);
 CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id, at_us);
+CREATE INDEX IF NOT EXISTS idx_events_at_us_status ON events(at_us, status, source);
+CREATE INDEX IF NOT EXISTS idx_events_reflex_opened ON events(owner_principal, seq)
+    WHERE source = 'reflex-check' AND summary = 'opened';
 
 CREATE TABLE IF NOT EXISTS event_urns (
     event_id TEXT NOT NULL REFERENCES events(event_id) ON DELETE CASCADE,
@@ -216,6 +219,15 @@ _REQUIRED_TABLES = frozenset(
         "uribus_idempotency",
     }
 )
+_REQUIRED_EVENT_INDEXES: dict[str, str] = {
+    "idx_events_at_us_status": (
+        "CREATE INDEX IF NOT EXISTS idx_events_at_us_status ON events(at_us, status, source)"
+    ),
+    "idx_events_reflex_opened": (
+        "CREATE INDEX IF NOT EXISTS idx_events_reflex_opened ON events(owner_principal, seq) "
+        "WHERE source = 'reflex-check' AND summary = 'opened'"
+    ),
+}
 
 
 def _is_sqlite_lock_error(exc: sqlite3.OperationalError) -> bool:
@@ -261,6 +273,22 @@ class UrtLogStore:
             if _REQUIRED_TABLES.issubset(existing_tables):
                 self.conn.execute("PRAGMA foreign_keys=ON")
                 self.conn.execute("PRAGMA synchronous=NORMAL")
+                existing_indexes = {
+                    row[0]
+                    for row in self.conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='events'"
+                    )
+                }
+                missing_indexes = [
+                    ddl for name, ddl in _REQUIRED_EVENT_INDEXES.items() if name not in existing_indexes
+                ]
+                if missing_indexes:
+                    def _create_missing_indexes() -> None:
+                        with self.conn:
+                            for ddl in missing_indexes:
+                                self.conn.execute(ddl)
+
+                    _run_with_lock_retry(_create_missing_indexes)
             else:
                 schema = (
                     _SCHEMA_SQL + event_journal.SCHEMA + chain.SCHEMA + settlements.SCHEMA + uribus_idempotency.SCHEMA

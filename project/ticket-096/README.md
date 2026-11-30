@@ -12,6 +12,7 @@ Optimize `UrtLogStore` open and single-record append paths without altering hash
 - Replace the full-table `LEFT JOIN` scan in `chain.needs_backfill()` with an `O(1)` endpoint check (`oldest` + `newest` `seq`) so opening large already-chained SQLite stores avoids full table scans.
 - Reuse a single `_event_connection()` across `_event_transaction()` and `_recover_event_journal()` inside `_append_record()` instead of opening and configuring two SQLite connections per append.
 - Set `PRAGMA temp_store=MEMORY` and `PRAGMA cache_size=-4096` on initialized connections.
+- Add `idx_events_at_us_status` and partial `idx_events_reflex_opened` covering indexes with one-time zero-lock-on-reopen migration for existing stores.
 
 ## Acceptance criteria
 

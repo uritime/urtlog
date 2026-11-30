@@ -92,11 +92,16 @@ def backfill(conn: sqlite3.Connection) -> int:
 
 
 def needs_backfill(conn: sqlite3.Connection) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM events e LEFT JOIN event_chain c ON c.event_id = e.event_id "
-        "WHERE c.event_id IS NULL LIMIT 1"
-    ).fetchone()
-    return row is not None
+    """Fast O(1) check whether legacy/unchained rows exist at either end of events."""
+    oldest = conn.execute("SELECT event_id FROM events ORDER BY seq ASC LIMIT 1").fetchone()
+    if oldest is None:
+        return False
+    if conn.execute("SELECT 1 FROM event_chain WHERE event_id=?", (oldest[0],)).fetchone() is None:
+        return True
+    newest = conn.execute("SELECT event_id FROM events ORDER BY seq DESC LIMIT 1").fetchone()
+    return newest is not None and conn.execute(
+        "SELECT 1 FROM event_chain WHERE event_id=?", (newest[0],)
+    ).fetchone() is None
 
 
 def missing_archive_indexes(conn: sqlite3.Connection):

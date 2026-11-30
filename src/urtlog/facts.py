@@ -12,7 +12,13 @@ from typing import TextIO
 from urllib.error import HTTPError, URLError
 
 from .adapters import adapt_reflex_analysis
-from .decision import ABSTENTION_OPTIONS, _post_loopback_json, _validate_probabilities, oqllm_origin
+from .decision import (
+    ABSTENTION_OPTIONS,
+    _post_loopback_json,
+    _validate_loopback_origin,
+    _validate_probabilities,
+    oqllm_origin,
+)
 from .dsl import DataRef, OperationUri, UrtEventRecord, UrtTime, parse_utc_us
 from .store import UrtLogStore
 
@@ -113,7 +119,8 @@ def _advise(store, first, post_json):
     started_ns = time.monotonic_ns()
     failure = None
     try:
-        reply = post_json(oqllm_origin(), "/v1/decide", packet, ADVICE_TIMEOUT_SECONDS)
+        origin = _validate_loopback_origin(oqllm_origin())
+        reply = post_json(origin, "/v1/decide", packet, ADVICE_TIMEOUT_SECONDS)
         scores = _validate_probabilities(reply.get("probabilities", {}).get("diagnosis"), set(OPTIONS))
     except (ValueError, AttributeError, TypeError, OverflowError, OSError, HTTPException) as exc:
         failure = _advice_failure(exc)

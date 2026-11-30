@@ -434,3 +434,21 @@ def test_retry_facts_exponential_backoff_and_cap(tmp_path, monkeypatch):
     assert _advice_backoff_us(10) == MAX_ADVICE_BACKOFF_US and calls == [
         "ops.snapshot", "ops.snapshot", "dev.build", "ops.snapshot", "dev.build"
     ]
+
+
+def test_facts_validates_loopback_oqllm_origin_and_normalizes_trailing_slash(tmp_path, monkeypatch):
+    seen = []
+
+    def capture(origin, path, packet, timeout):
+        seen.append((origin, path))
+        return {"probabilities": {"diagnosis": {k: int(k == "CHECK_PRODUCER") for k in OPTIONS}}}
+
+    monkeypatch.setenv("URTLOG_OQLLM_URL", "http://127.0.0.1:19437/")
+    with UrtLogStore(tmp_path) as store:
+        assert observe_check(store, sample(1), principal="ops", post_json=capture)["advice"] == "received"
+        monkeypatch.setenv("URTLOG_OQLLM_URL", "http://192.0.2.10:11437")
+        rejected = observe_check(store, sample(2, operation="dev.lint"), principal="ops", post_json=capture)
+        assert rejected["advice"] == "pending" and rejected["reason"] == "ValueError"
+        err = store.get_record(rejected["error_event_id"])
+        assert err.metadata["failure_kind"] == "invalid_response"
+    assert seen == [("http://127.0.0.1:19437", "/v1/decide")]

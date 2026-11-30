@@ -1,6 +1,7 @@
 """Built-in loopback REST API and JSON-RPC 2.0 MCP Server (aligned with `wellmanifest/mcp`, zero external deps)."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -14,6 +15,14 @@ from urllib.parse import parse_qs, urlsplit
 from .adapters import PolyglotUriCatalog
 from .decision import UrtDecisionAdvisor
 from .delegation import DelegationTask, compile_task_mcp_registry
+from .delegation_runtime import (
+    ArgumentConstraintError,
+    OperationNotFoundError,
+    OperationUnavailableError,
+    RegistryExpiredError,
+    RegistryValidationError,
+    TaskRegistryEnforcer,
+)
 from .dsl import parse_dsl_line, parse_utc_us
 from .evaluation import (
     build_operation_evaluation,
@@ -94,6 +103,8 @@ class UrtServiceFacade:
             "proc://uribus/system/ping",
             lambda args, env: {"pong": True, "node": "urtlog-rest", "echo": args},
         )
+        self._task_enforcers: OrderedDict[tuple[str, str], tuple[str, TaskRegistryEnforcer]] = OrderedDict()
+        self._max_task_enforcers = 64
 
     def uribus_status(self, ctx: AccessContext) -> dict[str, Any]:
         return {**self.uribus.status(), "principal": ctx.principal}
@@ -137,9 +148,59 @@ class UrtServiceFacade:
         if "grants" in params or "capability_grants" in params:
             raise ValueError("caller-supplied grants are forbidden; host permission_engine is authoritative")
         task = DelegationTask.from_dict(params)
-        return compile_task_mcp_registry(
+        surface = compile_task_mcp_registry(
             self.store, self.registry, self.permission_engine, ctx, task
-        ).to_dict()
+        )
+        payload = surface.to_dict()
+        ops = surface.mcp_registry.get("operations", ())
+        if 1 <= len(ops) <= 128:
+            enforcer = TaskRegistryEnforcer(
+                payload,
+                expected_digest=surface.registry_digest,
+                expected_urn=surface.registry_urn,
+                store=self.store,
+                principal=ctx.principal,
+                task_id=surface.task_id,
+                repository=task.repository,
+            )
+            now_us = _now_us()
+            expired_keys = [
+                key for key, (_, existing) in self._task_enforcers.items()
+                if existing.is_expired(now_us=now_us)
+            ]
+            for key in expired_keys:
+                self._task_enforcers.pop(key, None)
+            cache_key = (surface.task_id, surface.registry_digest.lower())
+            self._task_enforcers[cache_key] = (ctx.principal, enforcer)
+            self._task_enforcers.move_to_end(cache_key)
+            while len(self._task_enforcers) > self._max_task_enforcers:
+                self._task_enforcers.popitem(last=False)
+        return payload
+
+    def authorize_task_call(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+        for forbidden in ("grants", "capability_grants", "registry", "mcp_registry"):
+            if forbidden in params:
+                raise ValueError(f"caller-supplied {forbidden} is forbidden; server-compiled registry is authoritative")
+        task_id = str(params.get("task_id") or "").strip()
+        registry_digest = str(params.get("registry_digest") or "").strip().lower()
+        operation_ref = str(
+            params.get("operation_ref") or params.get("operation_id") or params.get("uri") or ""
+        ).strip()
+        if not task_id or not registry_digest or not operation_ref:
+            raise ValueError("task_id, registry_digest, and operation_ref are required")
+        arguments = params.get("arguments")
+        if arguments is not None and not isinstance(arguments, dict):
+            raise ArgumentConstraintError("arguments must be an object mapping")
+        entry = self._task_enforcers.get((task_id, registry_digest))
+        if entry is None:
+            raise PermissionError("compiled task registry not found for task_id and registry_digest")
+        owner_principal, enforcer = entry
+        if owner_principal != ctx.principal:
+            raise PermissionError("compiled task registry belongs to a different principal")
+        expected_urn = str(params.get("registry_urn") or "").strip().lower()
+        if expected_urn and expected_urn != enforcer.registry_urn.lower():
+            raise PermissionError("registry_urn does not match compiled task registry")
+        return enforcer.authorize_call(operation_ref, arguments or {})
 
     def registry_search(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
         items = self.registry.search(
@@ -472,6 +533,15 @@ def build_rest_server(
                         return self._send(200, facade.uribus_recover(ctx, body))
                     if parsed.path == "/v1/delegation/mcp-registry":
                         return self._send(200, facade.compile_task_registry(ctx, body))
+                    if parsed.path == "/v1/delegation/authorize":
+                        try:
+                            return self._send(200, facade.authorize_task_call(ctx, body))
+                        except (RegistryExpiredError, OperationUnavailableError, PermissionError) as exc:
+                            return self._send(403, {"allowed": False, "code": type(exc).__name__, "error": str(exc)})
+                        except OperationNotFoundError as exc:
+                            return self._send(404, {"allowed": False, "code": type(exc).__name__, "error": str(exc)})
+                        except (ArgumentConstraintError, RegistryValidationError, ValueError) as exc:
+                            return self._send(400, {"allowed": False, "code": type(exc).__name__, "error": str(exc)})
                     return self._send(404, {"error": "not_found", "path": parsed.path})
             except (BrokenPipeError, ConnectionResetError):
                 return
@@ -688,6 +758,21 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "urtlog_authorize_task_call",
+        "description": "Validate an operation invocation fail-closed against the server-cached TaskRegistryEnforcer compiled by urtlog_compile_task_registry.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["task_id", "registry_digest", "operation_ref"],
+            "properties": {
+                "task_id": {"type": "string"},
+                "registry_digest": {"type": "string"},
+                "registry_urn": {"type": "string"},
+                "operation_ref": {"type": "string"},
+                "arguments": {"type": "object"},
+            },
+        },
+    },
 ]
 
 
@@ -793,6 +878,8 @@ class UrtMcpServer:
                     data = self.facade.events_table(self.ctx, args)
                 elif name == "urtlog_compile_task_registry":
                     data = self.facade.compile_task_registry(self.ctx, args)
+                elif name == "urtlog_authorize_task_call":
+                    data = self.facade.authorize_task_call(self.ctx, args)
                 else:
                     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"unknown tool: {name}"}}
                 return {

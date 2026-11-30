@@ -375,3 +375,62 @@ def test_reflex_readback_does_not_create_fresh_evidence_or_hide_derived_proposal
         counts = dict(store.conn.execute("SELECT kind, count(*) FROM events GROUP BY kind"))
         assert counts == {"intent": 1, "log": 1}
     assert [record.kind for record in adapt_reflex_analysis(report)] == ["log", "intent"]
+
+
+def test_retry_facts_honors_urtlog_oqllm_url_env(tmp_path, monkeypatch):
+    monkeypatch.delenv("URTLOG_OQLLM_URL", raising=False)
+    seen = []
+
+    def capture(origin, path, packet, timeout):
+        seen.append((origin, path))
+        return {"probabilities": {"diagnosis": {k: int(k == "CHECK_PRODUCER") for k in OPTIONS}}}
+
+    with UrtLogStore(tmp_path) as store:
+        assert observe_check(store, sample(1), principal="ops", post_json=capture)["advice"] == "received"
+        monkeypatch.setenv("URTLOG_OQLLM_URL", "http://127.0.0.1:11449")
+        observe_check(store, sample(2, operation="dev.test"), principal="ops", defer_advice=True)
+        retried = retry_facts(store, principal="ops", post_json=capture)
+        assert len(retried) == 1 and retried[0]["advice"] == "received"
+    assert seen == [("http://127.0.0.1:11437", "/v1/decide"), ("http://127.0.0.1:11449", "/v1/decide")]
+
+
+def test_retry_facts_exponential_backoff_and_cap(tmp_path, monkeypatch):
+    from urtlog.facts import MAX_ADVICE_BACKOFF_US, _advice_backoff_us
+
+    wall_ns = 1_800_000_000_000_000_000
+    now = [wall_ns]
+    monkeypatch.setattr("urtlog.facts.time.time_ns", lambda: now[0])
+    monkeypatch.setattr("urtlog.facts.time.monotonic_ns", lambda: now[0] - wall_ns)
+    calls = []
+
+    def fail_503(origin, path, packet, limit):
+        calls.append(packet["state"]["check"])
+        raise HTTPError(origin + path, 503, "offline", {}, None)
+
+    with UrtLogStore(tmp_path) as store:
+        first = observe_check(store, sample(1), principal="ops", post_json=fail_503)
+        err1 = store.get_record(first["error_event_id"])
+        assert (err1.metadata["consecutive_failures"], err1.metadata["backoff_seconds"]) == (1, 60)
+        assert err1.metadata["retry_not_before_us"] == wall_ns // 1000 + 60_000_000
+
+        now[0] += 60_000_000_000
+        second, = retry_facts(store, principal="ops", limit=1, post_json=fail_503)
+        err2 = store.get_record(second["error_event_id"])
+        assert (err2.metadata["consecutive_failures"], err2.metadata["backoff_seconds"]) == (2, 120)
+        assert err2.metadata["retry_not_before_us"] == now[0] // 1000 + 120_000_000
+
+        # At +60s we are still inside the 120s backoff window: must skip backed-off episode and still serve ready ones.
+        now[0] += 60_000_000_000
+        before = store.conn.execute("SELECT count(*) FROM events").fetchone()[0]
+        assert retry_facts(store, principal="ops", limit=1, post_json=fail_503) == []
+        assert store.conn.execute("SELECT count(*) FROM events").fetchone()[0] == before
+        ready = observe_check(store, sample(2, operation="dev.build"), principal="ops", defer_advice=True)
+        retried, = retry_facts(store, principal="ops", limit=1, post_json=fail_503)
+        assert retried["episode"] == ready["episode"]
+
+        now[0] += 60_000_000_000
+        third, = [r for r in retry_facts(store, principal="ops", limit=2, post_json=fail_503) if r["episode"] == first["episode"]]
+        assert store.get_record(third["error_event_id"]).metadata["backoff_seconds"] == 240
+    assert _advice_backoff_us(10) == MAX_ADVICE_BACKOFF_US and calls == [
+        "ops.snapshot", "ops.snapshot", "dev.build", "ops.snapshot", "dev.build"
+    ]

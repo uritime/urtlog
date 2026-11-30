@@ -12,13 +12,14 @@ from typing import TextIO
 from urllib.error import HTTPError, URLError
 
 from .adapters import adapt_reflex_analysis
-from .decision import ABSTENTION_OPTIONS, _post_loopback_json, _validate_probabilities
+from .decision import ABSTENTION_OPTIONS, _post_loopback_json, _validate_probabilities, oqllm_origin
 from .dsl import DataRef, OperationUri, UrtEventRecord, UrtTime, parse_utc_us
 from .store import UrtLogStore
 
 SOURCE = "reflex-check"
 ADVICE_TIMEOUT_SECONDS = 35
 ADVICE_BACKOFF_US = 60_000_000
+MAX_ADVICE_BACKOFF_US = 1_800_000_000
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}")
 OPTIONS = {
     "CHECK_ENVIRONMENT": "Inspect the project's declared dependencies and the actual development environment.",
@@ -62,17 +63,32 @@ def _advice_failure(exc):
     return details
 
 
+def _advice_backoff_us(consecutive_failures: int) -> int:
+    """Compute bounded exponential retry backoff from consecutive failures."""
+    if consecutive_failures <= 1:
+        return ADVICE_BACKOFF_US
+    return min(ADVICE_BACKOFF_US * (1 << min(consecutive_failures - 1, 5)), MAX_ADVICE_BACKOFF_US)
+
+
+def _episode_attempt_state(store: UrtLogStore, episode_id: str) -> tuple[int | None, int]:
+    row = store.conn.execute(
+        """SELECT MAX(CASE WHEN status='started' THEN at_us END),
+                  SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END)
+           FROM events
+           WHERE source='oqllm-fact-attempt' AND run_id=?""",
+        (episode_id,),
+    ).fetchone()
+    return row[0], int(row[1] or 0)
+
+
 def _advise(store, first, post_json):
     receipt_id = "fact-advice-" + first.event_id
     existing = store.get_record(receipt_id)
     if existing:
         return {"advice": "recorded", "receipt": receipt_id, "choice": existing.metadata["choice"]}
     now = time.time_ns() // 1000
-    last = store.conn.execute(
-        "SELECT MAX(at_us) FROM events WHERE source='oqllm-fact-attempt' AND status='started' AND run_id=?",
-        (first.event_id,),
-    ).fetchone()[0]
-    if last is not None and now - last < ADVICE_BACKOFF_US:
+    last, failed_count = _episode_attempt_state(store, first.event_id)
+    if last is not None and now - last < _advice_backoff_us(failed_count):
         return {"advice": "pending", "reason": "retry_backoff"}
     attempt_id = f"fact-attempt-{_id(first.event_id, str(now))}"
     uri = OperationUri.parse("subllm://decision/d1_3b/fact-review")
@@ -97,7 +113,7 @@ def _advise(store, first, post_json):
     started_ns = time.monotonic_ns()
     failure = None
     try:
-        reply = post_json("http://127.0.0.1:11437", "/v1/decide", packet, ADVICE_TIMEOUT_SECONDS)
+        reply = post_json(oqllm_origin(), "/v1/decide", packet, ADVICE_TIMEOUT_SECONDS)
         scores = _validate_probabilities(reply.get("probabilities", {}).get("diagnosis"), set(OPTIONS))
     except (ValueError, AttributeError, TypeError, OverflowError, OSError, HTTPException) as exc:
         failure = _advice_failure(exc)
@@ -107,13 +123,21 @@ def _advise(store, first, post_json):
     elapsed_ms = round(duration_us / 1000, 2)
     timing = {"attempt_id": attempt_id, "elapsed_ms": elapsed_ms, "timeout_seconds": ADVICE_TIMEOUT_SECONDS}
     if failure is not None:
+        next_failures = failed_count + 1
+        next_backoff_us = _advice_backoff_us(next_failures)
         error_id = attempt_id + "-failed"
         store.append(UrtEventRecord(
             event_id=error_id, kind="log", source="oqllm-fact-attempt", urt=interval, uri=uri,
             repository=first.repository, actor=first.actor, owner_principal=first.owner_principal,
             status="failed", causation_id=attempt_id, run_id=first.event_id, inputs=first.outputs,
             summary=failure["failure_kind"],
-            metadata={**timing, **failure, "retry_not_before_us": now + ADVICE_BACKOFF_US},
+            metadata={
+                **timing,
+                **failure,
+                "consecutive_failures": next_failures,
+                "backoff_seconds": next_backoff_us // 1_000_000,
+                "retry_not_before_us": now + next_backoff_us,
+            },
         ))
         return {"advice": "pending", "reason": failure["error_type"], "error_event_id": error_id,
                 "attempt_id": attempt_id, "elapsed_ms": elapsed_ms}
@@ -298,6 +322,8 @@ def ingest_analysis_facts(store, analysis, *, principal):
 
 def retry_facts(store, *, principal, limit=20, post_json=_post_loopback_json):
     """Retry current pending failures, including a crash after persisting the observation."""
+    if limit <= 0:
+        return []
     rows = store.conn.execute(
         """SELECT e.event_id, e.run_id FROM events e
            WHERE e.source=? AND e.owner_principal=? AND e.summary='opened'
@@ -307,14 +333,17 @@ def retry_facts(store, *, principal, limit=20, post_json=_post_loopback_json):
              AND NOT EXISTS (SELECT 1 FROM events t WHERE t.run_id=e.event_id
                              AND t.source='oqllm-fact-attempt' AND t.status='started' AND t.at_us>?)
            ORDER BY COALESCE((SELECT MAX(t.at_us) FROM events t
-                              WHERE t.run_id=e.event_id AND t.source='oqllm-fact-attempt' AND t.status='started'), 0), e.seq
-           LIMIT ?""", (SOURCE, principal, time.time_ns() // 1000 - ADVICE_BACKOFF_US, limit),
+                              WHERE t.run_id=e.event_id AND t.source='oqllm-fact-attempt' AND t.status='started'), 0), e.seq""",
+        (SOURCE, principal, time.time_ns() // 1000 - ADVICE_BACKOFF_US),
     ).fetchall()
     results = []
     for eid, scope in rows:
         advice = _advise_active(store, scope, eid, post_json)
-        if advice:
-            results.append({"episode": eid, **advice})
+        if not advice or advice.get("reason") == "retry_backoff":
+            continue
+        results.append({"episode": eid, **advice})
+        if len(results) >= limit:
+            break
     return results
 
 

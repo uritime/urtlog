@@ -46,6 +46,7 @@ from .table_view import (
     resolve_terminal_width,
 )
 from .uribus import PayloadTooLargeError, UriBus, UriBusError
+from .uribus_task_bridge import active_caller_context, register_facade_uribus_handlers
 
 
 def package_version() -> str:
@@ -114,6 +115,7 @@ class UrtServiceFacade:
             "proc://uribus/system/ping",
             lambda args, env: {"pong": True, "node": "urtlog-rest", "echo": args},
         )
+        register_facade_uribus_handlers(self)
         self._task_enforcers: OrderedDict[tuple[str, str], tuple[str, TaskRegistryEnforcer]] = OrderedDict()
         self._task_receipts: dict[tuple[str, str], str] = {}
         self._max_task_enforcers = 64
@@ -128,19 +130,20 @@ class UrtServiceFacade:
         args = params.get("arguments")
         if args is not None and not isinstance(args, dict):
             raise ValueError("arguments must be an object")
-        return self.uribus.call(
-            uri,
-            args or {},
-            actor=ctx.principal,
-            roles=ctx.roles,
-            tenant=params.get("tenant"),
-            idempotency_key=params.get("idempotency_key") or params.get("idempotencyKey"),
-            sensitivity=params.get("sensitivity"),
-            placement_mode=params.get("placement_mode"),
-            causation_id=params.get("causation_id"),
-            parent_run_id=params.get("parent_run_id"),
-            plan_only=bool(params.get("plan_only") or params.get("planOnly", False)),
-        )
+        with active_caller_context(ctx):
+            return self.uribus.call(
+                uri,
+                args or {},
+                actor=ctx.principal,
+                roles=ctx.roles,
+                tenant=params.get("tenant"),
+                idempotency_key=params.get("idempotency_key") or params.get("idempotencyKey"),
+                sensitivity=params.get("sensitivity"),
+                placement_mode=params.get("placement_mode"),
+                causation_id=params.get("causation_id"),
+                parent_run_id=params.get("parent_run_id"),
+                plan_only=bool(params.get("plan_only") or params.get("planOnly", False)),
+            )
 
     def uribus_recover(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
         return self.uribus.recover_unsettled_plans(

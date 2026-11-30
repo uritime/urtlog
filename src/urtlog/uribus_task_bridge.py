@@ -1,0 +1,79 @@
+"""Bridge UrtServiceFacade permissions, registry, tasks, decisions, and evals onto UriBus."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Iterator
+
+from .security import AccessContext
+from .service_permissions import register_service_permission_handler
+
+_ACTIVE_URIBUS_CALLER: ContextVar[AccessContext | None] = ContextVar("urtlog_uribus_caller", default=None)
+
+FACADE_URIBUS_HANDLERS: tuple[str, ...] = (
+    "proc://uribus/permissions/check",
+    "proc://uribus/delegation/compile",
+    "proc://uribus/delegation/authorize",
+    "proc://uribus/delegation/approval/register",
+    "proc://uribus/delegation/approval/revoke",
+    "proc://uribus/registry/search",
+    "proc://uribus/registry/poa",
+    "proc://uribus/task/plan",
+    "proc://uribus/task/execute",
+    "proc://uribus/task/status",
+    "proc://uribus/decision/d1",
+    "proc://uribus/eval/record",
+    "proc://uribus/eval/circuit-breaker",
+    "proc://uribus/eval/scorecard",
+)
+
+
+@contextmanager
+def active_caller_context(ctx: AccessContext) -> Iterator[None]:
+    """Bind the authenticated facade caller AccessContext for nested UriBus handler dispatch."""
+    token = _ACTIVE_URIBUS_CALLER.set(ctx)
+    try:
+        yield
+    finally:
+        _ACTIVE_URIBUS_CALLER.reset(token)
+
+
+def _resolve_caller_ctx(env: Any) -> AccessContext:
+    """Return the active caller context only if its principal matches `env.actor`; never escalate."""
+    actor = str(getattr(env, "actor", "") or "system")
+    current = _ACTIVE_URIBUS_CALLER.get()
+    if current is not None and current.principal == actor:
+        return current
+    return AccessContext(principal=actor, roles=frozenset(), groups=frozenset(), max_sensitivity="internal")
+
+
+def register_facade_uribus_handlers(facade: Any) -> None:
+    """Expose unified service/device/app/code operations on UriBus with PLAN->LOG auditing."""
+    bus = facade.uribus
+    register_service_permission_handler(
+        bus,
+        facade.permission_engine,
+        uri="proc://uribus/permissions/check",
+        allowed_roles=("ops", "admin", "system", "assistant", "node"),
+        ctx_resolver=_resolve_caller_ctx,
+    )
+    ops_roles = ("ops", "admin", "system")
+    read_roles = ("ops", "admin", "system", "assistant")
+    discover_roles = ("ops", "admin", "system", "assistant", "node")
+    specs: tuple[tuple[str, tuple[str, ...], Any], ...] = (
+        ("proc://uribus/delegation/compile", ops_roles, lambda a, e: facade.compile_task_registry(_resolve_caller_ctx(e), dict(a))),
+        ("proc://uribus/delegation/authorize", read_roles, lambda a, e: facade.authorize_task_call(_resolve_caller_ctx(e), dict(a))),
+        ("proc://uribus/delegation/approval/register", ops_roles, lambda a, e: facade.register_approval_receipt(_resolve_caller_ctx(e), dict(a))),
+        ("proc://uribus/delegation/approval/revoke", ops_roles, lambda a, e: facade.revoke_approval_receipt(_resolve_caller_ctx(e), dict(a))),
+        ("proc://uribus/registry/search", discover_roles, lambda a, e: facade.registry_search(_resolve_caller_ctx(e), dict(a))),
+        ("proc://uribus/registry/poa", discover_roles, lambda a, e: facade.poa_registry(_resolve_caller_ctx(e), limit=int(a.get("limit", 64)))),
+        ("proc://uribus/task/plan", read_roles, lambda a, e: facade.task_plan(_resolve_caller_ctx(e), dict(a))),
+        ("proc://uribus/task/execute", ops_roles, lambda a, e: facade.task_execute(_resolve_caller_ctx(e), dict(a))),
+        ("proc://uribus/task/status", read_roles, lambda a, e: facade.task_status(_resolve_caller_ctx(e), dict(a))),
+        ("proc://uribus/decision/d1", read_roles, lambda a, e: facade.decide_d1(_resolve_caller_ctx(e), dict(a))),
+        ("proc://uribus/eval/record", ("ops", "admin", "system", "node"), lambda a, e: facade.eval_record(_resolve_caller_ctx(e), dict(a))),
+        ("proc://uribus/eval/circuit-breaker", discover_roles, lambda a, e: facade.eval_circuit_breaker(_resolve_caller_ctx(e), dict(a))),
+        ("proc://uribus/eval/scorecard", read_roles, lambda a, e: facade.eval_scorecard(_resolve_caller_ctx(e), dict(a))),
+    )
+    for uri, roles, handler in specs:
+        bus.register_handler(uri, handler, allowed_roles=roles, sensitivity="internal", store_result_in_vault=False)

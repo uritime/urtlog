@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .adapters import PolyglotUriCatalog
 from .decision import UrtDecisionAdvisor
+from .delegation import DelegationTask, compile_task_mcp_registry
 from .dsl import parse_dsl_line, parse_utc_us
 from .evaluation import (
     build_operation_evaluation,
@@ -23,6 +24,7 @@ from .evaluation import (
 from .executor import UrtExecutor
 from .registry import UnifiedRegistry
 from .security import AccessContext, UrnVault
+from .service_permissions import ServicePermissionEngine
 from .store import UrtLogStore
 from .table_view import (
     TableFilter,
@@ -72,6 +74,7 @@ class UrtServiceFacade:
         decision_model: str = "d1:3b",
         decision_transport: str = "oqllm",
         decision_url: str | None = None,
+        permission_engine: ServicePermissionEngine | None = None,
     ) -> None:
         self.store = store
         self.vault = vault
@@ -83,6 +86,9 @@ class UrtServiceFacade:
         self.decision_model = decision_model
         self.decision_transport = decision_transport
         self.decision_url = decision_url
+        self.permission_engine = permission_engine or ServicePermissionEngine(
+            security_policy=self.store.policy, store=self.store
+        )
         self.uribus = UriBus(store, vault=vault, catalog=self.catalog, node_id="urtlog-rest")
         self.uribus.register_handler(
             "proc://uribus/system/ping",
@@ -126,6 +132,14 @@ class UrtServiceFacade:
             ctx, catalog=self.catalog, allowed_effects=self.advisory_effects,
             include_mutating_proposals=self.include_mutating_proposals, limit=limit,
         )
+
+    def compile_task_registry(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+        if "grants" in params or "capability_grants" in params:
+            raise ValueError("caller-supplied grants are forbidden; host permission_engine is authoritative")
+        task = DelegationTask.from_dict(params)
+        return compile_task_mcp_registry(
+            self.store, self.registry, self.permission_engine, ctx, task
+        ).to_dict()
 
     def registry_search(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
         items = self.registry.search(
@@ -448,6 +462,8 @@ def build_rest_server(
                         return self._send(200, facade.uribus_call(ctx, body))
                     if parsed.path == "/v1/uribus/recover":
                         return self._send(200, facade.uribus_recover(ctx, body))
+                    if parsed.path == "/v1/delegation/mcp-registry":
+                        return self._send(200, facade.compile_task_registry(ctx, body))
                     return self._send(404, {"error": "not_found", "path": parsed.path})
             except PayloadTooLargeError as exc:
                 return self._send(413, {"code": exc.code, "message": str(exc)})
@@ -636,6 +652,32 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "urtlog_compile_task_registry",
+        "description": "Compile a short-lived, fail-closed wellmanifest.mcp/registry/v1 from URTLog history, ServicePermissionEngine, backing URLs, and bound URN resources.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["task_id"],
+            "properties": {
+                "task_id": {"type": "string"},
+                "goal": {"type": "string"},
+                "phase": {"type": "string", "enum": ["investigate", "plan", "execute", "verify", "review", "deploy"]},
+                "repository": {"type": "string"},
+                "op_prefixes": {"type": "array", "items": {"type": "string"}},
+                "systems": {"type": "array", "items": {"type": "string"}},
+                "resources": {"type": "array", "items": {"type": "object"}},
+                "placement": {"type": "string", "enum": ["local", "lan", "mesh", "cloud"]},
+                "tenant": {"type": "string"},
+                "lease_ref": {"type": "string"},
+                "approved": {"type": "boolean"},
+                "approval_receipt": {"type": "string"},
+                "trusted_node": {"type": "boolean"},
+                "ttl_seconds": {"type": "integer"},
+                "max_operations": {"type": "integer"},
+                "emit_plan_intent": {"type": "boolean"},
+            },
+        },
+    },
 ]
 
 
@@ -739,6 +781,8 @@ class UrtMcpServer:
                     data = self.facade.events_query(self.ctx, args)
                 elif name == "urtlog_table":
                     data = self.facade.events_table(self.ctx, args)
+                elif name == "urtlog_compile_task_registry":
+                    data = self.facade.compile_task_registry(self.ctx, args)
                 else:
                     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"unknown tool: {name}"}}
                 return {

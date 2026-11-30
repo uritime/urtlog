@@ -1,4 +1,4 @@
-"""Tests for UriBus facade task and delegation/permission bridge handlers."""
+"""Tests for UriBus facade permissions, registry, tasks, decisions, and evals."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -8,6 +8,7 @@ import pytest
 
 from urtlog import (
     AccessContext,
+    CapabilityGrant,
     RegistryEntry,
     ServicePermissionEngine,
     UnifiedRegistry,
@@ -42,17 +43,26 @@ def _seeded_facade(tmp_path: Path, store: UrtLogStore, reg: UnifiedRegistry) -> 
             "credential_refs": ["urn:tellmesh:cred:git-push"],
         }
     ]
-    grants = grants_from_tellmesh_routes(
-        [
-            {
-                "grant_id": "route-write",
-                "uri": "proc://tellmesh/repo/write",
-                "side_effects": True,
-                "allowed_roles": ["coder"],
-                "require_lease_for_mutating": True,
-                "require_approval_for_mutating": False,
-            }
-        ]
+    grants = (
+        *grants_from_tellmesh_routes(
+            [
+                {
+                    "grant_id": "route-write",
+                    "uri": "proc://tellmesh/repo/write",
+                    "side_effects": True,
+                    "allowed_roles": ["coder"],
+                    "require_lease_for_mutating": True,
+                    "require_approval_for_mutating": False,
+                }
+            ]
+        ),
+        CapabilityGrant(
+            grant_id="grant-cam-read",
+            subject_kind="device",
+            uri_pattern="tellmesh://device/cam-1/*",
+            allowed_effects=frozenset({"read"}),
+            allowed_roles=frozenset({"coder", "ops"}),
+        ),
     )
     sync_tellmesh_services_and_devices(
         reg,
@@ -100,31 +110,18 @@ def test_facade_uribus_task_plan_status_execute_and_brief_boundary(tmp_path: Pat
         assert refusal.value.code == "NO_HANDLER"
 
         dsl = "PLAN URT(at=2026-11-20T18:00:00Z) URI(proc://heyasa/planfile/diagnose/v1) URN_IN(none) URN_OUT(urn:uritime:diag:out) STATUS(planned)"
-        plan_res = facade.uribus_call(
-            ctx,
-            {"uri": "proc://uribus/task/plan", "arguments": {"dsl": dsl}, "idempotency_key": "plan-106"},
-        )
-        assert plan_res["ok"] is True
-        assert plan_res["result"]["dag_ok"] is True
+        plan_res = facade.uribus_call(ctx, {"uri": "proc://uribus/task/plan", "arguments": {"dsl": dsl}, "idempotency_key": "plan-106"})
+        assert plan_res["ok"] is True and plan_res["result"]["dag_ok"] is True
         before_replay = store.conn.execute("SELECT COUNT(*) FROM events WHERE source = 'uribus'").fetchone()[0]
-        replay = facade.uribus_call(
-            ctx,
-            {"uri": "proc://uribus/task/plan", "arguments": {"dsl": dsl}, "idempotency_key": "plan-106"},
-        )
-        after_replay = store.conn.execute("SELECT COUNT(*) FROM events WHERE source = 'uribus'").fetchone()[0]
+        replay = facade.uribus_call(ctx, {"uri": "proc://uribus/task/plan", "arguments": {"dsl": dsl}, "idempotency_key": "plan-106"})
         assert replay == {**plan_res, "replayed": True}
-        assert after_replay == before_replay
+        assert store.conn.execute("SELECT COUNT(*) FROM events WHERE source = 'uribus'").fetchone()[0] == before_replay
 
         status_res = facade.uribus_call(ctx, {"uri": "proc://uribus/task/status", "arguments": {}})
-        assert status_res["ok"] is True
-        assert status_res["result"]["dag_ok"] is True
-
+        assert status_res["ok"] is True and status_res["result"]["dag_ok"] is True
         exec_res = facade.uribus_call(ctx, {"uri": "proc://uribus/task/execute", "arguments": {"max_steps": 5}})
         assert exec_res["ok"] is True
-        uribus_rows = store.conn.execute(
-            "SELECT kind, COUNT(*) FROM events WHERE source = 'uribus' GROUP BY kind"
-        ).fetchall()
-        counts = dict(uribus_rows)
+        counts = dict(store.conn.execute("SELECT kind, COUNT(*) FROM events WHERE source = 'uribus' GROUP BY kind").fetchall())
         assert counts.get("intent", 0) >= 3 and counts.get("log", 0) >= 3
 
 
@@ -164,29 +161,17 @@ def test_facade_uribus_delegation_compile_authorize_and_acl_isolation(tmp_path: 
                     "task_id": "uribus-stage",
                     "registry_digest": digest,
                     "operation_ref": "proc://tellmesh/repo/write",
-                    "arguments": {
-                        "repository": "uritime/urtlog",
-                        "path": "src/urtlog/server.py",
-                        "lease_ref": "allocation-ticket-106",
-                    },
+                    "arguments": {"repository": "uritime/urtlog", "path": "src/urtlog/server.py", "lease_ref": "allocation-ticket-106"},
                 },
             },
         )
-        assert auth["ok"] is True
-        assert auth["result"]["allowed"] is True
-        assert auth["result"]["uri"] == "proc://tellmesh/repo/write"
+        assert auth["ok"] is True and auth["result"]["allowed"] is True and auth["result"]["uri"] == "proc://tellmesh/repo/write"
 
-        other_ctx = _ctx("other-agent")
         cross = facade.uribus_call(
-            other_ctx,
+            _ctx("other-agent"),
             {
                 "uri": "proc://uribus/delegation/authorize",
-                "arguments": {
-                    "task_id": "uribus-stage",
-                    "registry_digest": digest,
-                    "operation_ref": "proc://tellmesh/repo/write",
-                    "arguments": {},
-                },
+                "arguments": {"task_id": "uribus-stage", "registry_digest": digest, "operation_ref": "proc://tellmesh/repo/write", "arguments": {}},
             },
         )
         assert cross["ok"] is False
@@ -196,3 +181,74 @@ def test_facade_uribus_delegation_compile_authorize_and_acl_isolation(tmp_path: 
 
         fallback = _resolve_caller_ctx(_Env())
         assert fallback.principal == "spoofed-actor" and fallback.roles == frozenset()
+
+
+def test_facade_uribus_services_devices_permissions_registry_and_eval(tmp_path: Path) -> None:
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade, _ = _seeded_facade(tmp_path, store, reg)
+        ctx = _ctx()
+        handlers = set(facade.uribus_status(ctx)["handlers"])
+        assert set(FACADE_URIBUS_HANDLERS) <= handlers
+        assert "proc://uribus/telemetry/reuse-summary" in handlers
+        with pytest.raises(UriBusNotFoundError):
+            facade.uribus_call(ctx, {"uri": "proc://uribus/brief/get"})
+
+        code_perm = facade.uribus_call(
+            ctx,
+            {
+                "uri": "proc://uribus/permissions/check",
+                "arguments": {
+                    "uri": "proc://tellmesh/repo/write",
+                    "effect": "write",
+                    "lease_ref": "allocation-ticket-106",
+                    "payload": {"repository": "uritime/urtlog", "path": "src/urtlog/server.py"},
+                },
+            },
+        )
+        assert code_perm["ok"] is True and code_perm["result"]["allowed"] is True
+
+        cam_read = facade.uribus_call(
+            ctx,
+            {"uri": "proc://uribus/permissions/check", "arguments": {"uri": "tellmesh://device/cam-1/snapshot", "subject_kind": "device", "effect": "read"}},
+        )
+        assert cam_read["ok"] is True and cam_read["result"]["allowed"] is True
+
+        cam_mut = facade.uribus_call(
+            ctx,
+            {"uri": "proc://uribus/permissions/check", "arguments": {"uri": "tellmesh://device/cam-1/snapshot", "subject_kind": "device", "effect": "actuate"}},
+        )
+        assert cam_mut["ok"] is True and cam_mut["result"]["allowed"] is False
+
+        search = facade.uribus_call(ctx, {"uri": "proc://uribus/registry/search", "arguments": {"query": "tellmesh"}})
+        assert search["ok"] is True and search["result"]["count"] >= 1
+        poa = facade.uribus_call(ctx, {"uri": "proc://uribus/registry/poa", "arguments": {"limit": 16}})
+        assert poa["ok"] is True and poa["result"]["object"] == "poa.registry"
+
+        rec = facade.uribus_call(
+            ctx,
+            {
+                "uri": "proc://uribus/eval/record",
+                "arguments": {
+                    "subject_event_id": code_perm["log_event_id"],
+                    "target_urn": "urn:tellmesh:device:cam-1",
+                    "outcome": "succeeded",
+                    "executor": "coder-1",
+                    "progress_delta": 1,
+                    "repository": "uritime/urtlog",
+                },
+            },
+        )
+        assert rec["ok"] is True and rec["result"]["recorded"] is True
+        cb = facade.uribus_call(ctx, {"uri": "proc://uribus/eval/circuit-breaker", "arguments": {"target_urn": "urn:tellmesh:device:cam-1"}})
+        assert cb["ok"] is True and cb["result"]["tripped"] is False
+        sc = facade.uribus_call(ctx, {"uri": "proc://uribus/eval/scorecard", "arguments": {"repository": "uritime/urtlog"}})
+        assert sc["ok"] is True and "executors" in sc["result"]
+
+        guest = _ctx("guest", roles=frozenset({"guest"}), groups=frozenset())
+        assistant = _ctx("assistant", roles=frozenset({"assistant"}), groups=frozenset())
+        with pytest.raises(UriBusAuthError) as exc_reg:
+            facade.uribus_call(assistant, {"uri": "proc://uribus/delegation/approval/register", "arguments": {}})
+        assert exc_reg.value.status_http == 403
+        with pytest.raises(UriBusAuthError) as exc_eval:
+            facade.uribus_call(guest, {"uri": "proc://uribus/eval/record", "arguments": {}})
+        assert exc_eval.value.status_http == 403

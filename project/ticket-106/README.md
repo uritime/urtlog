@@ -8,22 +8,25 @@
 
 ## Goal and scope
 
-Wire real task planning/execution and delegation/permission operations on `UrtServiceFacade`
-onto `UriBus` (`PLAN -> LOG` with idempotency and ACL enforcement) via a new modular helper
-`src/urtlog/uribus_task_bridge.py`:
+Unify all 14 `UrtServiceFacade` control-plane operations (permissions, approvals,
+service/device/app/code discovery, task planning/execution, D1 decisions, and
+closed-loop evaluations/circuit-breaker) onto `UriBus` (`PLAN -> LOG` with idempotency
+and ACL enforcement) via `src/urtlog/uribus_task_bridge.py`:
 - Context-safe `active_caller_context(ctx)` + fail-closed `_resolve_caller_ctx(env)`
   (never escalates privileges when no active context matches `env.actor`).
-- Register `proc://uribus/delegation/compile`, `proc://uribus/delegation/authorize`,
-  `proc://uribus/task/plan`, `proc://uribus/task/execute`, and `proc://uribus/task/status`
-  on `facade.uribus`, preserving `proc://uribus/brief/get` as `NO_HANDLER`.
+- Register all 14 unified `FACADE_URIBUS_HANDLERS` (`permissions/check`,
+  `delegation/compile`, `delegation/authorize`, `delegation/approval/register`,
+  `delegation/approval/revoke`, `registry/search`, `registry/poa`, `task/plan`,
+  `task/execute`, `task/status`, `decision/d1`, `eval/record`, `eval/circuit-breaker`,
+  `eval/scorecard`) on `facade.uribus`, preserving `proc://uribus/brief/get` as `NO_HANDLER`.
 - Wire `register_facade_uribus_handlers(self)` and `active_caller_context(ctx)` into
   `src/urtlog/server.py`, with end-to-end tests in `tests/test_uribus_task_bridge.py`.
 
 ## Acceptance criteria
 
-- [x] AC-01: All 5 task & delegation procedures execute via `UriBus` with `PLAN -> LOG` audit records, idempotency replay, and fail-closed principal/role enforcement.
-- [x] AC-02: `proc://uribus/brief/get` remains unregistered (`NO_HANDLER`), and new Python files stay `<= 500` lines.
-- [x] AC-03: `tests/test_uribus_task_bridge.py`, `tests/test_uribus.py`, `tests/test_uribus_pilot.py`, `tests/test_delegation_runtime.py`, `./project/governance-check.sh`, and `wellman check` pass.
+- [x] AC-01: All 14 unified control-plane routes (`permissions`, `delegation`, `registry`, `task`, `decision`, `eval`) run via `UriBus` with `PLAN -> LOG` audit records, idempotency replay, and fail-closed principal/role enforcement.
+- [x] AC-02: `proc://uribus/brief/get` remains unregistered (`NO_HANDLER`), `src/urtlog/uribus_task_bridge.py` (`<= 165`L) and `tests/test_uribus_task_bridge.py` (`<= 290`L) stay strictly under 500 lines.
+- [x] AC-03: `tests/test_uribus_task_bridge.py`, `tests/test_uribus.py`, `tests/test_uribus_pilot.py`, `tests/test_delegation_runtime.py`, `tests/test_delegation_end_to_end.py`, `tests/test_service_permissions.py`, `tests/test_evaluation.py`, `./project/governance-check.sh`, and `wellman check` pass.
 
 ## Tracking boundary
 

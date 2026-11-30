@@ -361,11 +361,14 @@ def build_rest_server(
 
         def _send(self, code: int, obj: Any) -> None:
             body = json.dumps(obj, ensure_ascii=False, sort_keys=True).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length") or 0)
@@ -397,12 +400,15 @@ def build_rest_server(
                         result = facade.events_table(ctx, q)
                         if q.get("format") == "text":
                             body = (result["table"] + "\n").encode("utf-8")
-                            self.send_response(200)
-                            self.send_header("Content-Type", "text/plain; charset=utf-8")
-                            self.send_header("X-Urtlog-Last-Seq", str(result["last_seq"]))
-                            self.send_header("Content-Length", str(len(body)))
-                            self.end_headers()
-                            self.wfile.write(body)
+                            try:
+                                self.send_response(200)
+                                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                                self.send_header("X-Urtlog-Last-Seq", str(result["last_seq"]))
+                                self.send_header("Content-Length", str(len(body)))
+                                self.end_headers()
+                                self.wfile.write(body)
+                            except (BrokenPipeError, ConnectionResetError):
+                                pass
                             return
                         return self._send(200, result)
                     if parsed.path == "/v1/logic-tree":
@@ -437,6 +443,8 @@ def build_rest_server(
                     if parsed.path == "/v1/uribus/status":
                         return self._send(200, facade.uribus_status(ctx))
                     return self._send(404, {"error": "not_found", "path": parsed.path})
+            except (BrokenPipeError, ConnectionResetError):
+                return
             except UriBusError as exc:
                 return self._send(exc.status_http, exc.as_dict())
             except Exception as exc:
@@ -465,6 +473,8 @@ def build_rest_server(
                     if parsed.path == "/v1/delegation/mcp-registry":
                         return self._send(200, facade.compile_task_registry(ctx, body))
                     return self._send(404, {"error": "not_found", "path": parsed.path})
+            except (BrokenPipeError, ConnectionResetError):
+                return
             except PayloadTooLargeError as exc:
                 return self._send(413, {"code": exc.code, "message": str(exc)})
             except UriBusError as exc:

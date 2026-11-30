@@ -1,0 +1,29 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-088",
+  "summary": "Apply durable idempotency to URI Bus dispatch and recovery",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-088/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/uribus.py",
+    "tests/test_uribus.py",
+    "tests/test_uribus_pilot.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [
+    "ticket-086",
+    "ticket-089"
+  ],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

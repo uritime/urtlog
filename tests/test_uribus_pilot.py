@@ -334,3 +334,38 @@ def test_plan_to_log_metrics_and_rest_mcp_cli_pilot(tmp_path: Path) -> None:
         cli_main(["--state", str(state_dir), "uribus", "call", "--uri", "proc://uribus/sandbox/last-check", "--args-json", '{"service":"shs"}'])
     assert cli_main(["--state", str(state_dir), "--role", "assistant", "uribus", "call", "--uri", "proc://uribus/sandbox/last-check", "--args-json", '{"service":"shs"}']) == 0
     assert cli_main(["--state", str(state_dir), "--role", "assistant", "uribus", "call", "--uri", "proc://uribus/metrics/plan-to-log"]) == 0
+
+
+def test_recovery_claims_prepared_key_and_leaves_interrupted_execution_unsettled(tmp_path):
+    class Interrupted(BaseException):
+        pass
+
+    uri = "proc://example/service/read"
+    attempts = []
+
+    def read_status(args, env):
+        attempts.append(args["name"])
+        if args["name"] == "interrupted":
+            raise Interrupted
+        return {"observed": args["name"]}
+
+    with UrtLogStore(tmp_path) as store, closing(UriBus(store)) as bus:
+        bus.register_handler(uri, read_status, allowed_roles=("ops",))
+        opts = {"actor": "alice", "roles": ("ops",)}
+        planned = bus.call(uri, {"name": "prepared"}, idempotency_key="prepared", plan_only=True, **opts)
+        again = bus.call(uri, {"name": "prepared"}, idempotency_key="prepared", plan_only=True, **opts)
+        assert again == {**planned, "replayed": True}
+        with pytest.raises(Interrupted):
+            bus.call(uri, {"name": "interrupted"}, idempotency_key="interrupted", **opts)
+
+    with UrtLogStore(tmp_path) as store, closing(UriBus(store)) as bus:
+        bus.register_handler(uri, read_status, allowed_roles=("ops",))
+        recovered = bus.recover_unsettled_plans(_ctx("alice", roles=frozenset({"ops"})), reexecute=True)
+        assert recovered["recovered_count"] == 1
+        receipt = recovered["recovered"][0]
+        assert receipt["plan_event_id"] == planned["plan_event_id"]
+        assert receipt["command_id"] == planned["command_id"]
+        skipped, = recovered["skipped_claims"].values()
+        assert skipped == "in_progress"
+        assert bus.call(uri, {"name": "prepared"}, idempotency_key="prepared", **opts) == {**receipt, "replayed": True}
+    assert attempts == ["interrupted", "prepared"]

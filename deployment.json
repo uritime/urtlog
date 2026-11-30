@@ -1,0 +1,164 @@
+{
+  "$schema": "https://wellmanifest.dev/schemas/deployment/v1",
+  "schema": "wellmanifest.deployment/v1",
+  "id": "uritime-urtlog-3node-mesh",
+  "version": "0.4.0",
+  "description": "URTLog audit & telemetry bridge deployed across nvidia-212, willmos-70, and Jetson Orin .13.",
+  "environment": "production",
+  "source": {
+    "ref": "urtlog-main",
+    "repository": "https://github.com/uritime/urtlog",
+    "revision": "5d98f6d61909fd725048a0832aa04453032e67a0",
+    "artifactDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "entrypoint": "urtlog/cli.py"
+  },
+  "target": {
+    "bindingRef": "fleet:urtlog-3node-mesh",
+    "bindingDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "strategy": {
+    "type": "rolling",
+    "releaseMode": "immutable-release",
+    "minimumHealthySeconds": 20,
+    "maxUnavailablePercent": 34,
+    "onFailure": "rollback"
+  },
+  "preflight": {
+    "requiredChecks": [
+      "binding-current",
+      "source-exact",
+      "validator-receipt"
+    ],
+    "digitalTwin": {
+      "required": false,
+      "networkAccess": "none",
+      "productionCredentials": "forbidden",
+      "writableScope": "isolated-runtime-only"
+    },
+    "dryRunRequired": true,
+    "planHashAlgorithm": "sha256",
+    "failClosed": true
+  },
+  "authority": {
+    "mode": "external-grant",
+    "issuerRef": "ifuri-validator-agent",
+    "bindExactPlanHash": true,
+    "invalidateOnInputChange": true,
+    "singleUse": true
+  },
+  "apply": {
+    "executor": {
+      "adapter": "systemd-user-reconciler",
+      "capabilities": [
+        "health-verify",
+        "release-rollback"
+      ]
+    },
+    "idempotencyRequired": true,
+    "timeoutSeconds": 600,
+    "maxAttempts": 2
+  },
+  "verify": {
+    "activation": [
+      {
+        "id": "active-revision",
+        "endpointRef": "binding:active-runtime",
+        "assertion": "active-source-revision-match"
+      },
+      {
+        "id": "active-entrypoint",
+        "endpointRef": "binding:active-runtime",
+        "assertion": "active-entrypoint-match"
+      },
+      {
+        "id": "urtlog-health-smoke",
+        "endpointRef": "binding:origin",
+        "assertion": "contract-smoke"
+      }
+    ],
+    "origin": [
+      {
+        "id": "origin-health",
+        "endpointRef": "binding:origin",
+        "assertion": "healthy"
+      }
+    ],
+    "public": [
+      {
+        "id": "mesh-telemetry-health",
+        "endpointRef": "binding:public",
+        "assertion": "healthy"
+      }
+    ],
+    "content": {
+      "mode": "sha256",
+      "entrypointFromSource": true,
+      "requireSourceDigestMatch": true
+    },
+    "httpStatusOnlySufficient": false,
+    "timeoutSeconds": 120,
+    "onFailure": "applied_unverified"
+  },
+  "rollback": {
+    "contentMode": "activate-previous-release",
+    "automatic": true,
+    "triggers": [
+      "apply_failed",
+      "origin_verify_failed",
+      "public_verify_failed"
+    ],
+    "verifyAfter": true,
+    "maxAttempts": 2,
+    "onFailure": "needs_human",
+    "dnsBoundary": "human-only"
+  },
+  "secrets": {
+    "resolution": "executor-vault",
+    "valuesForbidden": true,
+    "references": []
+  },
+  "receipt": {
+    "schema": "wellmanifest.deployment-receipt/v1",
+    "required": true,
+    "inputHashRequired": true,
+    "secretsRedacted": true,
+    "allowedOutcomes": [
+      "verified",
+      "denied",
+      "preflight_failed",
+      "applied_unverified",
+      "rolled_back",
+      "rollback_failed",
+      "needs_human"
+    ]
+  },
+  "automation": {
+    "mode": "auto-update-pull",
+    "trigger": "validator-merge-receipt",
+    "scheduleSeconds": 300,
+    "requireValidatorAttestation": true,
+    "driftPolicy": "reconcile",
+    "fleetTargets": [
+      {
+        "nodeRef": "nvidia-212",
+        "runtime": "systemd",
+        "bindingRef": "binding:urtlog-nvidia"
+      },
+      {
+        "nodeRef": "willmos-70",
+        "runtime": "systemd",
+        "bindingRef": "binding:urtlog-mini"
+      },
+      {
+        "nodeRef": "orin-13",
+        "runtime": "systemd",
+        "bindingRef": "binding:urtlog-orin"
+      }
+    ],
+    "guards": {
+      "maxLoadRatio": 2.0,
+      "minFreeDiskBytes": 1073741824,
+      "rollbackOnHealthFail": true
+    }
+  }
+}

@@ -4,6 +4,7 @@ from __future__ import annotations
 import gzip
 import json
 import sqlite3
+import tracemalloc
 from pathlib import Path
 
 from urtlog import chain
@@ -257,3 +258,44 @@ def test_slow_settlement_backfill_allows_concurrent_appends(tmp_path, monkeypatc
         finally:
             appended.set()
         assert pending.result(timeout=5) == {"plan-a": "canceled"}
+
+
+def test_verify_large_live_chain_uses_bounded_python_memory(tmp_path):
+    db = sqlite3.connect(tmp_path / "large.sqlite3")
+    with db:
+        db.executescript(chain.SCHEMA)
+        db.execute("CREATE TABLE events(event_id TEXT PRIMARY KEY, record_json TEXT)")
+        payload = json.dumps({"message": "x" * (64 * 1024)})
+        previous = chain.GENESIS
+        for index in range(128):
+            event_id = str(index)
+            digest = chain.link_hash(previous, payload)
+            db.execute("INSERT INTO events VALUES (?, ?)", (event_id, payload))
+            db.execute(
+                "INSERT INTO event_chain(event_id, prev_hash, chain_hash) VALUES (?, ?, ?)",
+                (event_id, previous, digest),
+            )
+            previous = digest
+
+    tracemalloc.start()
+    try:
+        outcome = chain.verify(db)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+        db.close()
+
+    assert outcome["ok"] and outcome["head"] == previous and outcome["links"] == 128
+    assert peak < 2 * 1024 * 1024
+
+
+def test_verify_merges_interleaving_archive_checkpoints_and_live_rows(tmp_path):
+    store = UrtLogStore(tmp_path)
+    for index, day in enumerate((0, 5, 2, 7)):
+        store.append(_rec(index, at_us=T0 + day * DAY))
+    original = store.verify_chain()
+    store.compact(keep_days=6, now_us=T0 + 7 * DAY, vacuum=False)
+    store.compact(keep_days=3, now_us=T0 + 7 * DAY, vacuum=False)
+    outcome = store.verify_chain()
+    assert outcome["ok"] and outcome["head"] == original["head"]
+    assert (outcome["archives"], outcome["archived_links"], outcome["links"]) == (2, 2, 4)

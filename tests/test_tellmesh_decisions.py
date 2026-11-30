@@ -12,13 +12,15 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from urtlog import AccessContext
+from urtlog import AccessContext, ApprovalReceipt, ApprovalReceiptRegistry, sign_approval_receipt
+from urtlog.dsl import format_utc_us
 from urtlog.service_permissions import CapabilityGrant, PermissionRequest, ServicePermissionEngine
 from urtlog.store import UrtLogStore
 from urtlog.tellmesh_decisions import (
     TellMeshDecisionClient,
     escalate_permission_denial,
     grants_from_approved_decisions,
+    infer_risk_class,
     register_tellmesh_decision_handlers,
     validate_tellmesh_origin,
 )
@@ -80,6 +82,9 @@ class _StubTellMeshHub:
                             "uri": body["uri"],
                             "subject_kind": body.get("subject_kind", "service"),
                             "effect": body.get("effect", "write"),
+                            "risk_class": body.get("risk_class"),
+                            "command_payload_sha256": body.get("command_payload_sha256"),
+                            "payload": body.get("payload"),
                             "tenant": body.get("tenant", "default"),
                             "summary": body.get("summary", ""),
                             "status": "pending",
@@ -98,12 +103,21 @@ class _StubTellMeshHub:
         host, port = self.httpd.server_address
         self.origin = f"http://{host}:{port}"
 
-    def approve(self, request_id: str, *, ttl_s: int = 3600, principal: str = "heyasa") -> None:
+    def approve(
+        self,
+        request_id: str,
+        *,
+        ttl_s: int = 3600,
+        principal: str = "heyasa",
+        approval_receipt: str | None = None,
+        require_approval_for_mutating: bool = False,
+        approval_mode: str = "optional",
+    ) -> None:
         now = int(time.time())
         with self._lock:
             it = self.items[request_id]
             it["status"] = "approved"
-            it["approval_receipt"] = f"rcpt_tm_{request_id}_signed"
+            it["approval_receipt"] = approval_receipt or f"rcpt_tm_{request_id}_signed"
             it["grant_expires_at"] = now + ttl_s
             it["route_grant"] = {
                 "grant_id": f"tellmesh-dec-{request_id}",
@@ -112,11 +126,18 @@ class _StubTellMeshHub:
                 "allowed_effects": ["read", it["effect"]],
                 "allowed_principals": [principal],
                 "allowed_roles": ["assistant", "ops", "admin", "node", "system"],
-                "require_approval_for_mutating": False,
-                "approval": "optional",
+                "require_approval_for_mutating": require_approval_for_mutating,
+                "approval": approval_mode,
                 "tenant": it["tenant"],
                 "expires_at": "2099-01-01T00:00:00Z",
             }
+
+    def revoke(self, request_id: str, *, revoked_by: str = "owner:tom", reason: str = "manual_revoke") -> None:
+        with self._lock:
+            it = self.items[request_id]
+            it["status"] = "revoked"
+            it["revoked_by"] = revoked_by
+            it["revoke_reason"] = reason
 
     def close(self) -> None:
         self.httpd.shutdown()
@@ -212,5 +233,188 @@ def test_closed_loop_escalate_approve_and_sync_unblocks_permission_engine(tmp_pa
             assert allowed.reason_code == "allowed"
             assert allowed.matched_grant == f"tellmesh-dec-{req_id}"
             assert allowed.audit_id
+    finally:
+        hub.close()
+
+
+def _signed_token(
+    *,
+    receipt_id: str,
+    principal: str,
+    uri_pattern: str,
+    effects: tuple[str, ...],
+    secret: str,
+    now: float,
+    risk_class: str = "boundary",
+) -> str:
+    unsigned = ApprovalReceipt(
+        receipt_id=receipt_id,
+        issuer="tellmesh.com",
+        approved_by="human:tom",
+        principal=principal,
+        uri_pattern=uri_pattern,
+        effects=effects,
+        issued_at=format_utc_us(int((now - 10) * 1_000_000)),
+        expires_at=format_utc_us(int((now + 1200) * 1_000_000)),
+        risk_class=risk_class,
+        jti=receipt_id,
+    )
+    return sign_approval_receipt(unsigned, secret).encode_token()
+
+
+def test_strict_verifier_rejects_unsigned_and_accepts_signed_receipts() -> None:
+    now = time.time()
+    secret = "placeholder-tellmesh-strict-secret"
+    verifier = ApprovalReceiptRegistry({"tellmesh.com": secret})
+    signed = _signed_token(
+        receipt_id="rcpt-signed-1",
+        principal="heyasa",
+        uri_pattern="proc://heyasa/deploy/cutover",
+        effects=("deploy",),
+        secret=secret,
+        now=now,
+    )
+    forged = _signed_token(
+        receipt_id="rcpt-forged-1",
+        principal="heyasa",
+        uri_pattern="proc://heyasa/deploy/cutover",
+        effects=("deploy",),
+        secret="placeholder-wrong-forged-secret",
+        now=now,
+    )
+    valid_grant = {
+        "grant_id": "tellmesh-dec-signed",
+        "subject_kind": "service",
+        "uri_pattern": "proc://heyasa/deploy/cutover",
+        "allowed_effects": ["read", "deploy"],
+        "allowed_principals": ["heyasa"],
+        "allowed_roles": ["assistant"],
+        "require_approval_for_mutating": True,
+        "approval": "required",
+        "tenant": "default",
+        "expires_at": "2099-01-01T00:00:00Z",
+    }
+    items = [
+        {"request_id": "d_legacy", "status": "approved", "effect": "deploy", "approval_receipt": "rcpt_tm_legacy", "grant_expires_at": now + 600, "route_grant": valid_grant},
+        {"request_id": "d_forged", "status": "approved", "effect": "deploy", "approval_receipt": forged, "grant_expires_at": now + 600, "route_grant": valid_grant},
+        {"request_id": "d_signed", "status": "approved", "effect": "deploy", "approval_receipt": signed, "grant_expires_at": now + 600, "route_grant": valid_grant},
+    ]
+    grants, receipts = grants_from_approved_decisions(items, now_epoch=now, receipt_verifier=verifier)
+    assert len(grants) == 1
+    assert receipts == {"d_signed": signed}
+
+
+def test_strict_closed_loop_escalation_redaction_and_revocation_sync(tmp_path: Path) -> None:
+    hub = _StubTellMeshHub()
+    secret = "placeholder-tellmesh-loop-secret"
+    verifier = ApprovalReceiptRegistry({"tellmesh.com": secret})
+    base_grant = CapabilityGrant(
+        grant_id="base-cutover-strict",
+        subject_kind="service",
+        uri_pattern="proc://heyasa/deploy/cutover",
+        allowed_effects=frozenset({"read", "deploy"}),
+        allowed_principals=frozenset({"heyasa"}),
+        allowed_roles=frozenset({"assistant"}),
+        require_approval_for_mutating=True,
+        approval="required",
+        tenant="default",
+    )
+    ctx = AccessContext(principal="heyasa", roles=frozenset({"assistant"}), max_sensitivity="internal")
+    req = PermissionRequest(
+        uri="proc://heyasa/deploy/cutover",
+        subject_kind="service",
+        effect="deploy",
+        tenant="default",
+        payload={"release": "v2", "api_key": "placeholder-secret-value-never-send"},
+    )
+    revoked_callbacks: list[str] = []
+    client = TellMeshDecisionClient(hub.origin, token="placeholder-client-bearer-token")
+
+    try:
+        with closing(UrtLogStore(tmp_path / "store")) as store:
+            verifier.store = store
+            engine = ServicePermissionEngine([base_grant], store=store, receipt_verifier=verifier)
+            bus = UriBus(store, node_id="test-bus")
+            register_tellmesh_decision_handlers(
+                bus,
+                engine,
+                client,
+                receipt_verifier=verifier,
+                on_revoke=revoked_callbacks.append,
+            )
+
+            assert infer_risk_class("read", "service") == "read_only"
+            assert infer_risk_class("write", "service") == "reversible"
+            assert infer_risk_class("deploy", "service") == "boundary"
+
+            denied = engine.evaluate(ctx, req)
+            assert not denied.allowed and denied.requires_approval
+
+            esc = escalate_permission_denial(
+                denied, req, client, source="heyasa", repository="heyasa/heyasa", ticket="ticket-105", store=store, actor="heyasa"
+            )
+            assert esc is not None
+            item = esc["item"]
+            assert item["risk_class"] == "boundary"
+            assert isinstance(item["command_payload_sha256"], str) and len(item["command_payload_sha256"]) == 64
+            assert "api_key" not in item["payload"]
+            assert item["payload"]["api_key_redacted"] == "[REDACTED]"
+
+            req_id = item["request_id"]
+            token = _signed_token(
+                receipt_id="rcpt-sync-1",
+                principal="heyasa",
+                uri_pattern="proc://heyasa/deploy/cutover",
+                effects=("deploy",),
+                secret=secret,
+                now=time.time(),
+            )
+            hub.approve(
+                req_id,
+                ttl_s=3600,
+                principal="heyasa",
+                approval_receipt=token,
+                require_approval_for_mutating=True,
+                approval_mode="required",
+            )
+            sync1 = bus.call("proc://tellmesh/decisions/sync", {"tenant": "default"}, actor="heyasa", roles=("assistant",))
+            assert sync1["result"]["strict_receipt_verification"] is True
+            assert sync1["result"]["active_grants"] == 1
+            assert verifier.get_receipt("rcpt-sync-1") is not None
+
+            # Evaluate with signed receipt -> allowed
+            allowed = engine.evaluate(
+                ctx,
+                PermissionRequest(
+                    uri="proc://heyasa/deploy/cutover",
+                    subject_kind="service",
+                    effect="deploy",
+                    tenant="default",
+                    approval_receipt=token,
+                ),
+            )
+            assert allowed.allowed is True
+
+            # Owner revokes decision on TellMesh -> sync propagates revocation and blocks subsequent call
+            hub.revoke(req_id, revoked_by="owner:tom", reason="abort-deploy")
+            sync2 = bus.call("proc://tellmesh/decisions/sync", {"tenant": "default"}, actor="heyasa", roles=("assistant",))
+            assert sync2["result"]["revoked_count"] == 1
+            assert sync2["result"]["revoked_receipts"] == ["rcpt-sync-1"]
+            assert sync2["result"]["active_grants"] == 0
+            assert revoked_callbacks == ["rcpt-sync-1"]
+            assert verifier.is_revoked("rcpt-sync-1") is True
+
+            blocked = engine.evaluate(
+                ctx,
+                PermissionRequest(
+                    uri="proc://heyasa/deploy/cutover",
+                    subject_kind="service",
+                    effect="deploy",
+                    tenant="default",
+                    approval_receipt=token,
+                ),
+            )
+            assert blocked.allowed is False
+            assert blocked.reason_code == "approval_receipt_revoked"
     finally:
         hub.close()

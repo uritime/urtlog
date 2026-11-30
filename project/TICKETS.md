@@ -106,5 +106,6 @@ The native allocator maintains this ticket index.
 | **ticket-102** | [`README.md`](./ticket-102/README.md) | - | - | - | - | - |
 | **ticket-103** | [`README.md`](./ticket-103/README.md) | - | - | - | - | - |
 | **ticket-104** | [`README.md`](./ticket-104/README.md) | - | - | - | - | - |
+| **ticket-105** | [`README.md`](./ticket-105/README.md) | - | - | - | - | - |
 | **ticket-106** | [`README.md`](./ticket-106/README.md) | - | - | - | - | - |
 <!-- AUTO:TICKET_INDEX:END -->

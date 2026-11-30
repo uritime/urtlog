@@ -8,21 +8,82 @@ import json
 import os
 import threading
 import time
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
+from .approval_receipts import (
+    APPROVAL_RECEIPT_TOKEN_PREFIX,
+    SUBACTOR_APPLY_GRANT_ALG,
+    VALID_RISK_CLASSES,
+    ApprovalReceipt,
+    ApprovalReceiptRegistry,
+    _b64url_decode,
+    hash_command_payload,
+    is_subactor_apply_grant_token,
+)
 from .delegation_runtime import grants_from_tellmesh_routes
 from .dsl import Custody, OperationUri, UrtEventRecord, UrtTime, parse_utc_us
 from .mesh_comm import CommandEnvelope
-from .service_permissions import CapabilityGrant, PermissionDecision, PermissionRequest, ServicePermissionEngine
+from .service_permissions import (
+    MUTATING_EFFECTS,
+    VALID_EFFECT_CLASSES,
+    CapabilityGrant,
+    PermissionDecision,
+    PermissionRequest,
+    ServicePermissionEngine,
+)
 from .store import UrtLogStore
 from .uribus import UriBus
 
 TELLMESH_DECISION_SCHEMA = "tellmesh.autonomy-decision/v1"
 DEFAULT_TELLMESH_ORIGIN = "https://tellmesh.com"
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_SECRET_PAYLOAD_KEYS = frozenset(
+    {
+        "token",
+        "access_token",
+        "refresh_token",
+        "password",
+        "passwd",
+        "secret",
+        "secret_value",
+        "api_key",
+        "private_key",
+        "credential_value",
+    }
+)
+
+
+def infer_risk_class(effect: str, subject_kind: str = "service") -> str:
+    """Classify an operation request into ADR-003 risk classes (`read_only|reversible|boundary|governance`)."""
+    eff = str(effect or "read").strip().lower()
+    kind = str(subject_kind or "service").strip().lower()
+    if eff == "read":
+        return "read_only"
+    if eff in {"deploy", "actuate", "exec"} or kind in {"device", "code_service"}:
+        return "boundary"
+    return "reversible"
+
+
+def _sanitize_payload(value: Any) -> Any:
+    """Recursively strip/redact secret-bearing keys so escalation metadata is safe for TellMesh."""
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for raw_key, item in value.items():
+            key = str(raw_key)
+            if key == "secret_value_visible":
+                cleaned[key] = False
+                continue
+            if key.lower() in _SECRET_PAYLOAD_KEYS:
+                cleaned[f"{key}_redacted"] = "[REDACTED]"
+                continue
+            cleaned[key] = _sanitize_payload(item)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_payload(item) for item in value]
+    return value
 
 
 class TellMeshDecisionError(RuntimeError):
@@ -126,6 +187,8 @@ class TellMeshDecisionClient:
         subject_kind: str = "service",
         effect: str = "write",
         risk_tier: str = "medium",
+        risk_class: str | None = None,
+        command_payload_sha256: str | None = None,
         source: str = "urtlog",
         repository: str | None = None,
         ticket: str | None = None,
@@ -135,6 +198,7 @@ class TellMeshDecisionClient:
         ttl_s: int = 86400,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        safe_payload = _sanitize_payload(dict(payload or {}))
         body: dict[str, Any] = {
             "source": source,
             "uri": uri,
@@ -144,8 +208,12 @@ class TellMeshDecisionClient:
             "summary": summary,
             "tenant": tenant,
             "ttl_s": int(ttl_s),
-            "payload": dict(payload or {}),
+            "payload": safe_payload,
         }
+        if risk_class:
+            body["risk_class"] = risk_class
+        if command_payload_sha256:
+            body["command_payload_sha256"] = command_payload_sha256
         if repository:
             body["repository"] = repository
         if ticket:
@@ -197,12 +265,18 @@ def escalate_permission_denial(
     ticket: str | None = None,
     summary: str | None = None,
     risk_tier: str = "medium",
+    risk_class: str | None = None,
     store: UrtLogStore | None = None,
     actor: str = "urn:uritime:urtlog:service:permissions",
 ) -> dict[str, Any] | None:
-    """Escalate an approval-required denial to TellMesh; ignore hard policy denials."""
+    """Escalate an approval-required denial to TellMesh with secret-free payload hashing and ADR-003 risk class."""
     if decision.allowed or not decision.requires_approval:
         return None
+    eff_risk_class = str(risk_class or infer_risk_class(request.effect, request.subject_kind)).strip()
+    if eff_risk_class not in VALID_RISK_CLASSES:
+        raise ValueError(f"invalid risk_class: {eff_risk_class!r}")
+    safe_payload = _sanitize_payload(dict(request.payload or {}))
+    payload_hash = hash_command_payload(safe_payload)
     idem_key = _deterministic_idempotency_key(
         source=source,
         uri=request.uri,
@@ -219,12 +293,14 @@ def escalate_permission_denial(
         subject_kind=request.subject_kind,
         effect=request.effect,
         risk_tier=risk_tier,
+        risk_class=eff_risk_class,
+        command_payload_sha256=payload_hash,
         source=source,
         repository=repository,
         ticket=ticket,
         tenant=request.tenant,
         requested_by=actor,
-        payload=request.payload,
+        payload=safe_payload,
         idempotency_key=idem_key,
     )
     item = res.get("item") if isinstance(res.get("item"), Mapping) else {}
@@ -243,11 +319,62 @@ def escalate_permission_denial(
             owner_principal=actor,
             repository=repository,
             summary=f"TellMesh decision requested {req_id} for {request.uri}",
-            metadata={"request_id": req_id, "target_uri": request.uri, "idempotency_key": idem_key},
+            metadata={
+                "request_id": req_id,
+                "target_uri": request.uri,
+                "idempotency_key": idem_key,
+                "risk_class": eff_risk_class,
+                "command_payload_sha256": payload_hash,
+            },
             custody=Custody(commissioned_by=actor, executed_by="tellmesh:permissions-hub"),
         )
         store.append(rec)
     return res
+
+
+def _is_supported_receipt_token(receipt: str) -> bool:
+    return (
+        receipt.startswith("rcpt_tm_")
+        or receipt.startswith(APPROVAL_RECEIPT_TOKEN_PREFIX)
+        or receipt.startswith("{")
+        or is_subactor_apply_grant_token(receipt)
+    )
+
+
+def _extract_receipt_principal_fallback(receipt: str) -> str:
+    try:
+        return ApprovalReceipt.parse(receipt).principal
+    except ValueError:
+        pass
+    if is_subactor_apply_grant_token(receipt):
+        try:
+            payload = json.loads(_b64url_decode(receipt.split(".")[1]).decode("utf-8"))
+            return str(payload.get("actor") or "").strip()
+        except Exception:
+            return ""
+    return ""
+
+
+def _extract_revoked_receipt_id(item: Mapping[str, Any]) -> str | None:
+    explicit = str(item.get("receipt_id") or "").strip()
+    if explicit:
+        return explicit
+    raw_receipt = str(item.get("approval_receipt") or "").strip()
+    if not raw_receipt:
+        return None
+    try:
+        return ApprovalReceipt.parse(raw_receipt).receipt_id
+    except ValueError:
+        pass
+    if is_subactor_apply_grant_token(raw_receipt):
+        try:
+            payload = json.loads(_b64url_decode(raw_receipt.split(".")[1]).decode("utf-8"))
+            jti = str(payload.get("jti") or "").strip()
+            if jti:
+                return jti
+        except Exception:
+            return None
+    return raw_receipt
 
 
 def grants_from_approved_decisions(
@@ -255,9 +382,12 @@ def grants_from_approved_decisions(
     *,
     now_epoch: float | None = None,
     default_tenant: str = "default",
+    receipt_verifier: ApprovalReceiptRegistry | None = None,
+    register_receipts: bool = False,
 ) -> tuple[tuple[CapabilityGrant, ...], dict[str, str]]:
     """Convert non-expired approved TellMesh decision records into `(grants, {request_id: receipt})`."""
     now = float(time.time() if now_epoch is None else now_epoch)
+    now_us = int(now * 1_000_000)
     routes: list[Mapping[str, Any]] = []
     receipts: dict[str, str] = {}
     for item in items:
@@ -267,7 +397,7 @@ def grants_from_approved_decisions(
             continue
         req_id = str(item.get("request_id") or "").strip()
         receipt = str(item.get("approval_receipt") or "").strip()
-        if not req_id or not receipt.startswith("rcpt_tm_"):
+        if not req_id or not receipt or not _is_supported_receipt_token(receipt):
             continue
         exp = _parse_epoch(item.get("grant_expires_at"))
         route = item.get("route_grant")
@@ -280,6 +410,49 @@ def grants_from_approved_decisions(
         uri_pattern = str(route.get("uri_pattern") or route.get("uri") or "").strip()
         if not uri_pattern:
             continue
+        if receipt_verifier is not None:
+            if receipt.startswith("rcpt_tm_"):
+                continue
+            raw_principals = route.get("allowed_principals")
+            principal = ""
+            if isinstance(raw_principals, (list, tuple)) and raw_principals:
+                principal = str(raw_principals[0] or "").strip()
+            if not principal:
+                principal = str(item.get("principal") or item.get("requested_by") or "").strip()
+            if not principal:
+                principal = _extract_receipt_principal_fallback(receipt)
+            if not principal:
+                continue
+            item_effect = str(item.get("effect") or "").strip().lower()
+            route_effects = [
+                str(e).strip().lower() for e in (route.get("allowed_effects") or ()) if str(e).strip()
+            ]
+            mut_effects = [e for e in route_effects if e in MUTATING_EFFECTS]
+            eff_effect = (
+                item_effect
+                if item_effect in VALID_EFFECT_CLASSES
+                else (mut_effects[0] if mut_effects else "mutating")
+            )
+            tenant = str(route.get("tenant") or item.get("tenant") or default_tenant).strip() or default_tenant
+            subject_kind = str(route.get("subject_kind") or item.get("subject_kind") or "").strip() or None
+            grant_id = str(route.get("grant_id") or "").strip() or None
+            ver = receipt_verifier.verify_for_request(
+                receipt,
+                principal=principal,
+                uri=uri_pattern,
+                effect=eff_effect,
+                tenant=tenant,
+                subject_kind=subject_kind,
+                grant_id=grant_id,
+                now_us=now_us,
+            )
+            if not ver.valid:
+                continue
+            if register_receipts:
+                try:
+                    receipt_verifier.register_receipt(receipt, actor="tellmesh:permissions-hub", now_us=now_us)
+                except PermissionError:
+                    continue
         routes.append(route)
         receipts[req_id] = receipt
     grants = grants_from_tellmesh_routes(routes, default_tenant=default_tenant) if routes else ()
@@ -293,15 +466,42 @@ def register_tellmesh_decision_handlers(
     *,
     base_grants: Iterable[CapabilityGrant] | None = None,
     allowed_roles: tuple[str, ...] = ("assistant", "ops", "admin", "node", "system"),
+    receipt_verifier: ApprovalReceiptRegistry | None = None,
+    on_revoke: Callable[[str], None] | None = None,
 ) -> None:
     """Register `proc://tellmesh/decisions/sync` and `proc://tellmesh/decisions/request` on UriBus."""
     pinned_base = tuple(engine.grants if base_grants is None else base_grants)
     sync_lock = threading.Lock()
+    verifier = receipt_verifier if receipt_verifier is not None else getattr(engine, "receipt_verifier", None)
 
     def _sync(args: dict[str, Any], env: CommandEnvelope) -> dict[str, Any]:
         tenant = str(args.get("tenant") or env.tenant or "default").strip() or "default"
+        revoked_ids: list[str] = []
+        if verifier is not None:
+            revoked_items = client.list_decisions(
+                status="revoked", source=args.get("source"), limit=int(args.get("limit", 100))
+            )
+            for item in revoked_items:
+                rid = _extract_revoked_receipt_id(item)
+                if not rid:
+                    continue
+                if not verifier.is_revoked(rid):
+                    verifier.revoke(
+                        rid,
+                        revoked_by=str(item.get("revoked_by") or "tellmesh:permissions-hub"),
+                        reason=str(item.get("revoke_reason") or "tellmesh_revoked"),
+                    )
+                if on_revoke is not None:
+                    on_revoke(rid)
+                revoked_ids.append(rid)
+
         items = client.list_decisions(status="approved", source=args.get("source"), limit=int(args.get("limit", 100)))
-        dynamic_grants, receipts = grants_from_approved_decisions(items, default_tenant=tenant)
+        dynamic_grants, receipts = grants_from_approved_decisions(
+            items,
+            default_tenant=tenant,
+            receipt_verifier=verifier,
+            register_receipts=(verifier is not None),
+        )
         with sync_lock:
             merged: dict[str, CapabilityGrant] = {g.grant_id: g for g in pinned_base}
             for grant in dynamic_grants:
@@ -314,6 +514,9 @@ def register_tellmesh_decision_handlers(
             "active_grants": len(dynamic_grants),
             "total_grants": len(engine.grants),
             "receipts": receipts,
+            "revoked_count": len(revoked_ids),
+            "revoked_receipts": revoked_ids,
+            "strict_receipt_verification": verifier is not None,
             "synced_at": int(time.time()),
         }
 
@@ -322,18 +525,24 @@ def register_tellmesh_decision_handlers(
         summary = str(args.get("summary") or "").strip()
         if not uri or not summary:
             raise ValueError("uri and summary are required")
+        effect = str(args.get("effect") or "write")
+        subject_kind = str(args.get("subject_kind") or "service")
+        payload = args.get("payload") if isinstance(args.get("payload"), Mapping) else {}
+        safe_payload = _sanitize_payload(dict(payload))
         return client.request_decision(
             uri=uri,
             summary=summary,
-            subject_kind=str(args.get("subject_kind") or "service"),
-            effect=str(args.get("effect") or "write"),
+            subject_kind=subject_kind,
+            effect=effect,
             risk_tier=str(args.get("risk_tier") or "medium"),
+            risk_class=args.get("risk_class") or infer_risk_class(effect, subject_kind),
+            command_payload_sha256=args.get("command_payload_sha256") or hash_command_payload(safe_payload),
             source=str(args.get("source") or "uribus"),
             repository=args.get("repository"),
             ticket=args.get("ticket"),
             tenant=str(args.get("tenant") or env.tenant or "default"),
             requested_by=str(args.get("requested_by") or env.actor),
-            payload=args.get("payload") if isinstance(args.get("payload"), Mapping) else {},
+            payload=safe_payload,
             ttl_s=int(args.get("ttl_s", 86400)),
             idempotency_key=args.get("idempotency_key"),
         )
@@ -349,6 +558,7 @@ __all__ = [
     "TellMeshDecisionError",
     "escalate_permission_denial",
     "grants_from_approved_decisions",
+    "infer_risk_class",
     "register_tellmesh_decision_handlers",
     "validate_tellmesh_origin",
 ]

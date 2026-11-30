@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+from heapq import merge
 import json
 import os
 import sqlite3
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 GENESIS = "0" * 64
 
@@ -190,7 +191,7 @@ def archive_removed(
 def verify(conn: sqlite3.Connection) -> dict[str, Any]:
     """Recompute the full chain (archives + live store). Never modifies state."""
     problems: list[dict[str, Any]] = []
-    links: list[dict[str, Any]] = []
+    archived_streams: list[Iterator[dict[str, Any]]] = []
     archives = conn.execute(
         "SELECT seq, archive_path, archive_sha256 FROM event_chain_checkpoints ORDER BY seq"
     ).fetchall()
@@ -199,53 +200,67 @@ def verify(conn: sqlite3.Connection) -> dict[str, Any]:
         if not path.is_file():
             problems.append({"code": "URTLOG-CHAIN-ARCHIVE-MISSING", "checkpoint": seq, "path": archive_path})
             continue
-        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        with path.open("rb") as stream:
+            actual = hashlib.file_digest(stream, "sha256").hexdigest()
         if actual != expected:
             problems.append({"code": "URTLOG-CHAIN-ARCHIVE-DIGEST", "checkpoint": seq, "path": archive_path})
             continue
-        links.extend(_read_archive(path))
-    links.extend(
+        archived_streams.append(_read_archive(path))
+    live = (
         {"chain_seq": r[0], "event_id": r[1], "prev_hash": r[2], "chain_hash": r[3], "record_json": r[4]}
         for r in conn.execute(
             "SELECT c.chain_seq, c.event_id, c.prev_hash, c.chain_hash, e.record_json "
             "FROM event_chain c LEFT JOIN events e ON e.event_id = c.event_id ORDER BY c.chain_seq"
         )
     )
-    links.sort(key=lambda item: item["chain_seq"])
     unlinked = conn.execute(
         "SELECT count(*) FROM events e LEFT JOIN event_chain c ON c.event_id = e.event_id WHERE c.event_id IS NULL"
     ).fetchone()[0]
     if unlinked:
         problems.append({"code": "URTLOG-CHAIN-UNLINKED", "events": unlinked})
-    prev = GENESIS
-    for item in links:
-        if item["record_json"] is None:
-            problems.append({"code": "URTLOG-CHAIN-RECORD-MISSING", "event_id": item["event_id"],
-                             "chain_seq": item["chain_seq"]})
-            break
-        if item["prev_hash"] != prev:
-            problems.append({"code": "URTLOG-CHAIN-BROKEN", "event_id": item["event_id"],
-                             "chain_seq": item["chain_seq"]})
-            break
-        if link_hash(prev, item["record_json"]) != item["chain_hash"]:
-            problems.append({"code": "URTLOG-CHAIN-RECORD-CHANGED", "event_id": item["event_id"],
-                             "chain_seq": item["chain_seq"]})
-            break
-        prev = item["chain_hash"]
+    link_count = 0
+    archived_count = 0
+    previous = GENESIS
+    failed = False
+    # Every retention checkpoint is already sorted on chain_seq. A checkpoint
+    # can interleave with live rows and other archives when timestamps arrive late.
+    for item in merge(*archived_streams, live, key=lambda entry: entry["chain_seq"]):
+        link_count += 1
+        archived_count += int("archived" in item)
+        if failed:
+            continue
+        error = _link_error(previous, item)
+        if error:
+            problems.append({"code": error, "event_id": item["event_id"], "chain_seq": item["chain_seq"]})
+            failed = True
+        else:
+            previous = item["chain_hash"]
     return {
         "schema": "uritime.urtlog.chain-verification/v1",
         "ok": not problems,
-        "links": len(links),
-        "archived_links": sum(1 for item in links if "archived" in item),
+        "links": link_count,
+        "archived_links": archived_count,
         "archives": len(archives),
-        "head": prev if not problems else None,
+        "head": previous if not problems else None,
         "problems": problems,
     }
 
 
-def _read_archive(path: Path) -> list[dict[str, Any]]:
+def _link_error(previous: str, item: dict[str, Any]) -> str | None:
+    if item["record_json"] is None:
+        return "URTLOG-CHAIN-RECORD-MISSING"
+    if item["prev_hash"] != previous:
+        return "URTLOG-CHAIN-BROKEN"
+    if link_hash(previous, item["record_json"]) != item["chain_hash"]:
+        return "URTLOG-CHAIN-RECORD-CHANGED"
+    return None
+
+
+def _read_archive(path: Path) -> Iterator[dict[str, Any]]:
     with gzip.open(path, "rt", encoding="utf-8") as handle:
-        return [{**json.loads(line), "archived": True} for line in handle if line.strip()]
+        for line in handle:
+            if line.strip():
+                yield {**json.loads(line), "archived": True}
 
 
 def _fsync_dir(path: Path) -> None:

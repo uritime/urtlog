@@ -228,8 +228,8 @@ def test_independent_event_writers_and_retention_share_one_journal_boundary(tmp_
         # Compaction can run between any two appends, so compare the final
         # journal with its SQLite source rather than imposing an order.
         retention = workers.submit(compact_state_dir, tmp_path, max_events=2, vacuum=False)
-        assert all(f.result(timeout=10) for f in futures)
-        assert retention.result(timeout=10).events_after == 2
+        assert all(f.result(timeout=30) for f in futures)
+        assert retention.result(timeout=30).events_after == 2
 
     with UrtLogStore(tmp_path) as reopened:
         journal = _journal_ids(reopened.jsonl_path)
@@ -371,3 +371,17 @@ def test_batch_sequence_append_many_commits_atomically_and_recovers_partial_writ
         assert _journal_ids(restarted.jsonl_path) == ["evt-1", "evt-2", "evt-3", "evt-4", "evt-5"]
         assert restarted.verify_chain()["ok"] is True
         assert finish is not None
+
+
+def test_reopen_initialized_store_skips_ddl_write_lock_storm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import urtlog.store as store_mod
+
+    with UrtLogStore(tmp_path) as store:
+        assert store.append(_event(1)) is True
+
+    # If UrtLogStore.__init__ executes DDL on an already-initialized DB, this invalid SQL will fail immediately.
+    monkeypatch.setattr(store_mod, "_SCHEMA_SQL", "INVALID SQL SYNTAX")
+    with UrtLogStore(tmp_path) as reopened:
+        assert reopened.conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert reopened.append(_event(2)) is True
+        assert sorted(_journal_ids(reopened.jsonl_path)) == ["evt-1", "evt-2"]

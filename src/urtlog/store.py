@@ -201,6 +201,21 @@ _SQLITE_TIMEOUT_SECONDS = 30.0
 _SQLITE_BUSY_TIMEOUT_MS = 30_000
 _LOCK_RETRY_ATTEMPTS = 6
 _LOCK_RETRY_BASE_SECONDS = 0.05
+_REQUIRED_TABLES = frozenset(
+    {
+        "events",
+        "event_urns",
+        "events_fts",
+        "access_audit",
+        "event_journal",
+        "event_chain",
+        "event_chain_checkpoints",
+        "archived_event_ids",
+        "archived_settlements",
+        "settlement_checkpoints",
+        "uribus_idempotency",
+    }
+)
 
 
 def _is_sqlite_lock_error(exc: sqlite3.OperationalError) -> bool:
@@ -240,8 +255,17 @@ class UrtLogStore:
         self.conn.row_factory = sqlite3.Row
         try:
             self.conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
-            schema = _SCHEMA_SQL + event_journal.SCHEMA + chain.SCHEMA + settlements.SCHEMA + uribus_idempotency.SCHEMA
-            _run_with_lock_retry(lambda: self.conn.executescript(schema))
+            existing_tables = {
+                row[0] for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            if _REQUIRED_TABLES.issubset(existing_tables):
+                self.conn.execute("PRAGMA foreign_keys=ON")
+                self.conn.execute("PRAGMA synchronous=NORMAL")
+            else:
+                schema = (
+                    _SCHEMA_SQL + event_journal.SCHEMA + chain.SCHEMA + settlements.SCHEMA + uribus_idempotency.SCHEMA
+                )
+                _run_with_lock_retry(lambda: self.conn.executescript(schema))
             if recover_journal and event_journal.needs_recovery(self.conn):
                 self._recover_event_journal()
             if chain.needs_backfill(self.conn):

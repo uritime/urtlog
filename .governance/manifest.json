@@ -75,6 +75,7 @@
           "README.md",
           "TODO.md",
           "CHANGELOG.md",
+          "deployment.json",
           ".env.example",
           "goal.yaml",
           "LICENSE*",

@@ -369,3 +369,73 @@ def test_recovery_claims_prepared_key_and_leaves_interrupted_execution_unsettled
         assert skipped == "in_progress"
         assert bus.call(uri, {"name": "prepared"}, idempotency_key="prepared", **opts) == {**receipt, "replayed": True}
     assert attempts == ["interrupted", "prepared"]
+
+
+def test_uribus_reuse_summary_handler_acl_and_idempotency_replay(tmp_path: Path) -> None:
+    from urtlog.uribus_pilot import compute_plan_to_log_metrics
+
+    now_us = int(time.time() * 1_000_000)
+    with closing(UrtLogStore(tmp_path)) as empty_store:
+        zeroed = compute_plan_to_log_metrics(empty_store, _ctx(), window_seconds=3600)
+        assert zeroed["plans_total"] == 0 and zeroed["conversion_rate"] == 0.0
+
+    with closing(UrtLogStore(tmp_path / "live")) as store, closing(UriBus(store)) as bus:
+        for idx, (uri_str, src, repo) in enumerate(
+            (
+                ("proc://shs/router/repo_test_completed", "shs", "heyasa/shs"),
+                ("proc://twinpilot/observer/runner-health", "twinpilot-health-observer", "heyasa/twinpilot"),
+                ("proc://heyasa/task/run", "heyasa", "heyasa/heyasa"),
+            )
+        ):
+            store.append(
+                UrtEventRecord(
+                    event_id=f"reuse-ev-{idx}",
+                    kind="log",
+                    source=src,
+                    urt=UrtTime(at_us=now_us - idx * 1_000_000),
+                    uri=OperationUri.parse(uri_str),
+                    status="succeeded",
+                    stage="completed",
+                    actor=src,
+                    sensitivity="internal",
+                    owner_principal="heyasa",
+                    repository=repo,
+                    summary=f"{repo} ok",
+                )
+            )
+
+        handlers = set(bus.status()["handlers"])
+        assert "proc://uribus/telemetry/reuse-summary" in handlers
+        assert "proc://uribus/brief/get" not in handlers
+
+        first = bus.call(
+            "proc://uribus/telemetry/reuse-summary",
+            {"window_seconds": 3600},
+            actor="heyasa",
+            roles=("ops",),
+            idempotency_key="reuse-snap-1",
+        )
+        assert first["ok"] is True
+        body = first["result"]
+        assert body["schema"] == "uritime.uribus.reuse-summary/v1"
+        assert body["sandbox_services"]["shs"] >= 1
+        assert body["sandbox_services"]["twinpilot"] >= 1
+        assert body["idempotency_keys_recorded"] >= 1
+        assert body["uribus_share"] > 0
+        assert body["plan_to_log"]["schema"] == "uritime.uribus.plan-to-log-metrics/v1"
+
+        before_replay = store.conn.execute("SELECT COUNT(*) FROM events WHERE source = 'uribus'").fetchone()[0]
+        replay = bus.call(
+            "proc://uribus/telemetry/reuse-summary",
+            {"window_seconds": 3600},
+            actor="heyasa",
+            roles=("ops",),
+            idempotency_key="reuse-snap-1",
+        )
+        after_replay = store.conn.execute("SELECT COUNT(*) FROM events WHERE source = 'uribus'").fetchone()[0]
+        assert replay == {**first, "replayed": True}
+        assert after_replay == before_replay
+
+        with pytest.raises(UriBusAuthError) as exc_info:
+            bus.call("proc://uribus/telemetry/reuse-summary", {}, actor="viewer", roles=("assistant",))
+        assert exc_info.value.status_http == 403

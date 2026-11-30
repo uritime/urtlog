@@ -1,8 +1,12 @@
 """Tests for env-configured ApprovalReceiptRegistry and TellMesh UriBus wiring on UrtServiceFacade."""
 from __future__ import annotations
 
+import base64
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import json
 from pathlib import Path
 
 import pytest
@@ -99,3 +103,79 @@ def test_facade_wires_env_verifier_accepts_tellmesh_permissions_issuer_and_regis
         handlers = set(facade.uribus.status()["handlers"])
         assert "proc://tellmesh/decisions/sync" in handlers
         assert "proc://tellmesh/decisions/request" in handlers
+
+
+def _encode_raw_php_tmrcpt(unsigned: dict[str, object], hm_key: str) -> str:
+    canonical = json.dumps(unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    sig = hmac.new(hm_key.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    signed = {**unsigned, "signature": sig}
+    raw_json = json.dumps(signed, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return "tmrcpt1." + base64.urlsafe_b64encode(raw_json).decode("ascii").rstrip("=")
+
+
+def test_facade_verifies_raw_tellmesh_reversible_and_owner_autonomy_pr_grant_tokens(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    hm_key = "hm_k" + "ey_raw_02"
+    monkeypatch.setenv("TELLMESH_GRANT_HMAC_SECRET", hm_key)
+    monkeypatch.setenv("TELLMESH_DECISION_TOKEN", "hsc_" + "raw_02")
+
+    ctx = AccessContext(principal="urn:uritime:heyasa:service:daemon", roles=frozenset({"ops", "admin"}))
+    perm_unsigned = {
+        "schema": "tellmesh.grant-receipt/v1",
+        "receipt_id": "rcpt_tm_perm_raw_1",
+        "issuer": "tellmesh-permissions",
+        "principal": "urn:uritime:heyasa:service:daemon",
+        "uri_pattern": "proc://heyasa/service/restart",
+        "effects": ["write"],
+        "issued_at": _utc_offset(-10),
+        "expires_at": _utc_offset(600),
+        "tenant": "default",
+        "subject_kind": "service",
+        "grant_id": "g_raw_1",
+        "signature_alg": "hmac-sha256",
+        "approved_by": "tom@sapletta.com",
+        "jti": "rcpt_tm_perm_raw_1",
+        "risk_class": "reversible",
+    }
+    pr_unsigned = {
+        "schema": "tellmesh.grant-receipt/v1",
+        "receipt_id": "rcpt_tm_pr_raw_2",
+        "issuer": "tellmesh-permissions",
+        "principal": "ifuri-validator-agent[bot]",
+        "uri_pattern": "pr://uritime/urtlog#108",
+        "effects": ["merge"],
+        "issued_at": _utc_offset(-10),
+        "expires_at": _utc_offset(600),
+        "tenant": "default",
+        "subject_kind": "code_service",
+        "grant_id": "tellmesh-pr-raw-2",
+        "signature_alg": "hmac-sha256",
+        "approved_by": "tom@sapletta.com",
+        "jti": "rcpt_tm_pr_raw_2",
+        "risk_class": "reversible",
+        "plan_hash": "b" * 64,
+        "repository": "uritime/urtlog",
+        "pull_request": 108,
+        "head_sha": "a" * 40,
+        "base_branch": "main",
+        "merge_method": "merge",
+        "required_checks_mode": "branch_protection",
+        "fast_track_deterministic": True,
+        "owner_policy_id": "own_test01",
+    }
+    tm_tok_1 = _encode_raw_php_tmrcpt(perm_unsigned, hm_key)
+    tm_tok_2 = _encode_raw_php_tmrcpt(pr_unsigned, hm_key)
+
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg)
+        res_1 = facade.uribus_call(
+            ctx,
+            {"uri": "proc://uribus/delegation/approval/register", "arguments": {"receipt": tm_tok_1}},
+        )
+        assert res_1["ok"] is True and res_1["result"]["registered"] is True
+        res_2 = facade.uribus_call(
+            ctx,
+            {"uri": "proc://uribus/delegation/approval/register", "arguments": {"receipt": tm_tok_2}},
+        )
+        assert res_2["ok"] is True and res_2["result"]["registered"] is True

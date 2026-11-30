@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import fnmatch
 import hashlib
@@ -141,6 +141,7 @@ class ApprovalReceipt:
     max_mutations: int | None = None
     max_cost_amount: float | None = None
     max_cost_currency: str | None = None
+    _signed_fields: Mapping[str, Any] | None = field(default=None, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
         if self.schema != APPROVAL_RECEIPT_SCHEMA:
@@ -178,6 +179,12 @@ class ApprovalReceipt:
 
     def to_dict(self, *, include_signature: bool = True) -> dict[str, Any]:
         """Serialize the receipt to a canonical JSON-compatible dictionary."""
+        if self._signed_fields is not None:
+            data = dict(self._signed_fields)
+            data["signature_alg"] = self.signature_alg
+            if include_signature:
+                data["signature"] = self.signature
+            return data
         data: dict[str, Any] = {
             "schema": self.schema,
             "receipt_id": self.receipt_id,
@@ -226,6 +233,8 @@ class ApprovalReceipt:
             raise ValueError("effects must be a list or tuple")
         opt_str = lambda key: (str(data[key]).strip() or None) if data.get(key) is not None else None
         raw_single = data.get("single_use")
+        unsigned_map = {str(k): v for k, v in data.items() if str(k) != "signature"}
+        assert_secret_free(unsigned_map, "receipt")
         return cls(
             schema=str(data.get("schema") or APPROVAL_RECEIPT_SCHEMA),
             receipt_id=str(data.get("receipt_id") or "").strip(),
@@ -249,6 +258,7 @@ class ApprovalReceipt:
             max_mutations=int(data["max_mutations"]) if data.get("max_mutations") is not None else None,
             max_cost_amount=float(data["max_cost_amount"]) if data.get("max_cost_amount") is not None else None,
             max_cost_currency=opt_str("max_cost_currency"),
+            _signed_fields=unsigned_map,
         )
 
     @classmethod

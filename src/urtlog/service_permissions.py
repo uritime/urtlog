@@ -261,11 +261,38 @@ class ServicePermissionEngine:
         security_policy: SecurityPolicy | None = None,
         store: Any | None = None,
         audit_sink: Callable[[AccessAuditEntry], None] | None = None,
+        receipt_verifier: Any | None = None,
     ) -> None:
         self.grants: tuple[CapabilityGrant, ...] = tuple(grants)
         self.security_policy = security_policy or SecurityPolicy()
         self.store = store
         self.audit_sink = audit_sink
+        self.receipt_verifier = receipt_verifier
+
+    def _check_approval(
+        self, ctx: AccessContext, req: PermissionRequest, *, grant_id: str | None = None
+    ) -> tuple[bool, str, str]:
+        receipt_text = (req.approval_receipt or "").strip() if isinstance(req.approval_receipt, str) else req.approval_receipt
+        if self.receipt_verifier is None:
+            if req.approved or bool(receipt_text):
+                return True, "allowed", "approval provided"
+            return False, "approval_required", f"explicit approval required for {req.effect}"
+        if not receipt_text:
+            return (
+                False,
+                "approval_receipt_required",
+                f"signed approval_receipt required for {req.effect} (bare approved=True rejected)",
+            )
+        result = self.receipt_verifier.verify_for_request(
+            receipt_text,
+            principal=ctx.principal,
+            uri=req.uri,
+            effect=req.effect,
+            tenant=req.tenant,
+            subject_kind=req.subject_kind,
+            grant_id=grant_id,
+        )
+        return result.valid, result.reason_code, result.reason
 
     def _record_audit(
         self, ctx: AccessContext, *, request: PermissionRequest, op_path: str, allowed: bool, matched_rule: str, reason: str
@@ -324,8 +351,10 @@ class ServicePermissionEngine:
             return False, "untrusted_node", f"grant {grant.grant_id} requires a trusted node", False
         if req.effect in MUTATING_EFFECTS:
             needs_approval = grant.approval == "required" or grant.effective_require_approval_for_mutating
-            if needs_approval and not (req.approved or (req.approval_receipt or "").strip()):
-                return True, "approval_required", f"explicit approval required for {req.effect}", True
+            if needs_approval:
+                app_ok, app_code, app_reason = self._check_approval(ctx, req, grant_id=grant.grant_id)
+                if not app_ok:
+                    return False, app_code, app_reason, True
             if grant.require_lease_for_mutating and not (req.lease_ref or "").strip():
                 return False, "lease_required", f"lease_ref required for mutating {req.subject_kind} effect", False
         for param_name, limit in grant.numeric_limits:
@@ -422,11 +451,13 @@ class ServicePermissionEngine:
         _, op_path = _parse_uri_parts(uri)
         if approval == "never":
             return self._deny(ctx, req, op_path=op_path, reason_code="approval_never", reason="route marks approval=never")
-        if approval == "required" and side_effects and not (approved or receipt):
-            return self._deny(
-                ctx, req, op_path=op_path, reason_code="approval_required",
-                reason="route requires explicit approval for side-effect operation", requires_approval=True,
-            )
+        if approval == "required" and side_effects:
+            app_ok, app_code, app_reason = self._check_approval(ctx, req)
+            if not app_ok:
+                return self._deny(
+                    ctx, req, op_path=op_path, reason_code=app_code,
+                    reason=app_reason, requires_approval=True,
+                )
         return self.evaluate(ctx, req)
 
 

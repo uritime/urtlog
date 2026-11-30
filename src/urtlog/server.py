@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from dataclasses import replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -13,6 +14,7 @@ from typing import Any, TextIO
 from urllib.parse import parse_qs, urlsplit
 
 from .adapters import PolyglotUriCatalog
+from .approval_receipts import ApprovalReceiptRegistry
 from .decision import UrtDecisionAdvisor
 from .delegation import DelegationTask, compile_task_mcp_registry
 from .delegation_runtime import (
@@ -84,6 +86,7 @@ class UrtServiceFacade:
         decision_transport: str = "oqllm",
         decision_url: str | None = None,
         permission_engine: ServicePermissionEngine | None = None,
+        receipt_verifier: ApprovalReceiptRegistry | None = None,
     ) -> None:
         self.store = store
         self.vault = vault
@@ -95,9 +98,17 @@ class UrtServiceFacade:
         self.decision_model = decision_model
         self.decision_transport = decision_transport
         self.decision_url = decision_url
-        self.permission_engine = permission_engine or ServicePermissionEngine(
-            security_policy=self.store.policy, store=self.store
-        )
+        if permission_engine is None:
+            self.permission_engine = ServicePermissionEngine(
+                security_policy=self.store.policy,
+                store=self.store,
+                receipt_verifier=receipt_verifier,
+            )
+        else:
+            self.permission_engine = permission_engine
+            if receipt_verifier is not None and self.permission_engine.receipt_verifier is None:
+                self.permission_engine.receipt_verifier = receipt_verifier
+        self.receipt_verifier = receipt_verifier or self.permission_engine.receipt_verifier
         self.uribus = UriBus(store, vault=vault, catalog=self.catalog, node_id="urtlog-rest")
         self.uribus.register_handler(
             "proc://uribus/system/ping",
@@ -148,6 +159,12 @@ class UrtServiceFacade:
         if "grants" in params or "capability_grants" in params:
             raise ValueError("caller-supplied grants are forbidden; host permission_engine is authoritative")
         task = DelegationTask.from_dict(params)
+        if task.approved and not (task.approval_receipt or "").strip():
+            raise PermissionError("caller-asserted approved=True without signed approval_receipt is forbidden")
+        if self.receipt_verifier is not None and (task.approval_receipt or "").strip():
+            rem_s = self.receipt_verifier.remaining_ttl_seconds(task.approval_receipt)
+            if rem_s is not None and 0 < rem_s < task.ttl_seconds:
+                task = replace(task, ttl_seconds=rem_s)
         surface = compile_task_mcp_registry(
             self.store, self.registry, self.permission_engine, ctx, task
         )
@@ -201,6 +218,36 @@ class UrtServiceFacade:
         if expected_urn and expected_urn != enforcer.registry_urn.lower():
             raise PermissionError("registry_urn does not match compiled task registry")
         return enforcer.authorize_call(operation_ref, arguments or {})
+
+    def register_approval_receipt(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+        if self.receipt_verifier is None:
+            raise PermissionError("approval receipt verifier is not configured")
+        raw_receipt = params["receipt"] if "receipt" in params else (
+            params["token"] if "token" in params else params
+        )
+        receipt = self.receipt_verifier.register_receipt(raw_receipt, actor=ctx.principal)
+        return {
+            "registered": True,
+            "receipt": receipt.to_dict(include_signature=True),
+            "token": receipt.encode_token(),
+        }
+
+    def revoke_approval_receipt(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+        if self.receipt_verifier is None:
+            raise PermissionError("approval receipt verifier is not configured")
+        receipt_id = str(params.get("receipt_id") or "").strip()
+        if not receipt_id:
+            raise ValueError("receipt_id is required")
+        existing = self.receipt_verifier.get_receipt(receipt_id)
+        if not (ctx.roles & frozenset({"admin", "ops", "owner", "system"})) and not (
+            existing is not None and existing.principal == ctx.principal
+        ):
+            raise PermissionError("caller is not authorized to revoke this approval receipt")
+        reason = str(params.get("reason") or "revoked").strip() or "revoked"
+        record = self.receipt_verifier.revoke(receipt_id, revoked_by=ctx.principal, reason=reason)
+        evicted = len(self._task_enforcers)
+        self._task_enforcers.clear()
+        return {**record, "evicted_registries": evicted}
 
     def registry_search(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
         items = self.registry.search(
@@ -532,7 +579,20 @@ def build_rest_server(
                     if parsed.path == "/v1/uribus/recover":
                         return self._send(200, facade.uribus_recover(ctx, body))
                     if parsed.path == "/v1/delegation/mcp-registry":
-                        return self._send(200, facade.compile_task_registry(ctx, body))
+                        try:
+                            return self._send(200, facade.compile_task_registry(ctx, body))
+                        except PermissionError as exc:
+                            return self._send(403, {"allowed": False, "code": "PermissionError", "error": str(exc)})
+                    if parsed.path == "/v1/delegation/approvals/register":
+                        try:
+                            return self._send(200, facade.register_approval_receipt(ctx, body))
+                        except PermissionError as exc:
+                            return self._send(403, {"registered": False, "code": "PermissionError", "error": str(exc)})
+                    if parsed.path == "/v1/delegation/approvals/revoke":
+                        try:
+                            return self._send(200, facade.revoke_approval_receipt(ctx, body))
+                        except PermissionError as exc:
+                            return self._send(403, {"revoked": False, "code": "PermissionError", "error": str(exc)})
                     if parsed.path == "/v1/delegation/authorize":
                         try:
                             return self._send(200, facade.authorize_task_call(ctx, body))
@@ -773,6 +833,29 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "urtlog_register_approval_receipt",
+        "description": "Verify and register a signed tellmesh.grant-receipt/v1 human/owner approval receipt.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "receipt": {"type": ["object", "string"]},
+                "token": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "urtlog_revoke_approval_receipt",
+        "description": "Revoke an approval receipt by ID and invalidate cached compiled task registries.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["receipt_id"],
+            "properties": {
+                "receipt_id": {"type": "string"},
+                "reason": {"type": "string"},
+            },
+        },
+    },
 ]
 
 
@@ -880,6 +963,10 @@ class UrtMcpServer:
                     data = self.facade.compile_task_registry(self.ctx, args)
                 elif name == "urtlog_authorize_task_call":
                     data = self.facade.authorize_task_call(self.ctx, args)
+                elif name == "urtlog_register_approval_receipt":
+                    data = self.facade.register_approval_receipt(self.ctx, args)
+                elif name == "urtlog_revoke_approval_receipt":
+                    data = self.facade.revoke_approval_receipt(self.ctx, args)
                 else:
                     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"unknown tool: {name}"}}
                 return {

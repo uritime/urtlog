@@ -8,6 +8,17 @@ from .adapters import (
     adapt_reflex_analysis,
     adapt_willman_events_sqlite,
 )
+from .approval_receipts import (
+    APPROVAL_RECEIPT_SCHEMA,
+    APPROVAL_RECEIPT_TOKEN_PREFIX,
+    VALID_RECEIPT_ALGS,
+    ApprovalReceipt,
+    ApprovalReceiptRegistry,
+    ReceiptVerificationResult,
+    canonical_receipt_payload,
+    sign_approval_receipt,
+    verify_receipt_signature,
+)
 from .decision import ABSTENTION_OPTIONS, DECISION_MODELS, UrtDecisionAdvisor
 from .delegation import (
     DELEGATION_COMPILE_URI,
@@ -265,4 +276,13 @@ __all__ = [
     "grants_from_tellmesh_routes",
     "sync_tellmesh_services_and_devices",
     "validate_mcp_registry_document",
+    "APPROVAL_RECEIPT_SCHEMA",
+    "APPROVAL_RECEIPT_TOKEN_PREFIX",
+    "ApprovalReceipt",
+    "ApprovalReceiptRegistry",
+    "ReceiptVerificationResult",
+    "VALID_RECEIPT_ALGS",
+    "canonical_receipt_payload",
+    "sign_approval_receipt",
+    "verify_receipt_signature",
 ]

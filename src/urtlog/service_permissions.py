@@ -291,6 +291,7 @@ class ServicePermissionEngine:
             tenant=req.tenant,
             subject_kind=req.subject_kind,
             grant_id=grant_id,
+            payload=req.payload,
         )
         return result.valid, result.reason_code, result.reason
 

@@ -1,11 +1,19 @@
 """Tests for cryptographic `tellmesh.grant-receipt/v1` verification, revocation, and REST/MCP enforcement."""
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
 import json
+from pathlib import Path
+import shutil
+import subprocess
 import threading
 import urllib.error
 import urllib.request
+
+import pytest
 
 from urtlog import (
     APPROVAL_RECEIPT_SCHEMA,
@@ -14,6 +22,7 @@ from urtlog import (
     ApprovalReceipt,
     ApprovalReceiptRegistry,
     CapabilityGrant,
+    JtiReplayStore,
     PermissionRequest,
     RegistryEntry,
     SecurityPolicy,
@@ -23,9 +32,13 @@ from urtlog import (
     UrtMcpServer,
     UrtServiceFacade,
     UrnVault,
+    assert_secret_free,
     build_rest_server,
+    hash_command_payload,
+    is_subactor_apply_grant_token,
     sign_approval_receipt,
     verify_receipt_signature,
+    verify_subactor_apply_grant,
 )
 from urtlog.dsl import format_utc_us, parse_utc_us
 
@@ -432,6 +445,220 @@ def test_rest_and_mcp_approval_lifecycle_and_revocation_eviction(tmp_path) -> No
         assert re_ops["stepper://gantry/move"]["available"] is False
         assert re_ops["stepper://gantry/move"]["unavailableReason"] == "approval_receipt_revoked"
         assert re_ops["stepper://gantry/status"]["available"] is True
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        reg.close()
+        store.close()
+
+
+def _make_subactor_hs256_token(claims: dict, secret: str) -> str:
+    def _b64(obj: dict) -> str:
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    signing_input = f"{_b64({'alg': 'HS256', 'typ': 'apply-grant'})}.{_b64(claims)}"
+    sig = hmac.new(secret.encode("utf-8"), signing_input.encode("utf-8"), hashlib.sha256).digest()
+    sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+    return f"{signing_input}.{sig_b64}"
+
+
+def test_key_rotation_self_approval_payload_binding_and_file_replay(tmp_path) -> None:
+    primary = "placeholder-tellmesh-key-v1"
+    rotated = "placeholder-tellmesh-key-v2"
+    replay_path = tmp_path / "jti-replay.json"
+    replay = JtiReplayStore(replay_path)
+    verifier = ApprovalReceiptRegistry({"tellmesh.com": primary}, replay_store=replay)
+
+    # Rotate key: both v1 and v2 receipts must verify during overlap window
+    rcpt_v1 = _make_receipt(receipt_id="rcpt-rot-1", principal="agent:runner", secret=primary)
+    verifier.rotate_issuer_key("tellmesh.com", rotated)
+    rcpt_v2 = _make_receipt(receipt_id="rcpt-rot-2", principal="agent:runner", secret=rotated)
+    assert verifier.verify_for_request(
+        rcpt_v1.encode_token(), principal="agent:runner", uri="stepper://gantry/move", effect="actuate"
+    ).valid
+    assert verifier.verify_for_request(
+        rcpt_v2.encode_token(), principal="agent:runner", uri="stepper://gantry/move", effect="actuate"
+    ).valid
+
+    # SELF_APPROVAL rejected
+    self_signed = sign_approval_receipt(
+        ApprovalReceipt(
+            receipt_id="rcpt-self-1",
+            issuer="tellmesh.com",
+            approved_by="agent:runner",
+            principal="agent:runner",
+            uri_pattern="stepper://gantry/*",
+            effects=("actuate",),
+            issued_at=_ts_offset(-10),
+            expires_at=_ts_offset(300),
+            risk_class="boundary",
+        ),
+        rotated,
+    )
+    res_self = verifier.verify_for_request(
+        self_signed.encode_token(), principal="agent:runner", uri="stepper://gantry/move", effect="actuate"
+    )
+    assert not res_self.valid
+    assert res_self.reason_code == "approval_self_approval_denied"
+
+    # assert_secret_free + command_payload_sha256 binding
+    with pytest.raises(ValueError, match="approval_secret_exposed"):
+        assert_secret_free({"nested": {"api_key": "placeholder-exposed-value"}})
+    payload_hash = hash_command_payload({"axis": "x", "steps": 40})
+    bound_rcpt = sign_approval_receipt(
+        ApprovalReceipt(
+            receipt_id="rcpt-payload-1",
+            issuer="tellmesh.com",
+            approved_by="human:tom",
+            principal="agent:runner",
+            uri_pattern="stepper://gantry/*",
+            effects=("actuate",),
+            issued_at=_ts_offset(-10),
+            expires_at=_ts_offset(300),
+            risk_class="boundary",
+            jti="jti-boundary-1",
+            command_payload_sha256=payload_hash,
+        ),
+        rotated,
+    )
+    assert (
+        verifier.verify_for_request(
+            bound_rcpt.encode_token(),
+            principal="agent:runner",
+            uri="stepper://gantry/move",
+            effect="actuate",
+            payload={"axis": "x", "steps": 999},
+        ).reason_code
+        == "approval_receipt_payload_mismatch"
+    )
+    first_consume = verifier.verify_and_consume_for_request(
+        bound_rcpt.encode_token(),
+        principal="agent:runner",
+        uri="stepper://gantry/move",
+        effect="actuate",
+        payload={"axis": "x", "steps": 40},
+    )
+    assert first_consume.valid
+
+    # Reload replay store from disk -> replay remains blocked across restarts
+    verifier_reloaded = ApprovalReceiptRegistry(
+        {"tellmesh.com": (rotated, primary)},
+        replay_store=JtiReplayStore(replay_path),
+    )
+    second_consume = verifier_reloaded.verify_and_consume_for_request(
+        bound_rcpt.encode_token(),
+        principal="agent:runner",
+        uri="stepper://gantry/move",
+        effect="actuate",
+        payload={"axis": "x", "steps": 40},
+    )
+    assert not second_consume.valid
+    assert second_consume.reason_code == "approval_receipt_replay"
+
+
+def test_subactor_hs256_token_and_single_use_rest_authorize(tmp_path) -> None:
+    subactor_primary = "placeholder-subactor-apply-secret"
+    subactor_next = "placeholder-subactor-next-secret"
+    claims = {
+        "run_id": "run-1",
+        "actor": "agent:antigravity",
+        "intent_pack": "gantry-move@1",
+        "plan_hash": "a" * 64,
+        "artifact_sha256": "b" * 64,
+        "target": "stepper://gantry/*",
+        "expires_at": _ts_offset(300),
+        "risk_class": "boundary",
+        "jti": "jti-subactor-vec-1",
+        "iat": _ts_offset(-5),
+    }
+    token = _make_subactor_hs256_token(claims, subactor_primary)
+    assert is_subactor_apply_grant_token(token)
+    ok, code, _, parsed = verify_subactor_apply_grant(token, (subactor_next, subactor_primary))
+    assert ok and code == "allowed" and parsed is not None and parsed.effective_single_use
+
+    # Live Node interop when local subactor apply-grant.mjs exists
+    apply_grant_mjs = Path("/home/tom/github/subactor/runtime/src/apply-grant.mjs")
+    node_bin = shutil.which("node")
+    if apply_grant_mjs.exists() and node_bin:
+        node_script = (
+            f"import {{issueApplyGrant}} from {json.dumps(apply_grant_mjs.as_uri())};"
+            "const res = issueApplyGrant({"
+            "run_id: 'run-node-1', actor: 'agent:antigravity', intent_pack: 'gantry-move@1',"
+            "plan_hash: 'c'.repeat(64), artifact_sha256: 'd'.repeat(64),"
+            "target: 'stepper://gantry/*', risk_class: 'boundary', jti: 'jti-node-interop-1', ttl_seconds: 120"
+            f"}}, {{env: {{APPLY_GRANT_HMAC_SECRET: {json.dumps(subactor_primary)}}}}});"
+            "if (!res.ok) process.exit(2);"
+            "console.log(res.grant);"
+        )
+        proc = subprocess.run([node_bin, "--input-type=module", "-e", node_script], capture_output=True, text=True, check=True)
+        token = proc.stdout.strip()
+        assert is_subactor_apply_grant_token(token)
+
+    policy = SecurityPolicy(
+        rules=(AclRule(target="uri", pattern="*", allowed_roles=frozenset({"assistant"}), min_sensitivity="public"),)
+    )
+    store = UrtLogStore(tmp_path / "store", policy=policy)
+    vault = UrnVault(tmp_path / "vault", policy=policy)
+    reg = UnifiedRegistry(tmp_path / "reg", policy=policy)
+    server = None
+    try:
+        reg.upsert(
+            RegistryEntry(
+                entry_id="op-move",
+                kind="uri",
+                address="stepper://gantry/move",
+                owner="tom",
+                system="tellmesh",
+                effects=("actuate",),
+                sensitivity="internal",
+            )
+        )
+        grant = CapabilityGrant(
+            grant_id="grant-gantry",
+            subject_kind="device",
+            uri_pattern="stepper://gantry/*",
+            allowed_effects=frozenset({"read", "actuate"}),
+            allowed_roles=frozenset({"assistant"}),
+            approval="required",
+        )
+        verifier = ApprovalReceiptRegistry(
+            subactor_secrets=(subactor_next, subactor_primary),
+            store=store,
+            replay_store=JtiReplayStore(tmp_path / "replay.json"),
+        )
+        engine = ServicePermissionEngine([grant], security_policy=policy, store=store, receipt_verifier=verifier)
+        facade = UrtServiceFacade(store, vault, reg, permission_engine=engine, receipt_verifier=verifier)
+        server = build_rest_server(facade, host="127.0.0.1", port=0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        headers = {"X-URTLOG-Principal": "agent:antigravity", "X-URTLOG-Roles": "assistant"}
+
+        st_comp, comp_body = _http_post_json(
+            f"{base}/v1/delegation/mcp-registry",
+            {"task_id": "task-sub", "phase": "execute", "systems": ["tellmesh"], "approved": True, "approval_receipt": token},
+            headers=headers,
+        )
+        assert st_comp == 200
+
+        # 1st authorize consumes single-use jti -> 200
+        st1, auth1 = _http_post_json(
+            f"{base}/v1/delegation/authorize",
+            {"task_id": "task-sub", "registry_digest": comp_body["registry_digest"], "operation_ref": "stepper://gantry/move", "arguments": {}},
+            headers=headers,
+        )
+        assert st1 == 200 and auth1["allowed"] is True
+
+        # 2nd authorize replays jti -> fail closed 403 approval_receipt_replay
+        st2, auth2 = _http_post_json(
+            f"{base}/v1/delegation/authorize",
+            {"task_id": "task-sub", "registry_digest": comp_body["registry_digest"], "operation_ref": "stepper://gantry/move", "arguments": {}},
+            headers=headers,
+        )
+        assert st2 == 403
+        assert "approval_receipt_replay" in auth2["error"]
     finally:
         if server is not None:
             server.shutdown()

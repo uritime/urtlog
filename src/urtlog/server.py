@@ -115,6 +115,7 @@ class UrtServiceFacade:
             lambda args, env: {"pong": True, "node": "urtlog-rest", "echo": args},
         )
         self._task_enforcers: OrderedDict[tuple[str, str], tuple[str, TaskRegistryEnforcer]] = OrderedDict()
+        self._task_receipts: dict[tuple[str, str], str] = {}
         self._max_task_enforcers = 64
 
     def uribus_status(self, ctx: AccessContext) -> dict[str, Any]:
@@ -187,11 +188,18 @@ class UrtServiceFacade:
             ]
             for key in expired_keys:
                 self._task_enforcers.pop(key, None)
+                self._task_receipts.pop(key, None)
             cache_key = (surface.task_id, surface.registry_digest.lower())
             self._task_enforcers[cache_key] = (ctx.principal, enforcer)
+            bound_receipt = (task.approval_receipt or "").strip()
+            if bound_receipt:
+                self._task_receipts[cache_key] = bound_receipt
+            else:
+                self._task_receipts.pop(cache_key, None)
             self._task_enforcers.move_to_end(cache_key)
             while len(self._task_enforcers) > self._max_task_enforcers:
-                self._task_enforcers.popitem(last=False)
+                evicted_key, _ = self._task_enforcers.popitem(last=False)
+                self._task_receipts.pop(evicted_key, None)
         return payload
 
     def authorize_task_call(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
@@ -208,7 +216,8 @@ class UrtServiceFacade:
         arguments = params.get("arguments")
         if arguments is not None and not isinstance(arguments, dict):
             raise ArgumentConstraintError("arguments must be an object mapping")
-        entry = self._task_enforcers.get((task_id, registry_digest))
+        cache_key = (task_id, registry_digest)
+        entry = self._task_enforcers.get(cache_key)
         if entry is None:
             raise PermissionError("compiled task registry not found for task_id and registry_digest")
         owner_principal, enforcer = entry
@@ -217,7 +226,26 @@ class UrtServiceFacade:
         expected_urn = str(params.get("registry_urn") or "").strip().lower()
         if expected_urn and expected_urn != enforcer.registry_urn.lower():
             raise PermissionError("registry_urn does not match compiled task registry")
-        return enforcer.authorize_call(operation_ref, arguments or {})
+        auth_result = enforcer.authorize_call(operation_ref, arguments or {})
+        bound_receipt = self._task_receipts.get(cache_key)
+        op_effect = str(auth_result.get("effect") or "").strip().lower()
+        if self.receipt_verifier is not None and bound_receipt and op_effect in {
+            "mutating",
+            "write",
+            "exec",
+            "actuate",
+            "deploy",
+        }:
+            res = self.receipt_verifier.verify_and_consume_for_request(
+                bound_receipt,
+                principal=ctx.principal,
+                uri=str(auth_result.get("uri") or operation_ref),
+                effect=op_effect,
+                payload=arguments or {},
+            )
+            if not res.valid:
+                raise PermissionError(f"{res.reason_code}: {res.reason}")
+        return auth_result
 
     def register_approval_receipt(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
         if self.receipt_verifier is None:
@@ -247,6 +275,7 @@ class UrtServiceFacade:
         record = self.receipt_verifier.revoke(receipt_id, revoked_by=ctx.principal, reason=reason)
         evicted = len(self._task_enforcers)
         self._task_enforcers.clear()
+        self._task_receipts.clear()
         return {**record, "evicted_registries": evicted}
 
     def registry_search(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:

@@ -432,3 +432,90 @@ def test_loopback_clients_keep_retryable_in_progress_error(tmp_path):
             finally:
                 server.shutdown()
                 thread.join()
+
+
+def test_http_loopback_transport_errors_and_proxy_bypass(monkeypatch) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://192.0.2.1:3128")
+    monkeypatch.setenv("http_proxy", "http://192.0.2.1:3128")
+    offline = HttpLoopbackUriTransport("http://127.0.0.1:9", timeout_s=0.2)
+    with pytest.raises(UriBusError) as conn_err:
+        offline.status()
+    assert conn_err.value.code == "URIBUS_UNREACHABLE"
+    assert conn_err.value.status_http == 503
+    assert conn_err.value.retryable is True
+
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class BadJsonHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            raw = b"{not-json"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), BadJsonHandler)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        client = HttpLoopbackUriTransport(f"http://127.0.0.1:{server.server_port}", timeout_s=1.0)
+        with pytest.raises(UriBusError) as bad_err:
+            client.status()
+        assert bad_err.value.code == "URIBUS_INVALID_RESPONSE"
+        assert bad_err.value.status_http == 502
+        assert bad_err.value.retryable is False
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=2)
+
+
+def test_inmemory_publish_isolates_failing_subscriber_and_nonce_gc_and_lock_eviction(tmp_path: Path) -> None:
+    transport = InMemoryUriTransport()
+    seen: list[str] = []
+    transport.subscribe("urtl.>", lambda subj, _msg: (_ for _ in ()).throw(RuntimeError("boom")))
+    transport.subscribe("urtl.>", lambda subj, _msg: seen.append(subj))
+    delivered = transport.publish("urtl.demo.log.ok", {"ok": True})
+    assert delivered == 1 and seen == ["urtl.demo.log.ok"]
+
+    signer = UriBusSigner("node-x", b"secret-x")
+    trust = UriBusTrustStore(max_skew_s=10.0, max_nonces=16)
+    trust.enroll("node-x", signer.verifier)
+    trust.verify(signer.sign({"i": 1}, now_s=100.0, nonce="old-1"), now_s=100.0)
+    assert ("node-x", "old-1") in trust._nonces
+    trust.verify(signer.sign({"i": 2}, now_s=200.0, nonce="new-1"), now_s=200.0)
+    assert ("node-x", "old-1") not in trust._nonces
+
+    with UrtLogStore(tmp_path) as store, closing(UriBus(store)) as bus:
+        held = bus._idem_lock("held-key")
+        held.acquire()
+        try:
+            for idx in range(4100):
+                bus._idem_lock(f"k-{idx}")
+            assert "held-key" in bus._idem_locks
+            assert len(bus._idem_locks) <= 4096
+        finally:
+            held.release()
+
+
+def test_recover_unsettled_plans_records_skipped_unauthorized_details(tmp_path: Path) -> None:
+    uri = "proc://restricted/repair/apply"
+    with UrtLogStore(tmp_path) as store, closing(UriBus(store, register_builtins=False)) as bus:
+        bus.register_handler(uri, lambda _args, _env: {"ok": True}, allowed_roles=("admin",))
+        planned = bus.call(uri, actor="alice", roles=("admin",), tenant="prod", plan_only=True)
+        caller = AccessContext(principal="bob", roles=frozenset({"assistant"}), groups=frozenset({"ops"}), max_sensitivity="internal")
+        rec = bus.recover_unsettled_plans(caller, tenant="prod", reexecute=True)
+        assert rec["skipped_unauthorized"] == [planned["plan_event_id"]]
+        assert rec["skipped_unauthorized_details"] == [
+            {
+                "event_id": planned["plan_event_id"],
+                "uri": uri,
+                "tenant": "prod",
+                "owner_principal": "alice",
+                "reason": "recovery_grant_denied",
+            }
+        ]

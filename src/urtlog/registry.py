@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
+import threading
+import time
 from typing import Any
 from urllib.parse import urlsplit
 import urllib.request
@@ -21,7 +23,14 @@ from .adapters import PolyglotUriCatalog
 from .dsl import OperationUri, format_utc_us, parse_utc_us, prefix_upper_bound, res_prefix_path
 from .poa_catalog import ADVISORY_EFFECTS, ISSUER, fetch_poa_catalog, validate_snapshot
 from .security import AccessContext, SecurityPolicy, UrnVault
-from .store import UrtLogStore
+from .store import (
+    _VALID_WAL_CHECKPOINT_MODES,
+    UrtLogStore,
+    _sqlite_journal_size_limit,
+    _wal_checkpoint_interval_seconds,
+)
+
+_DEFAULT_REGISTRY_JOURNAL_SIZE_LIMIT_BYTES = 8 * 1024 * 1024
 
 _REGISTRY_SQL = """
 PRAGMA journal_mode=WAL;
@@ -140,9 +149,39 @@ class UnifiedRegistry:
         self.conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_REGISTRY_SQL)
+        self.conn.execute("PRAGMA busy_timeout=10000")
+        self.conn.execute(
+            f"PRAGMA journal_size_limit={_sqlite_journal_size_limit('URTLOG_REGISTRY_JOURNAL_SIZE_LIMIT', _DEFAULT_REGISTRY_JOURNAL_SIZE_LIMIT_BYTES)}"
+        )
+        self._wal_checkpoint_lock = threading.Lock()
+        self._last_wal_checkpoint_monotonic = time.monotonic()
 
     def close(self) -> None:
         self.conn.close()
+
+    def checkpoint_wal(self, mode: str = "PASSIVE") -> tuple[int, int, int]:
+        """Run PRAGMA wal_checkpoint on registry.sqlite3 and return (busy, log, checkpointed)."""
+        normalized = mode.strip().upper()
+        if normalized not in _VALID_WAL_CHECKPOINT_MODES:
+            raise ValueError(f"Unsupported WAL checkpoint mode: {mode!r}")
+        row = self.conn.execute(f"PRAGMA wal_checkpoint({normalized})").fetchone()
+        if row is None:
+            return (0, 0, 0)
+        return (int(row[0]), int(row[1]), int(row[2]))
+
+    def _maybe_passive_wal_checkpoint(self) -> None:
+        interval = _wal_checkpoint_interval_seconds()
+        if interval <= 0:
+            return
+        now = time.monotonic()
+        with self._wal_checkpoint_lock:
+            if (now - self._last_wal_checkpoint_monotonic) < interval:
+                return
+            self._last_wal_checkpoint_monotonic = now
+        try:
+            self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except sqlite3.OperationalError:
+            pass
 
     def __enter__(self) -> "UnifiedRegistry":
         return self
@@ -196,6 +235,7 @@ class UnifiedRegistry:
                     serialized,
                 ),
             )
+        self._maybe_passive_wal_checkpoint()
 
     def register_url(
         self,

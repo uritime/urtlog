@@ -5,6 +5,7 @@ from collections import defaultdict, deque
 from contextlib import closing, contextmanager, nullcontext
 import json
 import hashlib
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -74,6 +75,7 @@ CREATE INDEX IF NOT EXISTS idx_events_op_family_time ON events(op_path, at_us, s
 CREATE INDEX IF NOT EXISTS idx_events_custody_time ON events(commissioned_by, at_us);
 CREATE INDEX IF NOT EXISTS idx_events_kind_status ON events(kind, status, at_us);
 CREATE INDEX IF NOT EXISTS idx_events_source_repo ON events(source, repository, at_us);
+CREATE INDEX IF NOT EXISTS idx_events_source_kind_time ON events(source, kind, at_us, seq);
 CREATE INDEX IF NOT EXISTS idx_events_uri_parts ON events(uri_scheme, uri_service, uri_process, uri_action);
 CREATE INDEX IF NOT EXISTS idx_events_causation ON events(causation_id);
 CREATE INDEX IF NOT EXISTS idx_events_causation_terminal ON events(causation_id, status, event_id)
@@ -234,7 +236,17 @@ _REQUIRED_EVENT_INDEXES: dict[str, str] = {
         "ON events(causation_id, status, event_id) "
         "WHERE kind = 'log' AND causation_id IS NOT NULL"
     ),
+    "idx_events_source_kind_time": (
+        "CREATE INDEX IF NOT EXISTS idx_events_source_kind_time "
+        "ON events(source, kind, at_us, seq)"
+    ),
 }
+
+
+def _event_connection_synchronous() -> str:
+    """Return SQLite synchronous pragma for WAL event writer connections."""
+    mode = os.environ.get("URTLOG_SQLITE_SYNCHRONOUS", "NORMAL").strip().upper()
+    return "FULL" if mode == "FULL" else "NORMAL"
 
 
 def _is_sqlite_lock_error(exc: sqlite3.OperationalError) -> bool:
@@ -333,7 +345,7 @@ class UrtLogStore:
             conn.row_factory = sqlite3.Row
             conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
             conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute(f"PRAGMA synchronous={_event_connection_synchronous()}")
             conn.execute("PRAGMA temp_store=MEMORY")
             conn.execute("PRAGMA cache_size=-4096")
             yield conn

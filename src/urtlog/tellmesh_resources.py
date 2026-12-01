@@ -23,8 +23,8 @@ SYNC_SCHEMA = "tellmesh.resource-sync/v1"
 EFFECTS = frozenset({"read", "write", "exec", "actuate", "deploy"})
 RISKS = frozenset({"low", "medium", "high", "critical"})
 MAX_BYTES = 4_000_000
-TOKENS_ENV = "TELLMESH_RESOURCES_TOKEN"
-MAX_TOKENS = 32
+READ_ENV = "TELLMESH_RESOURCES_TOKEN"
+MAX_READERS = 32
 _DEVICE_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _SEGMENT = r"[a-z0-9][a-z0-9_-]{0,39}(?:\.[a-z0-9_-]{1,39}){0,5}"
 
@@ -45,8 +45,8 @@ def fetch_resources(origin: str, token: str, *, timeout: float = 8.0, opener: An
 
 def resource_tokens(fallback: str) -> list[str]:
     """Dedicated read tokens (comma separated, one per device) or the decision token."""
-    dedicated = [t.strip() for t in os.environ.get(TOKENS_ENV, "").split(",") if t.strip()]
-    return list(dict.fromkeys(dedicated))[:MAX_TOKENS] or [fallback]
+    dedicated = [t.strip() for t in os.environ.get(READ_ENV, "").split(",") if t.strip()]
+    return list(dict.fromkeys(dedicated))[:MAX_READERS] or [fallback]
 
 
 def fetch_all_resources(

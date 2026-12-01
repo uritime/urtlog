@@ -1,0 +1,189 @@
+from __future__ import annotations
+
+from datetime import datetime
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+
+import pytest
+
+from urtlog import PolyglotUriCatalog, RegistryEntry, UnifiedRegistry
+from urtlog import registry as registry_module
+from urtlog.cli import main as cli_main
+from urtlog.delegation_runtime import sync_tellmesh_services_and_devices
+from urtlog.dsl import format_utc_us, parse_utc_us
+from urtlog.resource_access import BOUNDARY, SCHEMA_ID, SELF_ADDRESS, export_resource_access_catalog
+from urtlog.security import AccessContext
+
+OPERATOR = AccessContext(principal="operator", roles=frozenset({"assistant"}), max_sensitivity="secret")
+GUEST = AccessContext(principal="guest", roles=frozenset({"viewer"}), max_sensitivity="public")
+START = parse_utc_us("2026-12-01T09:00:00Z")
+LOCATOR = re.compile(r"\A[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9._~:/@%+-]{1,287}\Z")
+IDENT = re.compile(r"\A[a-z][a-z0-9._-]{0,95}\Z")
+MUTATING = {"write", "provision", "actuate", "destroy"}
+
+
+def _snapshot(*uris: str, issued_us: int) -> dict:
+    payload = {
+        "schema": "oqllm.poa.catalog/v1",
+        "issuer": "oqllm/proxy",
+        "declarations": [
+            {"uri": u, "system": "heyasa", "kind": "proc", "desc": "Inspect", "effects": ["read"],
+             "aliases": [], "canonical": True}
+            for u in uris
+        ],
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return {
+        **payload,
+        "revision": "sha256:" + hashlib.sha256(encoded).hexdigest(),
+        "issued_at": format_utc_us(issued_us),
+        "expires_at": format_utc_us(issued_us + 300_000_000),
+    }
+
+
+def _seed(reg: UnifiedRegistry, monkeypatch: pytest.MonkeyPatch) -> tuple[PolyglotUriCatalog, str]:
+    bound = "proc://heyasa/status/inspect/v1"
+    monkeypatch.setattr(registry_module, "_utc_now_us", lambda: START)
+    monkeypatch.setattr(registry_module, "fetch_poa_catalog", lambda _: _snapshot(bound, issued_us=START))
+    reg.refresh_poa_catalog()
+    catalog = PolyglotUriCatalog()
+    catalog.register_python(bound, lambda ctx, refs: None, effects=("read",))
+    reg.upsert(RegistryEntry("observed:proc://heyasa/backlog/scan/v1", "uri",
+                             "proc://heyasa/backlog/scan/v1", effects=(), available=False,
+                             canonical=False, revision="observed"))
+    reg.upsert(RegistryEntry("mutating", "uri", "proc://heyasa/files/delete/v1", effects=("write",)))
+    sync_tellmesh_services_and_devices(
+        reg,
+        services=[
+            {"url": "http://127.0.0.1:11437", "owner": "oqllm/proxy", "effects": ["read"]},
+            {"url": "https://panel.example.test:8443/api", "owner": "tellmesh", "effects": ["write"]},
+        ],
+        devices=[{"urn": "urn:heyasa:device:lab-relay", "device_id": "lab-relay", "owner": "heyasa"}],
+        credentials=[{"urn": "urn:tellmesh:cred:panel-key", "owner": "tellmesh"}],
+    )
+    return catalog, bound
+
+
+def _assert_conforming_shape(doc: dict) -> None:
+    """Hermetic subset of `wellmanifest.resource-access-catalog/v1` invariants."""
+    assert doc["schema"] == SCHEMA_ID and doc["boundary"] == BOUNDARY and doc["gaps"] == []
+    assert set(doc) == {"$schema", "schema", "catalogId", "sourceRevision", "observedAt",
+                        "resources", "gaps", "boundary"}
+    catalog_time = datetime.fromisoformat(doc["observedAt"].replace("Z", "+00:00"))
+    ids, keys = set(), set()
+    for item in doc["resources"]:
+        assert IDENT.fullmatch(item["id"]) and item["id"] not in ids
+        ids.add(item["id"])
+        assert (item["kind"], item["address"]) not in keys
+        keys.add((item["kind"], item["address"]))
+        assert LOCATOR.fullmatch(item["address"]) and "?" not in item["address"]
+        assert not set(item["effects"]) & MUTATING
+        prov = item["provenance"]
+        observed = datetime.fromisoformat(prov["observedAt"].replace("Z", "+00:00"))
+        assert observed <= catalog_time
+        if prov["expiresAt"] is not None:
+            assert datetime.fromisoformat(prov["expiresAt"].replace("Z", "+00:00")) > observed
+        if prov["mode"] == "discovered":
+            assert item["invocable"] is False and prov["expiresAt"] is not None
+        if item["kind"] == "credential-ref":
+            assert item["address"].startswith("vault://") and not item["effects"] and not item["invocable"]
+        if item["invocable"]:
+            assert item["effects"]
+
+
+def _full_validator():
+    root = os.environ.get("WELLMANIFEST_ACCOUNT_RUNTIME_STANDARD")
+    if not root:
+        return None
+    path = Path(root) / "resource_access_conformance.py"
+    spec = importlib.util.spec_from_file_location("resource_access_conformance", path)
+    module = importlib.util.module_from_spec(spec)
+    import sys
+    sys.path.insert(0, str(Path(root)))
+    spec.loader.exec_module(module)
+    contracts = module.ResourceAccessContracts()
+    contracts.integrity()
+    return lambda doc: module.validate_resource_access(contracts, doc)
+
+
+def test_export_maps_kinds_and_keeps_fail_closed_availability(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with UnifiedRegistry(tmp_path) as reg:
+        catalog, bound = _seed(reg, monkeypatch)
+        skipped: dict[str, int] = {}
+        doc = export_resource_access_catalog(reg, OPERATOR, catalog=catalog, now_us=START + 1_000_000,
+                                             skipped_out=skipped)
+    _assert_conforming_shape(doc)
+    by_address = {item["address"]: item for item in doc["resources"]}
+
+    op = by_address[bound]
+    assert op["kind"] == "operation" and op["invocable"] is True and op["effects"] == ["read"]
+    assert op["provenance"]["sourceRef"] == "registry://uritime.urtlog/poa-catalog/v1"
+
+    observed = by_address["proc://heyasa/backlog/scan/v1"]
+    assert observed["provenance"]["mode"] == "discovered" and observed["invocable"] is False
+
+    assert by_address["http://127.0.0.1:11437"]["kind"] == "service"
+    assert by_address["http://127.0.0.1:11437"]["invocable"] is True
+    assert by_address["urn:heyasa:device:lab-relay"]["kind"] == "device"
+    cred = by_address["vault://uritime.urtlog/urn:tellmesh:cred:panel-key"]
+    assert cred["kind"] == "credential-ref" and cred["invocable"] is False
+    assert by_address[SELF_ADDRESS]["kind"] == "data-source"
+
+    # Mutating entries cannot be expressed without grant + readback, so they are skipped.
+    assert "proc://heyasa/files/delete/v1" not in by_address
+    assert "https://panel.example.test:8443/api" not in by_address
+    assert skipped["mutating"] == 2
+
+    validate = _full_validator()
+    if validate is not None:
+        validate(doc)
+
+
+def test_unbound_uri_entries_never_become_invocable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with UnifiedRegistry(tmp_path) as reg:
+        _seed(reg, monkeypatch)
+        doc = export_resource_access_catalog(reg, OPERATOR, catalog=None, now_us=START + 1_000_000)
+    _assert_conforming_shape(doc)
+    assert not [i for i in doc["resources"] if i["kind"] == "operation" and i["invocable"]]
+
+
+def test_acl_hides_secret_credentials_and_empty_registry_stays_valid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with UnifiedRegistry(tmp_path / "a") as reg:
+        catalog, _ = _seed(reg, monkeypatch)
+        doc = export_resource_access_catalog(reg, GUEST, catalog=catalog, now_us=START + 1_000_000)
+    _assert_conforming_shape(doc)
+    assert not [i for i in doc["resources"] if i["kind"] == "credential-ref"]
+
+    with UnifiedRegistry(tmp_path / "b") as reg:
+        empty = export_resource_access_catalog(reg, GUEST, now_us=START)
+    _assert_conforming_shape(empty)
+    assert [i["address"] for i in empty["resources"]] == [SELF_ADDRESS]
+    validate = _full_validator()
+    if validate is not None:
+        validate(doc)
+        validate(empty)
+
+
+def test_expired_poa_snapshot_drops_invocable_operations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with UnifiedRegistry(tmp_path) as reg:
+        catalog, bound = _seed(reg, monkeypatch)
+        later = START + 600_000_000
+        monkeypatch.setattr(registry_module, "_utc_now_us", lambda: later)
+        doc = export_resource_access_catalog(reg, OPERATOR, catalog=catalog, now_us=later)
+    _assert_conforming_shape(doc)
+    assert bound not in {i["address"] for i in doc["resources"] if i["invocable"]}
+
+
+def test_cli_registry_export_writes_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    state = tmp_path / "state"
+    out = tmp_path / "catalog.json"
+    code = cli_main(["--state", str(state), "--principal", "operator", "--clearance", "secret",
+                     "registry-export", "--output", str(out)])
+    assert code == 0
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    _assert_conforming_shape(doc)
+    assert json.loads(capsys.readouterr().err.strip().splitlines()[-1])["resources"] >= 1

@@ -430,7 +430,8 @@ class UriBus:
 
     def recover_unsettled_plans(self, ctx: AccessContext, *, tenant: str | None = None, reexecute: bool = False, limit: int = 200) -> dict[str, Any]:
         from .uribus_pilot import recovery_grant_allowed
-        plans, settled = self.store.query(ctx, kind="intent", source="uribus", limit=limit, order_asc=True), self.store.settled_plan_statuses()
+        plans = self.store.query(ctx, kind="intent", source="uribus", limit=limit, order_asc=True)
+        settled = self.store.settled_plan_statuses(str(r["event_id"]) for r in plans) if plans else {}
         unsettled, recovered, skipped_unauthorized, skipped_details = [], [], [], []
         caller_roles = set(ctx.roles)
         skipped_claims: dict[str, str] = {}

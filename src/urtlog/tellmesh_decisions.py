@@ -377,6 +377,17 @@ def _extract_revoked_receipt_id(item: Mapping[str, Any]) -> str | None:
     return raw_receipt
 
 
+def _allows_ambient_grant(receipt: str, decision: Mapping[str, Any], route: Mapping[str, Any]) -> bool:
+    if decision.get("plan_hash") or route.get("plan_hash") or is_subactor_apply_grant_token(receipt):
+        return False
+    if receipt.startswith("rcpt_tm_"):
+        return True
+    try:
+        return not ApprovalReceipt.parse(receipt).plan_hash
+    except ValueError:
+        return False
+
+
 def grants_from_approved_decisions(
     items: Iterable[Mapping[str, Any]],
     *,
@@ -385,7 +396,7 @@ def grants_from_approved_decisions(
     receipt_verifier: ApprovalReceiptRegistry | None = None,
     register_receipts: bool = False,
 ) -> tuple[tuple[CapabilityGrant, ...], dict[str, str]]:
-    """Convert non-expired approved TellMesh decision records into `(grants, {request_id: receipt})`."""
+    """Convert non-expired route approvals into `(grants, {request_id: receipt})`."""
     now = float(time.time() if now_epoch is None else now_epoch)
     now_us = int(now * 1_000_000)
     routes: list[Mapping[str, Any]] = []
@@ -401,7 +412,8 @@ def grants_from_approved_decisions(
             continue
         exp = _parse_epoch(item.get("grant_expires_at"))
         route = item.get("route_grant")
-        if not isinstance(route, Mapping):
+        # A reusable route grant cannot enforce a plan digest.
+        if not isinstance(route, Mapping) or not _allows_ambient_grant(receipt, item, route):
             continue
         route_exp = _parse_epoch(route.get("expires_at"))
         eff_exp = min(x for x in (exp, route_exp) if x is not None) if (exp is not None or route_exp is not None) else None

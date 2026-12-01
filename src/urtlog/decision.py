@@ -30,6 +30,7 @@ from .security import AccessContext
 from .store import UrtLogStore
 
 DECISION_MODELS = frozenset({"d1:3b", "d1-ultra"})
+SUPPORTED_QUESTION_TYPES = frozenset({"choice", "score", "noul"})
 
 
 def d1_model() -> str:
@@ -105,6 +106,81 @@ def _validate_probabilities(dist: Any, expected_options: set[str]) -> dict[str, 
     if abs(sum(out.values()) - 1.0) > 0.01:
         raise ValueError(f"probabilities do not sum to 1.0 (sum={sum(out.values()):.4f})")
     return out
+
+
+def _normalize_decision_question(item: Any, seen_ids: set[str]) -> tuple[dict[str, Any], set[str]]:
+    """Validate and normalize a bounded D1 decision question (`choice`, `score`, or `noul`)."""
+    if not isinstance(item, Mapping):
+        raise ValueError("each question must be an object mapping")
+    qid = str(item.get("id") or "").strip()
+    qtype = str(item.get("type") or "choice").strip()
+    prompt = str(item.get("question") or "").strip()
+    if not qid or qtype not in SUPPORTED_QUESTION_TYPES or not prompt or qid in seen_ids:
+        raise ValueError(
+            "each question requires a unique id, supported type ('choice', 'score', 'noul'), and non-empty question"
+        )
+    raw_opts = item.get("options")
+    normalized_opts: dict[str, str] | list[str]
+    expected: set[str]
+    if qtype == "noul":
+        if raw_opts is None:
+            normalized_opts = ["true", "false"]
+        elif isinstance(raw_opts, Mapping):
+            cleaned_noul: dict[str, str] = {}
+            for raw_key, raw_desc in raw_opts.items():
+                key = ("true" if raw_key else "false") if isinstance(raw_key, bool) else str(raw_key or "").strip()
+                if not key or key in cleaned_noul:
+                    raise ValueError(f"question {qid!r} contains an empty or duplicate option key")
+                cleaned_noul[key] = str(raw_desc or key)[:240]
+            if len(cleaned_noul) != 2 or set(cleaned_noul) != {"true", "false"}:
+                raise ValueError(f"question {qid!r} must supply options ['true', 'false']")
+            normalized_opts = cleaned_noul
+        elif isinstance(raw_opts, (list, tuple)):
+            noul_list: list[str] = []
+            for raw_opt in raw_opts:
+                if not isinstance(raw_opt, (str, bool)):
+                    raise ValueError(f"question {qid!r} must supply options ['true', 'false']")
+                key = ("true" if raw_opt else "false") if isinstance(raw_opt, bool) else raw_opt.strip()
+                if not key or key in noul_list:
+                    raise ValueError(f"question {qid!r} must supply options ['true', 'false']")
+                noul_list.append(key)
+            if len(noul_list) != 2 or set(noul_list) != {"true", "false"}:
+                raise ValueError(f"question {qid!r} must supply options ['true', 'false']")
+            normalized_opts = noul_list
+        else:
+            raise ValueError(f"question {qid!r} must supply options ['true', 'false']")
+        expected = {"true", "false"}
+    else:
+        max_opts = 10 if qtype == "score" else 64
+        if isinstance(raw_opts, Mapping):
+            if not 2 <= len(raw_opts) <= max_opts:
+                raise ValueError(f"question {qid!r} must supply 2..{max_opts} options")
+            cleaned_map: dict[str, str] = {}
+            for raw_key, raw_desc in raw_opts.items():
+                key = str(raw_key or "").strip()
+                if not key or key in cleaned_map:
+                    raise ValueError(f"question {qid!r} contains an empty or duplicate option key")
+                cleaned_map[key] = str(raw_desc or key)[:240]
+            normalized_opts = cleaned_map
+            expected = set(cleaned_map)
+        elif isinstance(raw_opts, (list, tuple)):
+            if not 2 <= len(raw_opts) <= max_opts:
+                raise ValueError(f"question {qid!r} must supply 2..{max_opts} options")
+            cleaned_list: list[str] = []
+            seen_opts: set[str] = set()
+            for raw_opt in raw_opts:
+                if isinstance(raw_opt, bool) or not isinstance(raw_opt, (str, int, float)):
+                    raise ValueError(f"question {qid!r} contains an invalid option value")
+                key = str(raw_opt).strip()
+                if not key or key in seen_opts:
+                    raise ValueError(f"question {qid!r} contains an empty or duplicate option key")
+                seen_opts.add(key)
+                cleaned_list.append(key[:240])
+            normalized_opts = cleaned_list
+            expected = seen_opts
+        else:
+            raise ValueError(f"question {qid!r} must supply 2..{max_opts} options")
+    return {"id": qid, "type": qtype, "question": prompt[:600], "options": normalized_opts}, expected
 
 
 class UrtDecisionAdvisor:
@@ -403,33 +479,16 @@ class UrtDecisionAdvisor:
         return result
 
     def decide_choice_questions(self, ctx: AccessContext, params: Mapping[str, Any]) -> dict[str, Any]:
-        """Run advisory D1 choice selection over caller-supplied bounded choice questions."""
+        """Run advisory D1 selection over caller-supplied bounded `choice`, `score`, and `noul` questions."""
         raw_questions = params.get("questions")
         if not isinstance(raw_questions, (list, tuple)) or not 1 <= len(raw_questions) <= 8:
-            raise ValueError("questions must be a non-empty list of 1..8 choice specifications")
+            raise ValueError("questions must be a non-empty list of 1..8 decision specifications")
         normalized_questions: list[dict[str, Any]] = []
         expected_by_qid: dict[str, set[str]] = {}
         for item in raw_questions:
-            if not isinstance(item, Mapping):
-                raise ValueError("each question must be an object mapping")
-            qid = str(item.get("id") or "").strip()
-            qtype = str(item.get("type") or "choice").strip()
-            prompt = str(item.get("question") or "").strip()
-            raw_opts = item.get("options")
-            if not qid or qtype != "choice" or not prompt or qid in expected_by_qid:
-                raise ValueError("each question requires a unique id, type='choice', and non-empty question")
-            if not isinstance(raw_opts, Mapping) or not 2 <= len(raw_opts) <= 64:
-                raise ValueError(f"question {qid!r} must supply 2..64 options")
-            cleaned_opts: dict[str, str] = {}
-            for raw_key, raw_desc in raw_opts.items():
-                key = str(raw_key or "").strip()
-                if not key:
-                    raise ValueError(f"question {qid!r} contains an empty option key")
-                cleaned_opts[key] = str(raw_desc or key)[:240]
-            normalized_questions.append(
-                {"id": qid, "type": "choice", "question": prompt[:600], "options": cleaned_opts}
-            )
-            expected_by_qid[qid] = set(cleaned_opts)
+            normalized_q, expected_opts = _normalize_decision_question(item, set(expected_by_qid))
+            normalized_questions.append(normalized_q)
+            expected_by_qid[normalized_q["id"]] = expected_opts
 
         timeout_raw = params.get("timeout") if params.get("timeout") is not None else params.get("timeout_seconds")
         timeout_seconds = max(0.5, min(60.0, float(15.0 if timeout_raw is None else timeout_raw)))
@@ -527,6 +586,7 @@ class UrtDecisionAdvisor:
                     "confidence": round(primary_score, 6),
                     "elapsed_ms": elapsed_ms,
                     "question_ids": list(answers),
+                    "question_types": {q["id"]: q["type"] for q in normalized_questions},
                 },
                 custody=Custody(
                     commissioned_by=ctx.principal,

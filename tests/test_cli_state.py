@@ -41,13 +41,34 @@ def test_service_entry_points_use_configured_state(tmp_path, monkeypatch):
     state = tmp_path / "service"
     monkeypatch.setenv("URTLOG_STATE_DIR", str(state))
     opened = []
+    contexts = []
 
     def rest(facade, **kwargs):
         opened.append(facade.store.state_dir)
+        contexts.append(("rest", kwargs["default_ctx"]))
         return Mock()
 
+    def mcp_serve(server):
+        opened.append(server.facade.store.state_dir)
+        contexts.append(("mcp", server.ctx))
+
     monkeypatch.setattr(cli, "build_rest_server", rest)
-    monkeypatch.setattr(cli.UrtMcpServer, "serve_stdio", lambda server: opened.append(server.facade.store.state_dir))
+    monkeypatch.setattr(cli.UrtMcpServer, "serve_stdio", mcp_serve)
     assert cli.main_rest() == cli.main_mcp() == 0
     assert opened == [state, state]
     assert not (tmp_path / ".urtlog").exists()
+    for _kind, ctx in contexts:
+        assert ctx.principal == "heyasa"
+        assert ctx.roles == frozenset({"assistant"})
+        assert ctx.groups == frozenset({"ops"})
+
+
+def test_serve_rest_preserves_explicit_role_without_default_ops(tmp_path, monkeypatch):
+    state = tmp_path / "service-explicit"
+    monkeypatch.setenv("URTLOG_STATE_DIR", str(state))
+    captured = []
+    monkeypatch.setattr(cli, "build_rest_server", lambda _f, **kw: captured.append(kw["default_ctx"]) or Mock())
+    assert cli.main(["--role", "auditor", "serve-rest"]) == 0
+    assert len(captured) == 1
+    assert captured[0].roles == frozenset({"auditor"})
+    assert captured[0].groups == frozenset()

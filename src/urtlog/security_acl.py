@@ -8,7 +8,7 @@ import fnmatch
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .dsl import DataRef, OperationUri, UrtEventRecord, VALID_SENSITIVITIES, res_prefix_path, time_prefix_path
 
@@ -314,6 +314,48 @@ class SecurityPolicy:
         )
         return ok, mode
 
+    def check_event_row(
+        self,
+        ctx: AccessContext,
+        *,
+        uri_raw: str,
+        uri_service: str,
+        op_path: str,
+        log_type: str,
+        sensitivity: str,
+        owner_principal: str | None,
+        urn_refs: Iterable[tuple[str, str, str]],
+    ) -> tuple[bool, bool, str, str]:
+        """Evaluate row visibility and URI redaction without full record deserialization."""
+        allowed_uri, uri_action = self.can_view_uri(
+            uri_raw,
+            sensitivity,
+            ctx,
+            owner_principal=owner_principal,
+            op_path=op_path,
+            log_type=log_type,
+        )
+        if not allowed_uri and uri_action == "drop":
+            return False, False, "", ""
+
+        event_rank = SENSITIVITY_RANK[sensitivity]
+        for urn, res_path, ref_sens in urn_refs:
+            eff_sens = ref_sens if SENSITIVITY_RANK[ref_sens] >= event_rank else sensitivity
+            ok, action = self.can_view_urn(
+                urn,
+                eff_sens,
+                ctx,
+                owner_principal=owner_principal,
+                res_path=res_path or None,
+                log_type=log_type,
+            )
+            if not ok and action == "drop":
+                return False, False, "", ""
+
+        if allowed_uri:
+            return True, True, uri_raw, uri_service
+        return True, False, _redacted_token("uri", uri_raw), "[redacted]"
+
     def project_record(self, record: UrtEventRecord, ctx: AccessContext) -> dict[str, Any] | None:
         """Return a security-filtered dict for ``ctx``, or ``None`` if row must be dropped."""
         allowed_uri, uri_action = self.can_view_uri(
@@ -327,22 +369,8 @@ class SecurityPolicy:
         if not allowed_uri and uri_action == "drop":
             return None
 
-        data = record.to_dict()
         redacted_fields: list[str] = []
-
         if not allowed_uri:
-            redacted_uri = _redacted_token("uri", record.uri.raw)
-            data["uri"] = {
-                "raw": redacted_uri,
-                "op_path": "op/redacted",
-                "scheme": record.uri.scheme,
-                "service": "[redacted]",
-                "process": "[redacted]",
-                "action": "[redacted]",
-                "params": {},
-            }
-            data["summary"] = "[redacted]"
-            data["metadata"] = {}
             redacted_fields.append("uri")
 
         def filter_refs(refs: tuple[DataRef, ...], field_name: str) -> list[dict[str, Any]] | None:
@@ -386,6 +414,22 @@ class SecurityPolicy:
         proj_out = filter_refs(record.outputs, "outputs")
         if proj_out is None:
             return None
+
+        # Skip ref serialization and raw DSL rendering when overridden below.
+        data = record.to_dict(include_refs=False, include_dsl=not redacted_fields)
+        if not allowed_uri:
+            redacted_uri = _redacted_token("uri", record.uri.raw)
+            data["uri"] = {
+                "raw": redacted_uri,
+                "op_path": "op/redacted",
+                "scheme": record.uri.scheme,
+                "service": "[redacted]",
+                "process": "[redacted]",
+                "action": "[redacted]",
+                "params": {},
+            }
+            data["summary"] = "[redacted]"
+            data["metadata"] = {}
 
         data["inputs"] = proj_in
         data["outputs"] = proj_out

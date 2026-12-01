@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 import json
 import re
@@ -48,6 +49,7 @@ def parse_utc_us(value: str) -> int:
     return int(dt_utc.timestamp() * 1_000_000)
 
 
+@lru_cache(maxsize=2048)
 def format_utc_us(ts_us: int) -> str:
     dt = datetime.fromtimestamp(ts_us / 1_000_000, tz=timezone.utc)
     if dt.microsecond:
@@ -61,11 +63,13 @@ def time_prefix_path(ts_us: int) -> str:
     return dt.strftime("t/%Y/%m/%d/%H/%M/%S.") + f"{dt.microsecond:06d}"
 
 
+@lru_cache(maxsize=8192)
 def _clean_path_segment(seg: str) -> str:
     cleaned = _SEG_CLEAN_RE.sub("-", seg.strip().lower()).strip("-")
     return cleaned or "_"
 
 
+@lru_cache(maxsize=8192)
 def res_prefix_path(urn: str) -> str:
     """Normalize a URN or RFC 6920 `ni://` URI into a B-tree prefix-searchable resource family path."""
     raw = urn.strip()
@@ -175,6 +179,17 @@ class UrtTime:
         }
 
 
+@lru_cache(maxsize=8192)
+def _format_op_path(scheme: str, service: str, process: str, action: str) -> str:
+    segs = [
+        _clean_path_segment(scheme),
+        _clean_path_segment(service),
+        *(_clean_path_segment(p) for p in process.split("/") if p),
+        _clean_path_segment(action),
+    ]
+    return "op/" + "/".join(segs)
+
+
 @dataclass(frozen=True)
 class OperationUri:
     """URI(proces, akcja, usluga): stable operation address with hierarchical B-tree `op_path`."""
@@ -188,13 +203,7 @@ class OperationUri:
 
     @property
     def op_path(self) -> str:
-        segs = [
-            _clean_path_segment(self.scheme),
-            _clean_path_segment(self.service),
-            *(_clean_path_segment(p) for p in self.process.split("/") if p),
-            _clean_path_segment(self.action),
-        ]
-        return "op/" + "/".join(segs)
+        return _format_op_path(self.scheme, self.service, self.process, self.action)
 
     @classmethod
     def parse(cls, uri: str) -> "OperationUri":
@@ -437,7 +446,7 @@ class UrtEventRecord:
             base += f" STAGE({', '.join(stage_parts)})"
         return base
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, include_refs: bool = True, include_dsl: bool = True) -> dict[str, Any]:
         cust = self.effective_custody
         return {
             "schema": SCHEMA,
@@ -454,8 +463,8 @@ class UrtEventRecord:
                 "action": self.uri.action,
                 "params": self.uri.params,
             },
-            "inputs": [ref.to_dict() for ref in self.inputs],
-            "outputs": [ref.to_dict() for ref in self.outputs],
+            "inputs": [ref.to_dict() for ref in self.inputs] if include_refs else [],
+            "outputs": [ref.to_dict() for ref in self.outputs] if include_refs else [],
             "status": self.status,
             "stage": self.stage,
             "log_type": self.log_type,
@@ -471,7 +480,7 @@ class UrtEventRecord:
             "causation_id": self.causation_id,
             "summary": self.summary,
             "metadata": self.metadata,
-            "dsl": self.to_dsl(),
+            "dsl": self.to_dsl() if include_dsl else "",
         }
 
     @classmethod

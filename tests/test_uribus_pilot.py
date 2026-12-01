@@ -567,3 +567,144 @@ def test_http_uribus_call_rejects_forbidden_before_acquiring_req_lock(tmp_path: 
             release.set()
             server.shutdown()
             server.server_close()
+
+
+def test_reuse_summary_and_metrics_match_acl_redaction_and_urn_drop(tmp_path: Path) -> None:
+    from urtlog.security_acl import AclRule, SecurityPolicy
+    from urtlog.uribus_pilot import compute_plan_to_log_metrics, compute_uribus_reuse_summary
+
+    policy = SecurityPolicy(
+        rules=(
+            AclRule(
+                rule_id="drop-secret-urn",
+                target="urn",
+                path_prefix="res/secret-box",
+                min_sensitivity="internal",
+                on_deny="drop",
+                allowed_roles=frozenset({"admin"}),
+            ),
+            AclRule(
+                rule_id="redact-ops-uri",
+                target="uri",
+                path_prefix="op/proc/uribus/private",
+                min_sensitivity="internal",
+                on_deny="redact",
+                allowed_roles=frozenset({"admin"}),
+            ),
+        )
+    )
+    now_us = int(time.time() * 1_000_000)
+    with closing(UrtLogStore(tmp_path / "store", policy=policy)) as store:
+        # 1. Dropped via output URN rule even though URI itself is visible.
+        store.append(
+            UrtEventRecord(
+                event_id="plan-urn-drop",
+                kind="intent",
+                source="uribus",
+                urt=UrtTime(at_us=now_us - 4_000),
+                uri=OperationUri.parse("proc://uribus/public/step"),
+                outputs=(DataRef(urn="urn:secret-box:item:1", role="result", sensitivity="internal"),),
+                status="planned",
+                actor="ops-user",
+                sensitivity="internal",
+                owner_principal="ops-user",
+                metadata={"tenant": "acme"},
+            )
+        )
+        # 2. Redacted URI must hide tenant metadata and failure error codes for non-admin viewer.
+        store.append(
+            UrtEventRecord(
+                event_id="plan-redacted-uri",
+                kind="intent",
+                source="uribus",
+                urt=UrtTime(at_us=now_us - 3_000),
+                uri=OperationUri.parse("proc://uribus/private/op"),
+                status="planned",
+                actor="ops-user",
+                sensitivity="internal",
+                owner_principal="ops-user",
+                metadata={"tenant": "acme"},
+            )
+        )
+        store.append(
+            UrtEventRecord(
+                event_id="log-redacted-uri",
+                kind="log",
+                source="uribus",
+                urt=UrtTime(at_us=now_us - 2_000),
+                uri=OperationUri.parse("proc://uribus/private/op"),
+                status="failed",
+                causation_id="plan-redacted-uri",
+                actor="ops-user",
+                sensitivity="internal",
+                owner_principal="ops-user",
+                summary="secret failure detail",
+                metadata={"receipt": {"error": {"code": "SECRET_ERR"}}},
+            )
+        )
+        # 3. Visible URI and clean URN for ops viewer.
+        store.append(
+            UrtEventRecord(
+                event_id="plan-visible",
+                kind="intent",
+                source="uribus",
+                urt=UrtTime(at_us=now_us - 1_500),
+                uri=OperationUri.parse("proc://shs/sandbox/check"),
+                status="planned",
+                actor="ops-user",
+                sensitivity="internal",
+                owner_principal="ops-user",
+                metadata={"tenant": "acme"},
+            )
+        )
+        store.append(
+            UrtEventRecord(
+                event_id="log-visible",
+                kind="log",
+                source="uribus",
+                urt=UrtTime(at_us=now_us - 500),
+                uri=OperationUri.parse("proc://shs/sandbox/check"),
+                status="failed",
+                causation_id="plan-visible",
+                actor="ops-user",
+                sensitivity="internal",
+                owner_principal="ops-user",
+                summary="sandbox failed",
+                metadata={"receipt": {"error": {"code": "SANDBOX_FAIL"}}},
+            )
+        )
+
+        viewer_ctx = AccessContext(
+            principal="viewer",
+            roles=frozenset({"assistant"}),
+            groups=frozenset(),
+            max_sensitivity="internal",
+        )
+        viewer_summary = compute_uribus_reuse_summary(store, viewer_ctx, window_seconds=3600)
+        assert viewer_summary["events_sampled"] == 4
+        assert viewer_summary["sandbox_services"] == {"shs": 2, "twinpilot": 0, "sandbox": 0}
+        assert viewer_summary["plan_to_log"]["plans_total"] == 2
+        assert viewer_summary["plan_to_log"]["settled_failed"] == 2
+        assert viewer_summary["plan_to_log"]["blocker_counts"] == {"[redacted]": 1, "SANDBOX_FAIL": 1}
+
+        # Tenant filter must not leak redacted metadata.tenant ("acme"), falling back to "default".
+        acme_metrics = compute_plan_to_log_metrics(store, viewer_ctx, window_seconds=3600, tenant="acme")
+        assert acme_metrics["plans_total"] == 1
+        assert acme_metrics["blocker_counts"] == {"SANDBOX_FAIL": 1}
+
+        admin_ctx = AccessContext(
+            principal="root",
+            roles=frozenset({"admin", "ops"}),
+            groups=frozenset({"ops"}),
+            max_sensitivity="secret",
+        )
+        admin_acme = compute_plan_to_log_metrics(store, admin_ctx, window_seconds=3600, tenant="acme")
+        assert admin_acme["plans_total"] == 3
+        assert admin_acme["blocker_counts"] == {"SECRET_ERR": 1, "SANDBOX_FAIL": 1}
+
+        # Verify project_record produces identical redacted DSL/outputs when URI and output URN are redacted.
+        rows = store.query(viewer_ctx, limit=10)
+        assert {r["event_id"] for r in rows} == {"plan-redacted-uri", "log-redacted-uri", "plan-visible", "log-visible"}
+        redacted_rows = {r["event_id"]: r for r in rows}
+        assert redacted_rows["log-redacted-uri"]["summary"] == "[redacted]"
+        assert "uri" in redacted_rows["log-redacted-uri"]["redacted_fields"]

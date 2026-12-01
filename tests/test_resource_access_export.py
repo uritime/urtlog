@@ -247,3 +247,60 @@ def test_declared_uribus_handlers_are_not_starved_by_registry_limit(tmp_path: Pa
     assert by_address["proc://uribus/system/ping"]["provenance"]["mode"] == "declared"
     assert by_address["proc://uribus/decision/d1"]["invocable"] is True
     assert by_address["proc://uribus/device/discover"]["invocable"] is True
+
+
+def test_rest_exports_all_read_only_uribus_handlers_and_uses_higher_default_limit(tmp_path: Path) -> None:
+    from contextlib import closing
+    import http.client
+    import threading
+    from urtlog import UrtLogStore, UrnVault
+    from urtlog.server import UrtServiceFacade, build_rest_server
+    from urtlog.uribus_attach import register_urirun_framework_discovery_handler
+
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        for idx in range(300):
+            urn = f"urn:obs:sensor:item-{idx:03d}"
+            reg.upsert(RegistryEntry(f"observed:{idx}", "urn", urn, effects=("observe",), available=False, canonical=False, revision="observed"))
+        reg.upsert(RegistryEntry("tellmesh:res:users", "urn", "urn:tellmesh:resource:users-view",
+                                 system="tellmesh", effects=("read",), available=True, canonical=True, revision="1.0.0"))
+        facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg)
+        register_urirun_framework_discovery_handler(facade.uribus, reg)
+        server = build_rest_server(facade, host="127.0.0.1", port=0, default_ctx=OPERATOR)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+            conn.request("GET", "/v1/resource-access/catalog")
+            resp = conn.getresponse()
+            assert resp.status == 200
+            doc = json.loads(resp.read().decode("utf-8"))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    _assert_conforming_shape(doc)
+    by_address = {item["address"]: item for item in doc["resources"]}
+    for uri in ("proc://urirun/frameworks/list", "proc://uribus/delegation/authorize", "proc://uribus/task/plan"):
+        assert by_address[uri]["invocable"] is True
+        assert by_address[uri]["provenance"]["mode"] == "declared"
+    assert "urn:tellmesh:resource:users-view" in by_address
+    assert len(doc["resources"]) > 256
+
+
+def test_canonical_urn_and_uri_not_starved_by_many_observed_urns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with UnifiedRegistry(tmp_path) as reg:
+        catalog, _ = _seed(reg, monkeypatch)
+        for idx in range(350):
+            urn = f"urn:aaa:observed:item-{idx:03d}"
+            reg.upsert(RegistryEntry(f"observed:urn:{idx}", "urn", urn, effects=("observe",), available=False, canonical=False, revision="observed"))
+        reg.upsert(RegistryEntry("tellmesh:res:invoices", "urn", "urn:tellmesh:resource:invoices-view",
+                                 system="tellmesh", effects=("read",), available=True, canonical=True, revision="1.0.0"))
+        reg.upsert(RegistryEntry("tellmesh:op:weather", "uri", "proc://tellmesh/capability/workflow.weather.flow",
+                                 system="tellmesh", effects=("read",), available=True, canonical=True, revision="1.0.0"))
+        doc = export_resource_access_catalog(reg, OPERATOR, catalog=catalog, limit=256, now_us=START + 1_000_000)
+
+    _assert_conforming_shape(doc)
+    by_address = {item["address"]: item for item in doc["resources"]}
+    assert by_address["urn:tellmesh:resource:invoices-view"]["invocable"] is True
+    assert by_address["proc://tellmesh/capability/workflow.weather.flow"]["invocable"] is False
+    assert by_address["http://127.0.0.1:11437"]["invocable"] is True

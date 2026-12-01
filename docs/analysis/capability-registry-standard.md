@@ -3,14 +3,14 @@
   "schema": "wellmanifest.docs/document/v1",
   "id": "capability-registry-standard",
   "kind": "analysis",
-  "version": 1,
+  "version": 2,
   "title": "Rejestr dostępnych opcji: urtlog, TellMesh, OQLLM a standardy wellmanifest",
   "status": "draft",
   "owner": "uritime/urtlog",
   "created": "2026-12-01",
   "updated": "2026-12-01",
   "review_after": "2027-03-01",
-  "source_revision": "975a2a393ad37e6a0458b63b508e07facf193aeb",
+  "source_revision": "cea2982c84af86f1fa38f8a9ce68b7b26a383bbf",
   "scope": "repository",
   "affected_repositories": [
     "uritime/urtlog"
@@ -129,9 +129,12 @@ Brakuje standardu inwentarza urządzeń i sprzętu oraz katalogu oprogramowania 
   urtlog trzyma odwołania do vault jako URN, i to jest właściwe podejście.
 - **TellMesh sam ma 4+ równoległe rejestry agentów** (contracts 12, deployments 19, manifests 14, operators)
   i niespójne `$id` (`example.local` obok `uri3.io`).
-- **Prawdopodobny błąd w urtlog:** `UnifiedRegistry.search()` ustawia `available = canonical = False`
-  dla każdego wpisu `uri` (`registry.py` L559-560). Przez to eksport `wellmanifest.mcp/registry/v1`
-  (L637) zawsze zwraca `available:false`. Do weryfikacji osobnym ticketem BUG.
+- **Celowa reguła w urtlog (korekta, wersja 2):** `UnifiedRegistry.search()` ustawia
+  `available = canonical = False` dla każdego wpisu `uri` (`registry.py` L559-560), więc eksport
+  `wellmanifest.mcp/registry/v1` (L637) zwraca `available:false`. Wersja 1 tego dokumentu uznała to za
+  prawdopodobny błąd. To jest zamierzona reguła fail-closed z ticket-002: operacja jest dostępna tylko
+  wtedy, gdy ma świeżą deklarację POA i dokładne lokalne wiązanie (`decision_candidates`). Test
+  `tests/test_urtlog.py` sprawdza, że `search(kind="uri", only_available=True)` jest puste.
 - **OQLLM nie wykonuje operacji:** `dispatch` zwraca syntetyczny receipt (`poa.py` L267-297).
 
 <!-- docs:section hypotheses -->
@@ -143,10 +146,16 @@ Brakuje standardu inwentarza urządzeń i sprzętu oraz katalogu oprogramowania 
 <!-- docs:section limitations -->
 ## Ograniczenia
 
-Analiza statyczna: nie uruchamiano importów rejestru ani serwerów. Kod heyasa/paxlet TellMesh istnieje tylko w niescalonym worktree `ticket-001--mesh-portal`. Błąd `search()` w urtlog jest wnioskiem z odczytu kodu i wymaga testu regresji. Repozytorium `wellmanifest/data-gateway` nie jest wymienione w `repos.manifest`.
+Analiza statyczna: nie uruchamiano importów rejestru ani serwerów. Kod heyasa/paxlet TellMesh istnieje tylko w niescalonym worktree `ticket-001--mesh-portal`. Ustalenie o `search()` z wersji 1 zostało skorygowane po odczycie testów (zob. wyżej). Repozytorium `wellmanifest/data-gateway` nie jest wymienione w `repos.manifest`.
 
 <!-- docs:section recommendations -->
 ## Rekomendacje
+
+> Decyzja właściciela (2026-12-01): zamiast nowego repozytorium `wellmanifest/registry` standard
+> rozszerza `wellmanifest/account-runtime` o rodzinę `wellmanifest.resource-access-catalog/v1`
+> (`docs/RESOURCE_ACCESS.md`, scalone w wellmanifest/account-runtime#15). Poniższa propozycja
+> pozostaje jako zapis analizy; nazwy pól w standardzie są ostateczne tam, nie tutaj. Eksport z urtlog:
+> ticket-118 (`urtlog registry-export`).
 
 `wellmanifest/registry` (roboczo), schemat `wellmanifest.registry/entry/v1`:
 
@@ -174,5 +183,5 @@ Kolejne kroki (każdy osobnym ticketem, w repozytorium właściciela):
 1. Propozycja w `wellmanifest/incubator/proposals/` z przeglądem właścicieli zakresów
    (account-runtime, mcp, logs, poa, secrets).
 2. Po akceptacji: nowe repozytorium standardu ze schematem kopert, mapowaniem efektów i testami konformancji.
-3. Adopcja w urtlog: rozszerzenie `RegistryEntry`, eksport `wellmanifest.registry/v1`, poprawka `search()`.
+3. Adopcja w urtlog: eksport `wellmanifest.resource-access-catalog/v1` (ticket-118), bez zmiany reguły `search()`.
 4. Adopcja w OQLLM (proxy jako źródło) i TellMesh (zastąpienie `env://` plaintext odwołaniami do vault).

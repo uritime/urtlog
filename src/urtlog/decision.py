@@ -10,6 +10,7 @@ Key invariants (aligned with `heyasa/resource_decisions.py` & `subllm/decisions.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import hashlib
 import ipaddress
@@ -213,17 +214,20 @@ class UrtDecisionAdvisor:
         op_prefix: str | None = None,
         max_candidates: int = 24,
         timeout_seconds: float = 35.0,
+        store_lock: Any = None,
     ) -> dict[str, Any]:
         """Ask local Liquid AI D1 to rank registered operations and log the advisory verdict into `UrtLogStore`."""
-        packet = self.build_decision_context(
-            ctx,
-            goal,
-            now_us=now_us,
-            window_seconds=window_seconds,
-            repository=repository,
-            op_prefix=op_prefix,
-            max_candidates=max_candidates,
-        )
+        lock_ctx = store_lock if store_lock is not None else nullcontext()
+        with lock_ctx:
+            packet = self.build_decision_context(
+                ctx,
+                goal,
+                now_us=now_us,
+                window_seconds=window_seconds,
+                repository=repository,
+                op_prefix=op_prefix,
+                max_candidates=max_candidates,
+            )
         criteria = packet["criteria"]
         expected_opts = set(criteria)
         t0 = time.monotonic()
@@ -321,11 +325,12 @@ class UrtDecisionAdvisor:
         is_abstain = selected in ABSTENTION_OPTIONS
         chosen_entry = None if is_abstain else packet["uri_by_option"].get(selected)
         if chosen_entry is not None:
-            available = self.registry.decision_candidates(
-                ctx, self.catalog, allowed_effects=self.allowed_effects,
-                include_mutating_proposals=self.include_mutating_proposals, prefix=op_prefix,
-                limit=max(1, min(60, int(max_candidates))),
-            )
+            with lock_ctx:
+                available = self.registry.decision_candidates(
+                    ctx, self.catalog, allowed_effects=self.allowed_effects,
+                    include_mutating_proposals=self.include_mutating_proposals, prefix=op_prefix,
+                    limit=max(1, min(60, int(max_candidates))),
+                )
             if chosen_entry not in available:
                 return {
                     **base_result, "elapsed_ms": elapsed_ms, "probabilities": scores,
@@ -357,42 +362,43 @@ class UrtDecisionAdvisor:
         at_us = packet["at_us"]
         eid_basis = f"{at_us}|{ctx.principal}|{self.model}|{goal}|{selected}"
         eid = f"d1-{hashlib.sha256(eid_basis.encode('utf-8')).hexdigest()[:16]}"
-        self.store.append(
-            UrtEventRecord(
-                event_id=eid,
-                kind="log",
-                source="decision-d1",
-                urt=UrtTime(at_us=at_us, start_us=at_us, end_us=at_us + max(1, int(elapsed_ms * 1000))),
-                uri=OperationUri.parse(f"subllm://decision/{self.model.replace(':', '_')}/select"),
-                inputs=(DataRef(urn=f"urn:uritime:decision:goal:{hashlib.sha256(goal.encode('utf-8')).hexdigest()[:12]}", role="goal"),),
-                outputs=(
-                    DataRef(
-                        urn=f"urn:uritime:decision:verdict:{eid}",
-                        role="advisory_verdict",
+        with lock_ctx:
+            self.store.append(
+                UrtEventRecord(
+                    event_id=eid,
+                    kind="log",
+                    source="decision-d1",
+                    urt=UrtTime(at_us=at_us, start_us=at_us, end_us=at_us + max(1, int(elapsed_ms * 1000))),
+                    uri=OperationUri.parse(f"subllm://decision/{self.model.replace(':', '_')}/select"),
+                    inputs=(DataRef(urn=f"urn:uritime:decision:goal:{hashlib.sha256(goal.encode('utf-8')).hexdigest()[:12]}", role="goal"),),
+                    outputs=(
+                        DataRef(
+                            urn=f"urn:uritime:decision:verdict:{eid}",
+                            role="advisory_verdict",
+                        ),
                     ),
-                ),
-                status="succeeded",
-                repository=repository,
-                actor=f"model:{self.model}",
-                sensitivity="internal",
-                owner_principal=ctx.principal,
-                stage="completed",
-                log_type="audit",
-                summary=f"D1 advisory={selected} (p={top_score:.3f}, {elapsed_ms}ms)",
-                metadata={
-                    "advisory_only": True,
-                    "selected_option": selected,
-                    "confidence": top_score,
-                    "elapsed_ms": elapsed_ms,
-                    "catalog_revision": result["selected_catalog_revision"],
-                    "catalog_expires_at": result["selected_catalog_expires_at"],
-                    "effects": result["selected_effects"],
-                    "candidate_class": result["selected_candidate_class"],
-                    "admission_owner": result["selected_admission_owner"],
-                },
-                custody=Custody(commissioned_by=ctx.principal, executed_by=f"model:{self.model}", recipients=(ctx.principal,)),
+                    status="succeeded",
+                    repository=repository,
+                    actor=f"model:{self.model}",
+                    sensitivity="internal",
+                    owner_principal=ctx.principal,
+                    stage="completed",
+                    log_type="audit",
+                    summary=f"D1 advisory={selected} (p={top_score:.3f}, {elapsed_ms}ms)",
+                    metadata={
+                        "advisory_only": True,
+                        "selected_option": selected,
+                        "confidence": top_score,
+                        "elapsed_ms": elapsed_ms,
+                        "catalog_revision": result["selected_catalog_revision"],
+                        "catalog_expires_at": result["selected_catalog_expires_at"],
+                        "effects": result["selected_effects"],
+                        "candidate_class": result["selected_candidate_class"],
+                        "admission_owner": result["selected_admission_owner"],
+                    },
+                    custody=Custody(commissioned_by=ctx.principal, executed_by=f"model:{self.model}", recipients=(ctx.principal,)),
+                )
             )
-        )
         result["decision_event_id"] = eid
         return result
 

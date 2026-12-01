@@ -708,3 +708,51 @@ def test_reuse_summary_and_metrics_match_acl_redaction_and_urn_drop(tmp_path: Pa
         redacted_rows = {r["event_id"]: r for r in rows}
         assert redacted_rows["log-redacted-uri"]["summary"] == "[redacted]"
         assert "uri" in redacted_rows["log-redacted-uri"]["redacted_fields"]
+
+
+def test_sandbox_last_check_and_kind_queries_avoid_temp_sort_with_indexes(tmp_path: Path) -> None:
+    from urtlog.uribus_pilot import query_last_sandbox_check
+
+    with closing(UrtLogStore(tmp_path / "store")) as store:
+        _seed_sandbox_check(store, status="succeeded", event_id="shs-check-idx-1")
+        idx_rows = {
+            row[0]
+            for row in store.conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='events'")
+        }
+        assert {"idx_events_service_kind_time", "idx_events_kind_time"} <= idx_rows
+
+        # Legacy store missing new indexes must backfill them cleanly on reopen.
+        store.conn.execute("DROP INDEX idx_events_service_kind_time")
+        store.conn.execute("DROP INDEX idx_events_kind_time")
+        store.conn.commit()
+    with closing(UrtLogStore(tmp_path / "store")) as reopened:
+        reopened_idx = {
+            row[0]
+            for row in reopened.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='events'"
+            )
+        }
+        assert {"idx_events_service_kind_time", "idx_events_kind_time"} <= reopened_idx
+
+        svc_plan = " ".join(
+            row[3]
+            for row in reopened.conn.execute(
+                "EXPLAIN QUERY PLAN SELECT e.record_json, e.at_us, e.seq FROM events e "
+                "WHERE e.kind = 'log' AND e.uri_service = 'shs' ORDER BY e.at_us DESC, e.seq DESC LIMIT 50"
+            ).fetchall()
+        )
+        kind_plan = " ".join(
+            row[3]
+            for row in reopened.conn.execute(
+                "EXPLAIN QUERY PLAN SELECT e.record_json, e.at_us, e.seq FROM events e "
+                "WHERE e.kind = 'log' ORDER BY e.at_us DESC, e.seq DESC LIMIT 50"
+            ).fetchall()
+        )
+        assert "idx_events_service_kind_time" in svc_plan
+        assert "TEMP B-TREE" not in svc_plan
+        assert "idx_events_kind_time" in kind_plan
+        assert "TEMP B-TREE" not in kind_plan
+
+        res = query_last_sandbox_check(reopened, _ctx(), service="shs")
+        assert res["found"] is True
+        assert res["event_id"] == "shs-check-idx-1"

@@ -1,6 +1,7 @@
 """Durable reservation of URI Bus command keys in the event journal database."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 import json
 import sqlite3
@@ -76,12 +77,16 @@ class UriBusIdempotency:
         self._store = store
         self._read_lock = threading.Lock()
 
-    def _fast_settled_replay(self, idem_id: str, input_digest: str) -> Claim | None:
+    def _fast_settled_replay(
+        self, idem_id: str, input_digest: str, *, conn: sqlite3.Connection | None = None
+    ) -> Claim | None:
         """Serve clean settled idempotent replays without opening a writer transaction."""
-        with self._read_lock:
-            if event_journal.needs_recovery(self._store.conn):
+        target = self._store.conn if conn is None else conn
+        guard = self._read_lock if conn is None else nullcontext()
+        with guard:
+            if event_journal.needs_recovery(target):
                 return None
-            prior = self._store.conn.execute(
+            prior = target.execute(
                 'SELECT input_digest, plan_event_id, phase, log_event_id FROM uribus_idempotency WHERE idem_id = ?',
                 (idem_id,),
             ).fetchone()
@@ -92,7 +97,7 @@ class UriBusIdempotency:
                 or not prior['log_event_id']
             ):
                 return None
-            row = self._store.conn.execute(
+            row = target.execute(
                 'SELECT record_json FROM events WHERE event_id = ?',
                 (prior['log_event_id'],),
             ).fetchone()

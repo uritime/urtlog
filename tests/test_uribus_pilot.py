@@ -439,3 +439,44 @@ def test_uribus_reuse_summary_handler_acl_and_idempotency_replay(tmp_path: Path)
         with pytest.raises(UriBusAuthError) as exc_info:
             bus.call("proc://uribus/telemetry/reuse-summary", {}, actor="viewer", roles=("assistant",))
         assert exc_info.value.status_http == 403
+
+
+def test_compute_plan_to_log_metrics_uses_targeted_settlements_without_full_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from urtlog.uribus_pilot import compute_plan_to_log_metrics, register_uribus_pilot_handlers
+
+    with closing(UrtLogStore(tmp_path / "store")) as store:
+        vault = UrnVault(tmp_path / "vault")
+        bus = UriBus(store, vault=vault)
+        register_uribus_pilot_handlers(bus)
+        bus.register_handler(
+            "proc://uribus/demo/echo",
+            lambda args, _env: {"echo": args.get("msg", "ok")},
+            allowed_roles=("ops",),
+            store_result_in_vault=False,
+        )
+        res = bus.call("proc://uribus/demo/echo", {"msg": "fast"}, actor="heyasa", roles=("ops",))
+        assert res["ok"] is True
+
+        full = store.settled_plan_statuses()
+        targeted = store.settled_plan_statuses([res["plan_event_id"]])
+        assert targeted == {res["plan_event_id"]: "succeeded"}
+        assert full[res["plan_event_id"]] == "succeeded"
+
+        idx_rows = {
+            row[0]
+            for row in store.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='events'"
+            )
+        }
+        assert "idx_events_causation_terminal" in idx_rows
+
+        def _forbid_full_scan(_conn: object) -> dict[str, str]:
+            raise AssertionError("full scan forbidden")
+
+        monkeypatch.setattr("urtlog.settlements.latest_statuses", _forbid_full_scan)
+        ops_ctx = AccessContext(principal="heyasa", roles=frozenset({"ops"}), groups=frozenset(), max_sensitivity="internal")
+        metrics = compute_plan_to_log_metrics(store, ops_ctx, limit=50)
+        assert metrics["plans_total"] >= 1
+        assert metrics["settled_succeeded"] >= 1

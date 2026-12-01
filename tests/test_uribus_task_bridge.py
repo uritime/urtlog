@@ -252,3 +252,56 @@ def test_facade_uribus_services_devices_permissions_registry_and_eval(tmp_path: 
         with pytest.raises(UriBusAuthError) as exc_eval:
             facade.uribus_call(guest, {"uri": "proc://uribus/eval/record", "arguments": {}})
         assert exc_eval.value.status_http == 403
+
+
+def test_facade_uribus_decision_d1_choice_questions_logs_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "urtlog.decision._post_loopback_json",
+        lambda _origin, path, payload, _timeout: {
+            "model": payload["model"],
+            "probabilities": {
+                "process_uri": {
+                    "proc://tellmesh/repo/write": 0.85,
+                    "CLARIFY": 0.1,
+                    "NO_MATCH": 0.05,
+                }
+            },
+        },
+    )
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade, _ = _seeded_facade(tmp_path, store, reg)
+        ctx = _ctx()
+        res = facade.uribus_call(
+            ctx,
+            {
+                "uri": "proc://uribus/decision/d1",
+                "arguments": {
+                    "state": "Kandydat kolejki: ticket-112",
+                    "questions": [
+                        {
+                            "id": "process_uri",
+                            "type": "choice",
+                            "question": "Wybierz URI",
+                            "options": {
+                                "proc://tellmesh/repo/write": "Write",
+                                "CLARIFY": "Clarify",
+                                "NO_MATCH": "None",
+                            },
+                        }
+                    ],
+                },
+            },
+        )
+        assert res["ok"] is True
+        body = res["result"]
+        assert body["advisory_only"] is True
+        assert body["execution_allowed"] is False
+        assert body["answers"]["process_uri"] == "proc://tellmesh/repo/write"
+        assert body["status"] == "proposed"
+        row = store.conn.execute(
+            "SELECT source, log_type FROM events WHERE event_id = ?",
+            (body["decision_event_id"],),
+        ).fetchone()
+        assert tuple(row) == ("decision-d1", "audit")

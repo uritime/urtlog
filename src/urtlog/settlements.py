@@ -6,7 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
-from typing import Iterator
+from typing import Iterable, Iterator
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS archived_settlements (
@@ -77,4 +77,35 @@ def latest_statuses(conn: sqlite3.Connection) -> dict[str, str]:
                     _TERMINAL,
                 )
                 return {cause: status for cause, status, _ in rows}
+        _index_checkpoint(conn, *missing)
+
+
+def latest_statuses_for(conn: sqlite3.Connection, causation_ids: Iterable[str]) -> dict[str, str]:
+    """Read live and archived terminal outcomes strictly for the given causation IDs."""
+    targets = tuple(dict.fromkeys(str(cid) for cid in causation_ids if cid))
+    if not targets:
+        return {}
+    while True:
+        with conn:
+            conn.execute("BEGIN")
+            missing = conn.execute(_MISSING + " LIMIT 1").fetchone()
+            if missing is None:
+                resolved: dict[str, str] = {}
+                for offset in range(0, len(targets), 400):
+                    batch = targets[offset : offset + 400]
+                    placeholders = ",".join("?" for _ in batch)
+                    rows = conn.execute(
+                        f"""SELECT causation_id, status, chain_seq FROM archived_settlements
+                            WHERE causation_id IN ({placeholders})
+                            UNION ALL
+                            SELECT e.causation_id, e.status, c.chain_seq
+                            FROM events e JOIN event_chain c USING(event_id)
+                            WHERE e.causation_id IN ({placeholders})
+                              AND e.kind='log' AND e.status IN (?, ?, ?)
+                            ORDER BY chain_seq""",
+                        (*batch, *batch, *_TERMINAL),
+                    )
+                    for cause, status, _ in rows:
+                        resolved[cause] = status
+                return resolved
         _index_checkpoint(conn, *missing)

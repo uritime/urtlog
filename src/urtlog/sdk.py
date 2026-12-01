@@ -162,6 +162,36 @@ class UrtClient:
         self.store = UrtLogStore(self.state_dir, policy=self.policy)
         self.vault = UrnVault(self.state_dir / "vault", policy=self.policy)
         self.registry = UnifiedRegistry(self.state_dir, policy=self.policy)
+        self._facade: Any = None
+
+    @property
+    def uribus(self) -> Any:
+        """Return a lazy `UrtServiceFacade.uribus` with all 12 UriBus route families registered."""
+        if self._facade is None:
+            from .server import UrtServiceFacade
+
+            self._facade = UrtServiceFacade(self.store, self.vault, self.registry)
+        return self._facade.uribus
+
+    def call_uribus(
+        self,
+        uri: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        actor: str | None = None,
+        roles: tuple[str, ...] = ("assistant",),
+        tenant: str = "default",
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch a `proc://` operation on `UrtServiceFacade.uribus` with PLAN->LOG auditing."""
+        return self.uribus.call(
+            uri,
+            dict(arguments or {}),
+            actor=actor or self.source,
+            roles=roles,
+            tenant=tenant,
+            idempotency_key=idempotency_key,
+        )
 
     @classmethod
     def from_env(

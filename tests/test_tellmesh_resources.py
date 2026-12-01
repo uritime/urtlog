@@ -1,0 +1,78 @@
+"""TellMesh device manifests registered through UriBus become discoverable declarations, never grants."""
+from __future__ import annotations
+
+from contextlib import closing
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from urtlog import AccessContext, RegistryEntry, UnifiedRegistry, UrtLogStore, UrtServiceFacade, UrnVault, UriBusAuthError
+from urtlog.tellmesh_decisions import TellMeshDecisionClient, register_tellmesh_decision_handlers
+from urtlog.tellmesh_resources import register_resources
+
+DEVICE = "plesk-test"
+URI = f"proc://device/{DEVICE}/deploy/user.example.test/v1"
+BEARER = "test-resource-sync-credential"
+
+
+def manifest(*ops: dict[str, Any]) -> dict[str, Any]:
+    default = {"uri": URI, "effect": "deploy", "risk_tier": "high", "grant_uri": f"deploy://{DEVICE}/user.example.test",
+               "urn_in": [f"urn:tellmesh:data:{DEVICE}:user.example.test", "urn:other:x"], "summary": "Deploy"}
+    return {"schema": "tellmesh.resource-manifest/v1", "device_id": DEVICE, "urn": f"urn:tellmesh:device:{DEVICE}",
+            "revision": "abc", "operations": list(ops) or [default]}
+
+
+class _Portal(BaseHTTPRequestHandler):
+    def log_message(self, *_a: Any) -> None:
+        pass
+
+    def do_GET(self) -> None:  # noqa: N802
+        ok = self.path == "/login/resources-api.php" and self.headers.get("Authorization") == f"Bearer {BEARER}"
+        raw = json.dumps({"ok": ok, "resources": [manifest()] if ok else []}).encode()
+        self.send_response(200 if ok else 401)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+@pytest.fixture()
+def portal():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Portal)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+
+
+def test_uribus_sync_makes_operations_discoverable_without_granting(tmp_path: Path, portal: str) -> None:
+    state = tmp_path / "store"
+    ops = AccessContext(principal="ops-1", roles=frozenset({"ops"}), groups=frozenset(), max_sensitivity="internal")
+    with closing(UrtLogStore(state)) as store, closing(UnifiedRegistry(store.state_dir)) as reg:
+        facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg)
+        register_tellmesh_decision_handlers(facade.uribus, facade.permission_engine,
+                                            TellMeshDecisionClient(portal, token=BEARER))
+        out = facade.uribus_call(ops, {"uri": "proc://tellmesh/resources/sync"})
+        assert (out["result"]["devices"], out["result"]["operations"], out["result"]["skipped"]) == (1, 1, 0)
+        found = facade.uribus_call(ops, {"uri": "proc://uribus/device/discover"})["result"]["items"]
+        item, = [i for i in found if i["address"] == URI]
+        assert item["available"] is False and item["linked_urn"] == f"urn:tellmesh:device:{DEVICE}"
+        assert item["metadata"]["urn_in"] == [f"urn:tellmesh:data:{DEVICE}:user.example.test"]
+        check = facade.uribus_call(ops, {"uri": "proc://uribus/permissions/check",
+                                         "arguments": {"uri": URI, "effect": "deploy"}})["result"]
+        assert check["allowed"] is False
+        viewer = AccessContext(principal="a-1", roles=frozenset({"assistant"}), groups=frozenset(), max_sensitivity="internal")
+        with pytest.raises(UriBusAuthError):
+            facade.uribus_call(viewer, {"uri": "proc://tellmesh/resources/sync"})
+
+
+def test_foreign_shapes_and_addresses_are_skipped(tmp_path: Path) -> None:
+    with closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        reg.upsert(RegistryEntry(entry_id="mine", kind="uri", address=URI, system="other", owner="other"))
+        bad = {"uri": "proc://device/someone-else/a/b/v1", "effect": "read", "risk_tier": "low"}
+        out = register_resources(reg, [manifest(bad, manifest()["operations"][0]), {"schema": "x"},
+                                       {**manifest(), "urn": "urn:tellmesh:device:spoof"}])
+        assert (out["devices"], out["operations"], out["skipped"]) == (1, 0, 4)
+        assert reg.conn.execute("SELECT system FROM registry_entries WHERE address=?", (URI,)).fetchone()["system"] == "other"

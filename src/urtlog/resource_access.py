@@ -205,6 +205,25 @@ def export_resource_access_catalog(
             invocable=expires is None or expires > now, detail=[DETAIL_REF], revision_basis=row,
         ))
 
+    if uribus is not None:
+        handlers = list((uribus.status() or {}).get("handlers") or ())
+        for pattern in handlers:
+            address = str(pattern or "").strip()
+            if "*" in address or not _safe_locator(address):
+                if address:
+                    skipped["unsafe_address"] += 1
+                continue
+            handler_effect = _URIBUS_HANDLER_EFFECTS.get(address)
+            if handler_effect is None:
+                skipped["mutating"] += 1
+                continue
+            add(_resource(
+                kind="operation", cls="proc", address=address, owner="uritime/urtlog",
+                source="declared", source_ref=SOURCE_URIBUS, observed_us=now, expires_us=None,
+                effects=[handler_effect], invocable=True, detail=[DETAIL_REF],
+                revision_basis={"handler": address, "effect": handler_effect},
+            ))
+
     search_limit = max(1, min(500, limit))
     rows: list[dict[str, Any]] = []
     for entry_kind in ("url", "urn", "uri"):
@@ -271,25 +290,6 @@ def export_resource_access_catalog(
             observed_us=observed, expires_us=expires, effects=effects, invocable=invocable,
             detail=detail, revision_basis=item,
         ))
-
-    if uribus is not None:
-        handlers = list((uribus.status() or {}).get("handlers") or ())
-        for pattern in handlers:
-            address = str(pattern or "").strip()
-            if "*" in address or not _safe_locator(address):
-                if address:
-                    skipped["unsafe_address"] += 1
-                continue
-            handler_effect = _URIBUS_HANDLER_EFFECTS.get(address)
-            if handler_effect is None:
-                skipped["mutating"] += 1
-                continue
-            add(_resource(
-                kind="operation", cls="proc", address=address, owner="uritime/urtlog",
-                source="declared", source_ref=SOURCE_URIBUS, observed_us=now, expires_us=None,
-                effects=[handler_effect], invocable=True, detail=[DETAIL_REF],
-                revision_basis={"handler": address, "effect": handler_effect},
-            ))
 
     # The registry itself is always a readable data source, so the catalog is never empty.
     resources.setdefault(("data-source", SELF_ADDRESS), _resource(

@@ -108,3 +108,108 @@ def test_slow_d1_decide_does_not_block_health_uribus_or_events(
             release.set()
             server.shutdown()
             server.server_close()
+
+
+def test_slow_uribus_call_decision_d1_does_not_block_metrics_sandbox_or_events(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import urllib.error
+    from urtlog import AccessContext
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_post(_origin: str, _path: str, payload: dict, _timeout: float) -> dict:
+        entered.set()
+        assert release.wait(timeout=3.0)
+        options = list(payload["questions"][0]["options"])
+        probs = {k: (1.0 if k == "NO_MATCH" else 0.0) for k in options}
+        return {"probabilities": {"selected_operation": probs}}
+
+    def get_with_status(url: str, *, timeout: float = 1.5) -> tuple[int, dict]:
+        try:
+            return _get_json(url, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    monkeypatch.setattr(decision, "_post_loopback_json", slow_post)
+
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        monkeypatch.setattr(
+            reg,
+            "decision_candidates",
+            lambda *a, **k: [
+                {
+                    "address": "proc://uritime/echo/v1",
+                    "system": "uritime",
+                    "description": "Read-only echo test operation",
+                    "effects": ["pure"],
+                    "revision": "sha256:" + "0" * 64,
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "metadata": {},
+                }
+            ],
+        )
+        facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg, catalog=PolyglotUriCatalog())
+        ops_ctx = AccessContext(principal="heyasa", roles=frozenset({"assistant", "ops"}), groups=frozenset({"ops"}))
+        server = build_rest_server(facade, host="127.0.0.1", port=0, default_ctx=ops_ctx)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        try:
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                d1_fut = pool.submit(
+                    _post_json,
+                    f"{base}/v1/uribus/call",
+                    {
+                        "uri": "proc://uribus/decision/d1",
+                        "arguments": {"goal": "select op"},
+                        "idempotency_key": "slow-d1-uribus-call",
+                    },
+                    timeout=5.0,
+                )
+                assert entered.wait(timeout=2.0)
+
+                started = time.monotonic()
+                metrics_fut = pool.submit(
+                    _post_json,
+                    f"{base}/v1/uribus/call",
+                    {"uri": "proc://uribus/metrics/plan-to-log", "arguments": {"window_seconds": 3600}},
+                    timeout=1.5,
+                )
+                sandbox_fut = pool.submit(
+                    _post_json,
+                    f"{base}/v1/uribus/call",
+                    {"uri": "proc://uribus/sandbox/last-check", "arguments": {"limit": 5}},
+                    timeout=1.5,
+                )
+                reuse_fut = pool.submit(
+                    _post_json,
+                    f"{base}/v1/uribus/call",
+                    {"uri": "proc://uribus/telemetry/reuse-summary", "arguments": {"window_seconds": 3600}},
+                    timeout=1.5,
+                )
+                events_fut = pool.submit(_get_json, f"{base}/v1/events", timeout=1.5)
+                unknown_fut = pool.submit(get_with_status, f"{base}/v1/uribus/unknown", timeout=1.5)
+
+                m_code, m_body = metrics_fut.result(timeout=1.5)
+                s_code, s_body = sandbox_fut.result(timeout=1.5)
+                r_code, r_body = reuse_fut.result(timeout=1.5)
+                e_code, e_body = events_fut.result(timeout=1.5)
+                u_code, u_body = unknown_fut.result(timeout=1.5)
+                elapsed = time.monotonic() - started
+
+                assert (m_code, m_body.get("ok")) == (200, True)
+                assert (s_code, s_body.get("ok")) == (200, True)
+                assert (r_code, r_body.get("ok")) == (200, True)
+                assert e_code == 200 and "events" in e_body
+                assert (u_code, u_body.get("error")) == (404, "not_found")
+                assert elapsed < 1.5 and not d1_fut.done()
+
+                release.set()
+                d_code, d_body = d1_fut.result(timeout=3.0)
+                assert (d_code, d_body.get("ok")) == (200, True)
+        finally:
+            release.set()
+            server.shutdown()
+            server.server_close()

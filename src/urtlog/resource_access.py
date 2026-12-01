@@ -47,6 +47,24 @@ BOUNDARY = {
     "supervisorMayGrantAuthority": False,
 }
 _EFFECT_MAP = {"pure": "observe", "observe": "observe", "read": "read", "fs:read": "read", "docker:read": "read"}
+SOURCE_URIBUS = "registry://uritime.urtlog/uribus-handlers/v1"
+_URIBUS_HANDLER_EFFECTS: dict[str, str] = {
+    "proc://uribus/system/ping": "observe",
+    "proc://uribus/profile/conformance": "observe",
+    "proc://uribus/metrics/plan-to-log": "observe",
+    "proc://uribus/telemetry/reuse-summary": "observe",
+    "proc://uribus/sandbox/last-check": "observe",
+    "proc://uribus/permissions/check": "read",
+    "proc://uribus/registry/search": "read",
+    "proc://uribus/registry/poa": "read",
+    "proc://uribus/task/status": "read",
+    "proc://uribus/decision/d1": "read",
+    "proc://uribus/eval/circuit-breaker": "read",
+    "proc://uribus/eval/scorecard": "read",
+    "proc://uribus/device/discover": "read",
+    "proc://uribus/app/discover": "read",
+    "proc://uribus/code/discover": "read",
+}
 _LOCATOR = re.compile(r"\A[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9._~:/@%+-]{1,287}\Z")
 _IDENT_BAD = re.compile(r"[^a-z0-9._-]+")
 _REPO_BAD = re.compile(r"[^a-z0-9._/-]+")
@@ -137,6 +155,7 @@ def export_resource_access_catalog(
     ctx: AccessContext,
     *,
     catalog: PolyglotUriCatalog | None = None,
+    uribus: Any | None = None,
     allowed_effects: frozenset[str] = frozenset({"pure", "read"}),
     limit: int = 256,
     now_us: int | None = None,
@@ -246,6 +265,25 @@ def export_resource_access_catalog(
             observed_us=observed, expires_us=expires, effects=effects, invocable=invocable,
             detail=detail, revision_basis=item,
         ))
+
+    if uribus is not None:
+        handlers = list((uribus.status() or {}).get("handlers") or ())
+        for pattern in handlers:
+            address = str(pattern or "").strip()
+            if "*" in address or not _safe_locator(address):
+                if address:
+                    skipped["unsafe_address"] += 1
+                continue
+            handler_effect = _URIBUS_HANDLER_EFFECTS.get(address)
+            if handler_effect is None:
+                skipped["mutating"] += 1
+                continue
+            add(_resource(
+                kind="operation", cls="proc", address=address, owner="uritime/urtlog",
+                source="declared", source_ref=SOURCE_URIBUS, observed_us=now, expires_us=None,
+                effects=[handler_effect], invocable=True, detail=[DETAIL_REF],
+                revision_basis={"handler": address, "effect": handler_effect},
+            ))
 
     # The registry itself is always a readable data source, so the catalog is never empty.
     resources.setdefault(("data-source", SELF_ADDRESS), _resource(

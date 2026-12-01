@@ -491,6 +491,11 @@ def register_tellmesh_decision_handlers(
 
     bus.register_handler("proc://tellmesh/resources/sync", _resources, allowed_roles=("ops", "admin", "system"),
                          sensitivity="internal", store_result_in_vault=False)
+    from .tellmesh_events import register_tellmesh_event_handlers
+    from .uribus_attach import register_urirun_framework_discovery_handler
+
+    register_tellmesh_event_handlers(bus, client, allowed_roles=("ops", "admin", "system"))
+    register_urirun_framework_discovery_handler(bus, getattr(bus, "registry", None))
     pinned_base = tuple(engine.grants if base_grants is None else base_grants)
     sync_lock = threading.Lock()
     verifier = receipt_verifier if receipt_verifier is not None else getattr(engine, "receipt_verifier", None)

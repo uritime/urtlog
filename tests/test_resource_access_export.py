@@ -187,3 +187,44 @@ def test_cli_registry_export_writes_catalog(tmp_path: Path, monkeypatch: pytest.
     doc = json.loads(out.read_text(encoding="utf-8"))
     _assert_conforming_shape(doc)
     assert json.loads(capsys.readouterr().err.strip().splitlines()[-1])["resources"] >= 1
+
+
+def test_url_and_urn_not_starved_by_many_uri_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with UnifiedRegistry(tmp_path) as reg:
+        catalog, _ = _seed(reg, monkeypatch)
+        for idx in range(600):
+            reg.upsert(RegistryEntry(f"obs:{idx}", "uri", f"proc://heyasa/obs/op_{idx:03d}/v1",
+                                     effects=(), available=False, canonical=False, revision="observed"))
+        doc = export_resource_access_catalog(reg, OPERATOR, catalog=catalog, limit=256, now_us=START + 1_000_000)
+    _assert_conforming_shape(doc)
+    by_address = {item["address"]: item for item in doc["resources"]}
+    assert by_address["http://127.0.0.1:11437"]["invocable"] is True
+    assert by_address["urn:heyasa:device:lab-relay"]["kind"] == "device"
+
+
+def test_rest_resource_access_catalog_exports_declared_uribus_handlers(tmp_path: Path) -> None:
+    from contextlib import closing
+    import http.client
+    import threading
+    from urtlog import UrtLogStore, UrnVault
+    from urtlog.server import UrtServiceFacade, build_rest_server
+
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg)
+        server = build_rest_server(facade, host="127.0.0.1", port=0, default_ctx=OPERATOR)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+            conn.request("GET", "/v1/resource-access/catalog")
+            resp = conn.getresponse()
+            assert resp.status == 200
+            doc = json.loads(resp.read().decode("utf-8"))
+        finally:
+            server.shutdown()
+            server.server_close()
+    _assert_conforming_shape(doc)
+    by_address = {item["address"]: item for item in doc["resources"]}
+    assert by_address["proc://uribus/system/ping"]["invocable"] is True
+    assert by_address["proc://uribus/system/ping"]["provenance"]["mode"] == "declared"
+    assert by_address["proc://uribus/device/discover"]["invocable"] is True

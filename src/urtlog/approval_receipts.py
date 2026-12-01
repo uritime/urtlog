@@ -497,6 +497,7 @@ class ApprovalReceiptRegistry:
         *,
         store: UrtLogStore | None = None,
         replay_store: JtiReplayStore | None = None,
+        persistence_path: Path | str | None = None,
         subactor_secrets: bytes | str | Sequence[bytes | str] | None = None,
         subactor_issuer: str = "subactor-control",
         clock: Callable[[], int] | None = None,
@@ -514,7 +515,10 @@ class ApprovalReceiptRegistry:
         self._revocations: dict[str, dict[str, Any]] = {}
         self.store = store
         self.replay_store = replay_store or JtiReplayStore()
+        self.persistence_path = Path(persistence_path) if persistence_path is not None else None
         self._clock = clock or _now_us
+        if self.persistence_path is not None:
+            self._load_state()
 
     @classmethod
     def from_env(
@@ -522,6 +526,7 @@ class ApprovalReceiptRegistry:
         *,
         store: UrtLogStore | None = None,
         replay_store: JtiReplayStore | None = None,
+        persistence_path: Path | str | None = None,
         clock: Callable[[], int] | None = None,
     ) -> "ApprovalReceiptRegistry | None":
         """Build a registry from `TELLMESH_GRANT_HMAC_SECRET*` and `APPLY_GRANT_HMAC_SECRET*` env vars."""
@@ -542,13 +547,89 @@ class ApprovalReceiptRegistry:
             tm_tuple = tuple(tm_keys)
             issuers["tellmesh-permissions"] = tm_tuple
             issuers["tellmesh.com"] = tm_tuple
+        state_root: Path | None = None
+        if store is not None and getattr(store, "state_dir", None) is not None:
+            state_root = Path(store.state_dir)
+        elif not os.environ.get("PYTEST_CURRENT_TEST") and (env_dir := os.environ.get("URTLOG_STATE_DIR", "").strip()):
+            state_root = Path(env_dir)
+        eff_persist = (
+            Path(persistence_path)
+            if persistence_path is not None
+            else (state_root / "approval_receipts_state.json" if state_root is not None else None)
+        )
+        eff_replay = (
+            replay_store
+            if replay_store is not None
+            else (JtiReplayStore(state_root / "approval_jti_replay.json") if state_root is not None else None)
+        )
         return cls(
             issuers,
             store=store,
-            replay_store=replay_store,
+            replay_store=eff_replay,
+            persistence_path=eff_persist,
             subactor_secrets=tuple(sub_keys) if sub_keys else None,
             clock=clock,
         )
+
+    def _load_state(self) -> None:
+        if self.persistence_path is None or not self.persistence_path.is_file():
+            return
+        try:
+            data = json.loads(self.persistence_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(data, Mapping):
+            return
+        cur_us = self._clock()
+        raw_rev = data.get("revocations")
+        if isinstance(raw_rev, Mapping):
+            for rid, rec in raw_rev.items():
+                if isinstance(rec, Mapping) and str(rid).strip():
+                    self._revocations[str(rid).strip()] = dict(rec)
+        raw_rcpts = data.get("receipts")
+        if isinstance(raw_rcpts, list):
+            for entry in raw_rcpts:
+                try:
+                    rcpt = ApprovalReceipt.parse(entry)
+                except ValueError:
+                    continue
+                if rcpt.receipt_id in self._revocations:
+                    continue
+                if parse_utc_us(rcpt.expires_at) <= cur_us:
+                    continue
+                sig_ok, _, _ = verify_receipt_signature(rcpt, self._issuers)
+                if sig_ok:
+                    self._receipts[rcpt.receipt_id] = rcpt
+
+    def _save_state(self) -> None:
+        if self.persistence_path is None:
+            return
+        cur_us = self._clock()
+        active_receipts = [
+            rcpt.to_dict(include_signature=True)
+            for rid, rcpt in sorted(self._receipts.items())
+            if rid not in self._revocations and parse_utc_us(rcpt.expires_at) > cur_us
+        ]
+        payload = json.dumps(
+            {
+                "schema": "urtlog.approval-receipts-state/v1",
+                "receipts": active_receipts,
+                "revocations": self._revocations,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        ) + "\n"
+        try:
+            self.persistence_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.persistence_path.with_name(f".{self.persistence_path.name}.{os.getpid()}.tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, payload.encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.replace(tmp, self.persistence_path)
+        except OSError:
+            pass
 
     def add_issuer(self, issuer: str, secret: bytes | str | Sequence[bytes | str]) -> None:
         name = issuer.strip()
@@ -651,6 +732,7 @@ class ApprovalReceiptRegistry:
             if cur_us > exp_us + skew if is_subactor else exp_us <= cur_us:
                 raise PermissionError(f"receipt {receipt.receipt_id!r} is expired")
             self._receipts[receipt.receipt_id] = receipt
+            self._save_state()
             self._emit_store_event(
                 "register",
                 receipt_id=receipt.receipt_id,
@@ -685,6 +767,7 @@ class ApprovalReceiptRegistry:
             }
             self._revocations[rid] = record
             existing = self._receipts.get(rid)
+            self._save_state()
             self._emit_store_event(
                 "revoke",
                 receipt_id=rid,
@@ -703,6 +786,38 @@ class ApprovalReceiptRegistry:
     def get_receipt(self, receipt_id: str) -> ApprovalReceipt | None:
         with self._lock:
             return self._receipts.get(receipt_id.strip())
+
+    def find_matching_registered_token(
+        self,
+        *,
+        principal: str,
+        uri: str,
+        effect: str,
+        tenant: str = "default",
+        subject_kind: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+        now_us: int | None = None,
+    ) -> str | None:
+        """Return an encoded registered non-plan-bound receipt token matching `(principal, uri, effect)`."""
+        cur_us = self._clock() if now_us is None else int(now_us)
+        with self._lock:
+            for receipt in self._receipts.values():
+                if receipt.plan_hash:
+                    continue
+                ver = self.verify_for_request(
+                    receipt,
+                    principal=principal,
+                    uri=uri,
+                    effect=effect,
+                    tenant=tenant,
+                    subject_kind=subject_kind,
+                    payload=payload,
+                    consume=False,
+                    now_us=cur_us,
+                )
+                if ver.valid and ver.receipt is not None:
+                    return ver.receipt.encode_token()
+        return None
 
     def remaining_ttl_seconds(
         self,

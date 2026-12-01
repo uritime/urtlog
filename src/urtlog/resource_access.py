@@ -155,14 +155,24 @@ def _resource(
 
 def _collect_registry_rows(registry: UnifiedRegistry, ctx: AccessContext, search_limit: int) -> list[dict[str, Any]]:
     """Fetch URL, URN, and URI entries per kind so observed entries cannot starve canonical resources."""
+    def _search_kind(entry_kind: str, exclude_observed: bool) -> list[dict[str, Any]]:
+        if exclude_observed:
+            try:
+                return registry.search(ctx, kind=entry_kind, limit=search_limit, exclude_observed=True)
+            except TypeError:
+                return registry.search(ctx, kind=entry_kind, limit=search_limit)
+        return registry.search(ctx, kind=entry_kind, limit=search_limit)
+
     priority_rows: list[dict[str, Any]] = []
     observed_rows: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     batches = (
-        registry.search(ctx, kind="url", limit=search_limit),
-        registry.search(ctx, kind="urn", only_canonical=True, limit=search_limit),
-        registry.search(ctx, kind="urn", limit=search_limit),
-        registry.search(ctx, kind="uri", limit=search_limit),
+        _search_kind("url", True),
+        _search_kind("urn", True),
+        _search_kind("uri", True),
+        _search_kind("url", False),
+        _search_kind("urn", False),
+        _search_kind("uri", False),
     )
     for batch in batches:
         for item in batch:
@@ -252,7 +262,7 @@ def export_resource_access_catalog(
                 revision_basis={"handler": address, "effect": handler_effect},
             ))
 
-    search_limit = max(1, min(500, limit))
+    search_limit = max(1, min(1023, limit))
     rows = _collect_registry_rows(registry, ctx, search_limit)
     updated = {
         r["address"]: int(r["updated_at_us"])

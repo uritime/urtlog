@@ -304,3 +304,19 @@ def test_canonical_urn_and_uri_not_starved_by_many_observed_urns(tmp_path: Path,
     assert by_address["urn:tellmesh:resource:invoices-view"]["invocable"] is True
     assert by_address["proc://tellmesh/capability/workflow.weather.flow"]["invocable"] is False
     assert by_address["http://127.0.0.1:11437"]["invocable"] is True
+
+
+def test_canonical_tellmesh_uris_not_truncated_by_600_observed_uris(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with UnifiedRegistry(tmp_path) as reg:
+        catalog, _ = _seed(reg, monkeypatch)
+        for idx in range(600):
+            uri = f"proc://aaa/obs/op_{idx:03d}/v1"
+            reg.upsert(RegistryEntry(f"observed:uri:{idx}", "uri", uri, effects=("observe",), available=False, canonical=False, revision="observed"))
+        reg.upsert(RegistryEntry("tellmesh:op:weather", "uri", "proc://tellmesh/capability/workflow.weather.flow",
+                                 system="tellmesh", effects=("read",), available=True, canonical=True, revision="sha256:1234"))
+        doc = export_resource_access_catalog(reg, OPERATOR, catalog=catalog, limit=512, now_us=START + 1_000_000)
+
+    _assert_conforming_shape(doc)
+    by_address = {item["address"]: item for item in doc["resources"]}
+    assert "proc://tellmesh/capability/workflow.weather.flow" in by_address
+    assert by_address["proc://tellmesh/capability/workflow.weather.flow"]["invocable"] is False

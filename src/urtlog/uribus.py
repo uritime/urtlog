@@ -335,6 +335,21 @@ class UriBus:
             raise UriBusAuthError("FORBIDDEN", f"roles {sorted(role_set)} not allowed for {op_uri.raw}")
         return handler["fn"](args, env)
 
+    def try_fast_replay(
+        self, uri: str | OperationUri, arguments: dict[str, Any] | None = None, *,
+        actor: str = "system", tenant: str | None = None, idempotency_key: str | None = None, conn: Any = None,
+    ) -> dict[str, Any] | None:
+        """Serve clean settled idempotent replays without opening a writer transaction."""
+        if not idempotency_key: return None
+        op_uri = uri if isinstance(uri, OperationUri) else OperationUri.parse(uri)
+        eff_tenant, args = tenant or self.tenant, dict(arguments or {})
+        enforce_inline_payload_limit(args, max_bytes=self.max_args_bytes)
+        input_digest = hashlib.sha256(canonical_bus_bytes({"uri": op_uri.raw, "args": args})).hexdigest()
+        claim = self._idempotency._fast_settled_replay(self._idem_id(eff_tenant, actor, op_uri.raw, idempotency_key), input_digest, conn=conn)
+        if claim is None or claim.receipt is None: return None
+        if failure := _replayed_typed_error(claim.receipt): raise failure
+        return {**claim.receipt, "replayed": True}
+
     def call(
         self, uri: str | OperationUri, arguments: dict[str, Any] | None = None, *, actor: str = "system",
         roles: Iterable[str] = (), tenant: str | None = None, idempotency_key: str | None = None,

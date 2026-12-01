@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
 import time
 from typing import Any, Iterable
 
@@ -243,10 +244,37 @@ _REQUIRED_EVENT_INDEXES: dict[str, str] = {
 }
 
 
+_DEFAULT_JOURNAL_SIZE_LIMIT_BYTES = 32 * 1024 * 1024
+_DEFAULT_WAL_CHECKPOINT_INTERVAL_SECONDS = 300.0
+_VALID_WAL_CHECKPOINT_MODES = frozenset({"PASSIVE", "FULL", "RESTART", "TRUNCATE"})
+
+
 def _event_connection_synchronous() -> str:
     """Return SQLite synchronous pragma for WAL event writer connections."""
     mode = os.environ.get("URTLOG_SQLITE_SYNCHRONOUS", "NORMAL").strip().upper()
     return "FULL" if mode == "FULL" else "NORMAL"
+
+
+def _sqlite_journal_size_limit(env_var: str, default_bytes: int) -> int:
+    """Parse bounded SQLite PRAGMA journal_size_limit from environment."""
+    raw = os.environ.get(env_var)
+    if raw is None or not raw.strip():
+        return default_bytes
+    try:
+        return max(0, int(raw.strip()))
+    except ValueError:
+        return default_bytes
+
+
+def _wal_checkpoint_interval_seconds() -> float:
+    """Parse periodic PASSIVE WAL checkpoint interval seconds (<= 0 disables)."""
+    raw = os.environ.get("URTLOG_WAL_CHECKPOINT_INTERVAL_S")
+    if raw is None or not raw.strip():
+        return _DEFAULT_WAL_CHECKPOINT_INTERVAL_SECONDS
+    try:
+        return float(raw.strip())
+    except ValueError:
+        return _DEFAULT_WAL_CHECKPOINT_INTERVAL_SECONDS
 
 
 def _is_sqlite_lock_error(exc: sqlite3.OperationalError) -> bool:
@@ -315,6 +343,12 @@ class UrtLogStore:
                 _run_with_lock_retry(lambda: self.conn.executescript(schema))
             self.conn.execute("PRAGMA temp_store=MEMORY")
             self.conn.execute("PRAGMA cache_size=-4096")
+            self.conn.execute(
+                f"PRAGMA journal_size_limit={_sqlite_journal_size_limit('URTLOG_SQLITE_JOURNAL_SIZE_LIMIT', _DEFAULT_JOURNAL_SIZE_LIMIT_BYTES)}"
+            )
+            self._wal_checkpoint_lock = threading.Lock()
+            self._last_wal_checkpoint_monotonic = time.monotonic()
+            self.inline_wal_checkpoint: bool = True
             if recover_journal and event_journal.needs_recovery(self.conn):
                 self._recover_event_journal()
             if chain.needs_backfill(self.conn):
@@ -348,7 +382,36 @@ class UrtLogStore:
             conn.execute(f"PRAGMA synchronous={_event_connection_synchronous()}")
             conn.execute("PRAGMA temp_store=MEMORY")
             conn.execute("PRAGMA cache_size=-4096")
+            conn.execute(
+                f"PRAGMA journal_size_limit={_sqlite_journal_size_limit('URTLOG_SQLITE_JOURNAL_SIZE_LIMIT', _DEFAULT_JOURNAL_SIZE_LIMIT_BYTES)}"
+            )
             yield conn
+
+    def checkpoint_wal(self, mode: str = "PASSIVE") -> tuple[int, int, int]:
+        """Run PRAGMA wal_checkpoint on the main store connection and return (busy, log, checkpointed)."""
+        normalized = mode.strip().upper()
+        if normalized not in _VALID_WAL_CHECKPOINT_MODES:
+            raise ValueError(f"Unsupported WAL checkpoint mode: {mode!r}")
+        row = self.conn.execute(f"PRAGMA wal_checkpoint({normalized})").fetchone()
+        if row is None:
+            return (0, 0, 0)
+        return (int(row[0]), int(row[1]), int(row[2]))
+
+    def _maybe_passive_wal_checkpoint(self, conn: sqlite3.Connection) -> None:
+        if not getattr(self, "inline_wal_checkpoint", True):
+            return
+        interval = _wal_checkpoint_interval_seconds()
+        if interval <= 0:
+            return
+        now = time.monotonic()
+        with self._wal_checkpoint_lock:
+            if (now - self._last_wal_checkpoint_monotonic) < interval:
+                return
+            self._last_wal_checkpoint_monotonic = now
+        try:
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except sqlite3.OperationalError:
+            pass
 
     @contextmanager
     def _event_transaction(self, connection: sqlite3.Connection | None = None):
@@ -465,6 +528,7 @@ class UrtLogStore:
                 return False
             event_journal.stage_append(conn, self.jsonl_path, record.event_id)
         self._recover_event_journal(connection)
+        self._maybe_passive_wal_checkpoint(connection)
         return True
 
     def verify_chain(self) -> dict[str, Any]:
@@ -489,6 +553,7 @@ class UrtLogStore:
                         event_journal.stage_batch_append(conn, self.jsonl_path, inserted_ids)
                 if inserted_ids:
                     self._recover_event_journal(connection)
+                    self._maybe_passive_wal_checkpoint(connection)
                 return len(inserted_ids)
         iterator = iter(records)
         try:
@@ -683,7 +748,8 @@ class UrtLogStore:
             params.append(f'"{term}"' if re.fullmatch(r"\w+(?:-\w+)+", term) else text_query)
 
         order_dir = "ASC" if order_asc else "DESC"
-        sql = "SELECT DISTINCT e.record_json, e.at_us, e.seq FROM events e " + " ".join(joins)
+        select_prefix = "SELECT DISTINCT" if joins else "SELECT"
+        sql = f"{select_prefix} e.record_json, e.at_us, e.seq FROM events e " + " ".join(joins)
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += f" ORDER BY e.at_us {order_dir}, e.seq {order_dir} LIMIT ?"

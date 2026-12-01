@@ -1,0 +1,26 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-122",
+  "summary": "Persist registered approval receipts and evaluate receipt-backed permissions on UriBus",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-122/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/approval_receipts.py",
+    "src/urtlog/service_permissions.py",
+    "tests/test_receipt_backed_permissions.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

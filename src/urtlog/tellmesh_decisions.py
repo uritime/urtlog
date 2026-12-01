@@ -26,6 +26,8 @@ from .approval_receipts import (
 from .delegation_runtime import grants_from_tellmesh_routes
 from .dsl import Custody, OperationUri, UrtEventRecord, UrtTime, parse_utc_us
 from .mesh_comm import CommandEnvelope
+from .registry import UnifiedRegistry
+from .tellmesh_resources import fetch_all_resources, register_resources, resource_tokens
 from .service_permissions import (
     MUTATING_EFFECTS,
     VALID_EFFECT_CLASSES,
@@ -481,7 +483,14 @@ def register_tellmesh_decision_handlers(
     receipt_verifier: ApprovalReceiptRegistry | None = None,
     on_revoke: Callable[[str], None] | None = None,
 ) -> None:
-    """Register `proc://tellmesh/decisions/sync` and `proc://tellmesh/decisions/request` on UriBus."""
+    """Register `proc://tellmesh/decisions/{sync,request}` and `proc://tellmesh/resources/sync` on UriBus."""
+    def _resources(args: dict[str, Any], env: CommandEnvelope) -> dict[str, Any]:
+        resources, failures = fetch_all_resources(client.origin, resource_tokens(client.token))
+        with UnifiedRegistry(bus.store.state_dir) as registry:
+            return {**register_resources(registry, resources, ttl_s=int(args.get("ttl_s", 3600))), "failed_tokens": failures}
+
+    bus.register_handler("proc://tellmesh/resources/sync", _resources, allowed_roles=("ops", "admin", "system"),
+                         sensitivity="internal", store_result_in_vault=False)
     pinned_base = tuple(engine.grants if base_grants is None else base_grants)
     sync_lock = threading.Lock()
     verifier = receipt_verifier if receipt_verifier is not None else getattr(engine, "receipt_verifier", None)

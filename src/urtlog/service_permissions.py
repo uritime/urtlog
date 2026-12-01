@@ -378,11 +378,81 @@ class ServicePermissionEngine:
             return False, "security_policy_denied", sec_reason, False
         return True, "allowed", f"allowed by {grant.grant_id}", False
 
+    def _evaluate_registered_receipt(
+        self,
+        ctx: AccessContext,
+        request: PermissionRequest,
+        *,
+        op_path: str,
+    ) -> PermissionDecision | None:
+        if self.receipt_verifier is None:
+            return None
+        candidate: str | None = None
+        if isinstance(request.approval_receipt, str) and request.approval_receipt.strip():
+            candidate = request.approval_receipt.strip()
+        elif hasattr(self.receipt_verifier, "find_matching_registered_token"):
+            candidate = self.receipt_verifier.find_matching_registered_token(
+                principal=ctx.principal,
+                uri=request.uri,
+                effect=request.effect,
+                tenant=request.tenant,
+                subject_kind=request.subject_kind,
+                payload=request.payload,
+            )
+        if not candidate:
+            return None
+        sec_ok, _, _ = self.security_policy._evaluate(
+            target="uri",
+            raw_value=request.uri,
+            normalized_path=op_path,
+            sensitivity=request.sensitivity or "internal",
+            ctx=ctx,
+            owner_principal=request.owner_principal,
+        )
+        if not sec_ok:
+            return None
+        ver = self.receipt_verifier.verify_for_request(
+            candidate,
+            principal=ctx.principal,
+            uri=request.uri,
+            effect=request.effect,
+            tenant=request.tenant,
+            subject_kind=request.subject_kind,
+            payload=request.payload,
+            consume=False,
+        )
+        if not ver.valid or ver.receipt is None:
+            return None
+        grant_ref = f"receipt:{ver.receipt.receipt_id}"
+        reason = f"allowed by registered receipt {ver.receipt.receipt_id}"
+        audit_id = self._record_audit(
+            ctx,
+            request=request,
+            op_path=op_path,
+            allowed=True,
+            matched_rule=grant_ref,
+            reason=reason,
+        )
+        return PermissionDecision(
+            allowed=True,
+            reason_code="allowed",
+            reason=reason,
+            subject_kind=request.subject_kind,
+            effect=request.effect,
+            uri=request.uri,
+            matched_grant=grant_ref,
+            requires_approval=False,
+            audit_id=audit_id,
+        )
+
     def evaluate(self, ctx: AccessContext, request: PermissionRequest) -> PermissionDecision:
         """Evaluate a PermissionRequest against grants and SecurityPolicy (fail-closed)."""
         scheme, op_path = _parse_uri_parts(request.uri)
         matching = [g for g in self.grants if g.subject_kind == request.subject_kind and g.matches_uri(request.uri)]
         if not matching:
+            receipt_dec = self._evaluate_registered_receipt(ctx, request, op_path=op_path)
+            if receipt_dec is not None:
+                return receipt_dec
             return self._deny(
                 ctx, request, op_path=op_path, reason_code="no_matching_grant",
                 reason=f"no capability grant matches {request.subject_kind} {request.uri!r}",
@@ -421,6 +491,10 @@ class ServicePermissionEngine:
                 best_failure = (code, reason, grant.grant_id, req_approval)
 
         code, reason, grant_id, req_approval = best_failure or ("no_matching_grant", "denied", "", False)
+        if code in {"no_matching_grant", "principal_not_permitted", "approval_receipt_required"}:
+            receipt_dec = self._evaluate_registered_receipt(ctx, request, op_path=op_path)
+            if receipt_dec is not None:
+                return receipt_dec
         return self._deny(
             ctx, request, op_path=op_path, reason_code=code, reason=reason,
             matched_grant=grant_id or None, requires_approval=req_approval,

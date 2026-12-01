@@ -480,3 +480,90 @@ def test_compute_plan_to_log_metrics_uses_targeted_settlements_without_full_scan
         metrics = compute_plan_to_log_metrics(store, ops_ctx, limit=50)
         assert metrics["plans_total"] >= 1
         assert metrics["settled_succeeded"] >= 1
+
+
+def test_compute_plan_to_log_metrics_selects_newest_plans_when_bounded(tmp_path: Path) -> None:
+    from urtlog.uribus_pilot import compute_plan_to_log_metrics
+
+    with closing(UrtLogStore(tmp_path / "store")) as store:
+        vault = UrnVault(tmp_path / "vault")
+        bus = UriBus(store, vault=vault)
+        bus.register_handler(
+            "proc://uribus/demo/bounded",
+            lambda args, _env: {"idx": args.get("idx")},
+            allowed_roles=("ops",),
+            store_result_in_vault=False,
+        )
+        for idx in range(8):
+            res = bus.call("proc://uribus/demo/bounded", {"idx": idx}, actor="heyasa", roles=("ops",))
+            assert res["ok"] is True
+
+        ops_ctx = AccessContext(principal="heyasa", roles=frozenset({"ops"}), groups=frozenset(), max_sensitivity="internal")
+        metrics = compute_plan_to_log_metrics(store, ops_ctx, limit=5)
+        assert metrics["plans_total"] == 5
+        assert metrics["settled_succeeded"] == 5
+        assert metrics["conversion_rate"] == 1.0
+        assert metrics["median_plan_to_log_ms"] is not None
+
+
+def test_http_uribus_call_rejects_forbidden_before_acquiring_req_lock(tmp_path: Path) -> None:
+    import urllib.error
+    import urllib.request
+    from urtlog.server import UrtServiceFacade, build_rest_server
+
+    with closing(UrtLogStore(tmp_path / "store")) as store:
+        vault = UrnVault(tmp_path / "vault")
+        registry = UnifiedRegistry(tmp_path / "registry")
+        facade = UrtServiceFacade(store, vault, registry)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_handler(_args: dict, _env: object) -> dict:
+            entered.set()
+            assert release.wait(timeout=5.0)
+            return {"done": True}
+
+        facade.uribus.register_handler(
+            "proc://uribus/test/slow", slow_handler, allowed_roles=("ops",), store_result_in_vault=False
+        )
+        facade.uribus.register_handler(
+            "proc://uribus/test/restricted",
+            lambda _args, _env: {"ok": True},
+            allowed_roles=("admin",),
+            store_result_in_vault=False,
+        )
+        server = build_rest_server(facade, host="127.0.0.1", port=0)
+        port = server.server_port
+        t_srv = threading.Thread(target=server.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            def call_slow() -> None:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/uribus/call",
+                    data=json.dumps({"uri": "proc://uribus/test/slow", "arguments": {}}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Urtlog-Roles": "ops"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    assert resp.status == 200
+
+            holder = threading.Thread(target=call_slow, daemon=True)
+            holder.start()
+            assert entered.wait(timeout=5.0)
+
+            bad_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/uribus/call",
+                data=json.dumps({"uri": "proc://uribus/test/restricted", "arguments": {}}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Urtlog-Roles": "assistant"},
+                method="POST",
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(bad_req, timeout=1.0)
+            assert exc_info.value.code == 403
+            release.set()
+            holder.join(timeout=5.0)
+            assert not holder.is_alive()
+        finally:
+            release.set()
+            server.shutdown()
+            server.server_close()

@@ -90,22 +90,26 @@ def latest_statuses_for(conn: sqlite3.Connection, causation_ids: Iterable[str]) 
             conn.execute("BEGIN")
             missing = conn.execute(_MISSING + " LIMIT 1").fetchone()
             if missing is None:
-                resolved: dict[str, str] = {}
+                pairs: list[tuple[str, str, int]] = []
                 for offset in range(0, len(targets), 400):
                     batch = targets[offset : offset + 400]
                     placeholders = ",".join("?" for _ in batch)
-                    rows = conn.execute(
-                        f"""SELECT causation_id, status, chain_seq FROM archived_settlements
-                            WHERE causation_id IN ({placeholders})
-                            UNION ALL
-                            SELECT e.causation_id, e.status, c.chain_seq
-                            FROM events e JOIN event_chain c USING(event_id)
-                            WHERE e.causation_id IN ({placeholders})
-                              AND e.kind='log' AND e.status IN (?, ?, ?)
-                            ORDER BY chain_seq""",
-                        (*batch, *batch, *_TERMINAL),
+                    pairs.extend(
+                        conn.execute(
+                            f"SELECT causation_id, status, chain_seq FROM archived_settlements "
+                            f"WHERE causation_id IN ({placeholders})",
+                            batch,
+                        ).fetchall()
                     )
-                    for cause, status, _ in rows:
-                        resolved[cause] = status
-                return resolved
+                    pairs.extend(
+                        conn.execute(
+                            f"""SELECT e.causation_id, e.status, c.chain_seq
+                                FROM events e JOIN event_chain c USING(event_id)
+                                WHERE e.causation_id IN ({placeholders})
+                                  AND +e.kind='log' AND e.status IN (?, ?, ?)""",
+                            (*batch, *_TERMINAL),
+                        ).fetchall()
+                    )
+                pairs.sort(key=lambda row: row[2])
+                return {cause: status for cause, status, _ in pairs}
         _index_checkpoint(conn, *missing)

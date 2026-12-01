@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,11 +36,16 @@ from .evaluation import (
     record_operation_evaluation,
 )
 from .executor import UrtExecutor
-from .registry import UnifiedRegistry
+from .registry import _DEFAULT_REGISTRY_JOURNAL_SIZE_LIMIT_BYTES, UnifiedRegistry
 from .resource_access import export_resource_access_catalog
 from .security import AccessContext, UrnVault
 from .service_permissions import ServicePermissionEngine
-from .store import UrtLogStore
+from .store import (
+    _DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
+    UrtLogStore,
+    _sqlite_journal_size_limit,
+    _wal_checkpoint_interval_seconds,
+)
 from .tellmesh_decisions import TellMeshDecisionClient, register_tellmesh_decision_handlers
 from .table_view import (
     TableFilter,
@@ -49,7 +55,7 @@ from .table_view import (
     render_event_table,
     resolve_terminal_width,
 )
-from .uribus import PayloadTooLargeError, UriBus, UriBusError
+from .uribus import PayloadTooLargeError, UriBus, UriBusAuthError, UriBusError
 from .uribus_task_bridge import active_caller_context, register_facade_uribus_handlers
 
 
@@ -331,6 +337,21 @@ class UrtServiceFacade:
         self._task_receipts.clear()
         return {**record, "evicted_registries": evicted}
 
+    @staticmethod
+    def _parse_query_bool(value: Any, *, default: bool = False) -> bool:
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        text = str(value).strip().lower()
+        if text in {"1", "true", "yes", "on"}:
+            return True
+        if text in {"0", "false", "no", "off", ""}:
+            return False
+        raise ValueError(f"invalid boolean query value: {value!r}")
+
     def registry_search(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
         fmt = str(params.get("format") or "").strip().lower()
         if fmt in {"resource-access", "resource_access", "wellmanifest.resource-access-catalog/v1"}:
@@ -341,14 +362,15 @@ class UrtServiceFacade:
                 allowed_effects=self.allowed_effects,
                 limit=int(params.get("limit", 256)),
             )
+        raw_avail = params["only_available"] if "only_available" in params else params.get("available_only")
         items = self.registry.search(
             ctx,
             kind=params.get("kind"),
             prefix=params.get("prefix"),
             system=params.get("system"),
             effect=params.get("effect"),
-            only_available=bool(params.get("only_available", False)),
-            only_canonical=bool(params.get("only_canonical", False)),
+            only_available=self._parse_query_bool(raw_avail),
+            only_canonical=self._parse_query_bool(params.get("only_canonical")),
             text=params.get("query") or params.get("text"),
             limit=int(params.get("limit", 32)),
         )
@@ -682,6 +704,19 @@ def build_rest_server(
         except sqlite3.Error:
             return None
 
+    def _preflight_uribus_rbac(ctx: AccessContext, body: dict[str, Any]) -> None:
+        if body.get("plan_only") or body.get("planOnly"):
+            return
+        uri = str(body.get("uri") or "").strip()
+        if not uri:
+            return
+        handler = facade.uribus._match_handler(uri)
+        if handler is None:
+            return
+        allowed, role_set = handler["roles"], set(ctx.roles)
+        if allowed is not None and "*" not in allowed and "system" not in role_set and not (allowed & role_set):
+            raise UriBusAuthError("FORBIDDEN", f"roles {sorted(role_set)} not allowed for {uri}")
+
     class Handler(BaseHTTPRequestHandler):
         timeout = 15.0
 
@@ -804,6 +839,7 @@ def build_rest_server(
                 if parsed.path == "/v1/uribus/call":
                     if (fast := _try_fast_uribus_replay(ctx, body)) is not None:
                         return self._send(200, fast)
+                    _preflight_uribus_rbac(ctx, body)
                 with req_lock:
                     if parsed.path == "/v1/events/dsl":
                         rec = parse_dsl_line(str(body.get("dsl") or ""), actor=ctx.principal, owner_principal=ctx.principal)
@@ -854,9 +890,43 @@ def build_rest_server(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
+    stop_wal_checkpoint = threading.Event()
+    wal_thread: threading.Thread | None = None
+    wal_interval = _wal_checkpoint_interval_seconds()
+    if wal_interval > 0:
+        facade.store.inline_wal_checkpoint = False
+        facade.registry.inline_wal_checkpoint = False
+
+        def _background_wal_checkpoint_loop() -> None:
+            targets = (
+                (facade.store.db_path, "URTLOG_SQLITE_JOURNAL_SIZE_LIMIT", _DEFAULT_JOURNAL_SIZE_LIMIT_BYTES),
+                (facade.registry.db_path, "URTLOG_REGISTRY_JOURNAL_SIZE_LIMIT", _DEFAULT_REGISTRY_JOURNAL_SIZE_LIMIT_BYTES),
+            )
+            while not stop_wal_checkpoint.wait(wal_interval):
+                for db_path, env_var, default_bytes in targets:
+                    try:
+                        with closing(sqlite3.connect(db_path, timeout=5.0)) as cp_conn:
+                            cp_conn.execute("PRAGMA busy_timeout=1000")
+                            cp_conn.execute(
+                                f"PRAGMA journal_size_limit={_sqlite_journal_size_limit(env_var, default_bytes)}"
+                            )
+                            cp_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    except sqlite3.Error:
+                        pass
+
+        wal_thread = threading.Thread(
+            target=_background_wal_checkpoint_loop,
+            name="urtlog-wal-checkpoint",
+            daemon=True,
+        )
+        wal_thread.start()
+
     class _ClosingLoopbackHTTPServer(_LoopbackHTTPServer):
         def server_close(self) -> None:
             try:
+                stop_wal_checkpoint.set()
+                if wal_thread is not None:
+                    wal_thread.join(timeout=1.0)
                 if replay_conn is not None:
                     replay_conn.close()
             finally:

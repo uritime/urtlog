@@ -149,7 +149,7 @@ def compute_plan_to_log_metrics(
     """Compute ACL-filtered PLAN->LOG conversion, latency percentiles, blockers, and pending plans."""
     since_us = _now_us() - max(1, int(window_seconds)) * 1_000_000
     bounded = max(1, min(int(limit), 5000))
-    plans = store.query(ctx, kind="intent", source=source or None, since_us=since_us, limit=bounded, order_asc=True)
+    plans = store.query(ctx, kind="intent", source=source or None, since_us=since_us, limit=bounded, order_asc=False)
     if not plans:
         return {
             "schema": "uritime.uribus.plan-to-log-metrics/v1",
@@ -170,8 +170,10 @@ def compute_plan_to_log_metrics(
             "unsettled_plan_ids": [],
         }
     settled = store.settled_plan_statuses(str(r["event_id"]) for r in plans)
+    min_plan_us = min((int((r.get("urt") or {}).get("at_us") or 0) for r in plans), default=since_us)
+    log_since_us = max(since_us, min_plan_us)
     logs_by_causation: dict[str, dict[str, Any]] = {}
-    for log_row in store.query(ctx, kind="log", source=source or None, since_us=since_us, limit=bounded, order_asc=False):
+    for log_row in store.query(ctx, kind="log", source=source or None, since_us=log_since_us, limit=bounded, order_asc=False):
         cid = str(log_row.get("causation_id") or "")
         if cid and cid not in logs_by_causation and str(log_row.get("status") or "").lower() in _TERMINAL_STATUSES:
             logs_by_causation[cid] = log_row

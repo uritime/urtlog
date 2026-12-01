@@ -49,7 +49,7 @@ from .table_view import (
     render_event_table,
     resolve_terminal_width,
 )
-from .uribus import PayloadTooLargeError, UriBus, UriBusError
+from .uribus import PayloadTooLargeError, UriBus, UriBusAuthError, UriBusError
 from .uribus_task_bridge import active_caller_context, register_facade_uribus_handlers
 
 
@@ -682,6 +682,19 @@ def build_rest_server(
         except sqlite3.Error:
             return None
 
+    def _preflight_uribus_rbac(ctx: AccessContext, body: dict[str, Any]) -> None:
+        if body.get("plan_only") or body.get("planOnly"):
+            return
+        uri = str(body.get("uri") or "").strip()
+        if not uri:
+            return
+        handler = facade.uribus._match_handler(uri)
+        if handler is None:
+            return
+        allowed, role_set = handler["roles"], set(ctx.roles)
+        if allowed is not None and "*" not in allowed and "system" not in role_set and not (allowed & role_set):
+            raise UriBusAuthError("FORBIDDEN", f"roles {sorted(role_set)} not allowed for {uri}")
+
     class Handler(BaseHTTPRequestHandler):
         timeout = 15.0
 
@@ -804,6 +817,7 @@ def build_rest_server(
                 if parsed.path == "/v1/uribus/call":
                     if (fast := _try_fast_uribus_replay(ctx, body)) is not None:
                         return self._send(200, fast)
+                    _preflight_uribus_rbac(ctx, body)
                 with req_lock:
                     if parsed.path == "/v1/events/dsl":
                         rec = parse_dsl_line(str(body.get("dsl") or ""), actor=ctx.principal, owner_principal=ctx.principal)

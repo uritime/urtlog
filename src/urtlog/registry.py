@@ -569,6 +569,7 @@ class UnifiedRegistry:
         effect: str | None = None,
         only_available: bool = False,
         only_canonical: bool = False,
+        exclude_observed: bool = False,
         text: str | None = None,
         limit: int = 64,
     ) -> list[dict[str, Any]]:
@@ -588,11 +589,13 @@ class UnifiedRegistry:
             clauses.append("kind != 'uri' AND available = 1")
         if only_canonical:
             clauses.append("kind != 'uri' AND canonical = 1")
+        if exclude_observed:
+            clauses.append("revision != 'observed' AND entry_id NOT LIKE 'observed:%'")
         sql = "SELECT entry_json FROM registry_entries"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY kind ASC, path_key ASC LIMIT ?"
-        params.append(max(1, min(500, int(limit) * 3)))
+        params.append(max(1, min(3072, int(limit) * 3)))
 
         q_lower = text.strip().lower() if text else None
         now = _utc_now_us()

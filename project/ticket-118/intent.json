@@ -1,0 +1,26 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-118",
+  "summary": "Export UnifiedRegistry as wellmanifest resource-access-catalog v1",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-118/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/cli.py",
+    "src/urtlog/resource_access.py",
+    "tests/test_resource_access_export.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

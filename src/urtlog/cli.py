@@ -258,6 +258,15 @@ def main(argv: list[str] | None = None) -> int:
     p_reg.add_argument("--refresh-poa-catalog", action="store_true")
     p_reg.add_argument("--limit", type=int, default=32)
 
+    p_rax = sub.add_parser(
+        "registry-export",
+        help="Export the unified registry as wellmanifest.resource-access-catalog/v1 (evidence only)",
+    )
+    p_rax.add_argument("--format", choices=("resource-access",), default="resource-access")
+    p_rax.add_argument("--limit", type=int, default=256)
+    p_rax.add_argument("--output", type=Path, help="Write the catalog to this file instead of stdout")
+    _add_advisory_catalog_options(p_rax)
+
     p_imp = sub.add_parser(
         "registry-import",
         help="Import POA registries, local catalogs, and wellmanifest MCP registries into UnifiedRegistry",
@@ -572,6 +581,23 @@ def main(argv: list[str] | None = None) -> int:
                 items = reg.search(ctx, kind=args.kind, prefix=args.prefix, system=args.system, text=args.query, limit=args.limit)
                 print(json.dumps({"count": len(items), "items": items}, indent=2, ensure_ascii=False))
                 return 0
+        if args.cmd == "registry-export":
+            from .resource_access import export_resource_access_catalog
+            skipped: dict[str, int] = {}
+            with UnifiedRegistry(args.state, policy=store.policy) as reg:
+                if args.refresh_poa_catalog:
+                    reg.refresh_poa_catalog()
+                document = export_resource_access_catalog(
+                    reg, ctx, catalog=_advisory_catalog(args), allowed_effects=_advisory_effects(args),
+                    limit=args.limit, skipped_out=skipped,
+                )
+            text = json.dumps(document, indent=2, ensure_ascii=False)
+            if args.output:
+                args.output.write_text(text + "\n", encoding="utf-8")
+            else:
+                print(text)
+            print(json.dumps({"resources": len(document["resources"]), "skipped": skipped}), file=sys.stderr)
+            return 0
         if args.cmd == "decide-standards":
             from .standards import decide_standards
             res = decide_standards(store, args.state, args.repo, use_d1=not args.no_d1, wellman=args.wellman,

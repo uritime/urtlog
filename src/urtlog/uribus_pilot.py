@@ -136,6 +136,71 @@ def query_last_sandbox_check(
     }
 
 
+def _urn_refs_by_event_id(store: UrtLogStore, event_ids: list[str]) -> dict[str, list[tuple[str, str, str]]]:
+    refs: dict[str, list[tuple[str, str, str]]] = {}
+    if not event_ids:
+        return refs
+    for start in range(0, len(event_ids), 900):
+        batch = event_ids[start : start + 900]
+        placeholders = ",".join("?" for _ in batch)
+        rows = store.conn.execute(
+            f"SELECT event_id, urn, res_path, sensitivity FROM event_urns WHERE event_id IN ({placeholders})",
+            batch,
+        ).fetchall()
+        for r in rows:
+            refs.setdefault(str(r["event_id"]), []).append(
+                (str(r["urn"]), str(r["res_path"] or ""), str(r["sensitivity"]))
+            )
+    return refs
+
+
+def _query_visible_pilot_rows(
+    store: UrtLogStore,
+    ctx: AccessContext,
+    *,
+    columns_sql: str,
+    since_us: int,
+    limit: int,
+    kind: str | None = None,
+    source: str | None = None,
+) -> list[tuple[Any, bool, str, str]]:
+    """Fetch bounded metric columns and apply URI/URN ACL checks without full record JSON hydration."""
+    clauses = ["e.range_end_us >= ?"]
+    params: list[Any] = [int(since_us)]
+    if kind:
+        clauses.append("e.kind = ?")
+        params.append(kind)
+    if source:
+        clauses.append("e.source = ?")
+        params.append(source)
+    params.append(max(1, min(2000, int(limit))))
+    sql = (
+        f"SELECT {columns_sql}, e.event_id, e.uri_raw, e.op_path, e.uri_service, "
+        f"e.log_type, e.sensitivity, e.owner_principal "
+        f"FROM events e WHERE {' AND '.join(clauses)} "
+        f"ORDER BY e.at_us DESC, e.seq DESC LIMIT ?"
+    )
+    raw_rows = store.conn.execute(sql, params).fetchall()
+    if not raw_rows:
+        return []
+    urns_map = _urn_refs_by_event_id(store, [str(r["event_id"]) for r in raw_rows])
+    visible: list[tuple[Any, bool, str, str]] = []
+    for r in raw_rows:
+        ok, uri_allowed, eff_uri_raw, eff_uri_svc = store.policy.check_event_row(
+            ctx,
+            uri_raw=str(r["uri_raw"]),
+            uri_service=str(r["uri_service"]),
+            op_path=str(r["op_path"] or ""),
+            log_type=str(r["log_type"] or "lifecycle"),
+            sensitivity=str(r["sensitivity"]),
+            owner_principal=r["owner_principal"],
+            urn_refs=urns_map.get(str(r["event_id"]), ()),
+        )
+        if ok:
+            visible.append((r, uri_allowed, eff_uri_raw, eff_uri_svc))
+    return visible
+
+
 def compute_plan_to_log_metrics(
     store: UrtLogStore,
     ctx: AccessContext,
@@ -149,7 +214,20 @@ def compute_plan_to_log_metrics(
     """Compute ACL-filtered PLAN->LOG conversion, latency percentiles, blockers, and pending plans."""
     since_us = _now_us() - max(1, int(window_seconds)) * 1_000_000
     bounded = max(1, min(int(limit), 5000))
-    plans = store.query(ctx, kind="intent", source=source or None, since_us=since_us, limit=bounded, order_asc=False)
+    plan_cols = (
+        "e.at_us, json_extract(e.record_json, '$.metadata.tenant') AS tenant_val"
+        if tenant
+        else "e.at_us"
+    )
+    plans = _query_visible_pilot_rows(
+        store,
+        ctx,
+        columns_sql=plan_cols,
+        kind="intent",
+        source=source or None,
+        since_us=since_us,
+        limit=bounded,
+    )
     if not plans:
         return {
             "schema": "uritime.uribus.plan-to-log-metrics/v1",
@@ -169,14 +247,30 @@ def compute_plan_to_log_metrics(
             "blocker_counts": {},
             "unsettled_plan_ids": [],
         }
-    settled = store.settled_plan_statuses(str(r["event_id"]) for r in plans)
-    min_plan_us = min((int((r.get("urt") or {}).get("at_us") or 0) for r in plans), default=since_us)
+    settled = store.settled_plan_statuses(str(r["event_id"]) for r, _, _, _ in plans)
+    min_plan_us = min((int(r["at_us"] or 0) for r, _, _, _ in plans), default=since_us)
     log_since_us = max(since_us, min_plan_us)
-    logs_by_causation: dict[str, dict[str, Any]] = {}
-    for log_row in store.query(ctx, kind="log", source=source or None, since_us=log_since_us, limit=bounded, order_asc=False):
-        cid = str(log_row.get("causation_id") or "")
-        if cid and cid not in logs_by_causation and str(log_row.get("status") or "").lower() in _TERMINAL_STATUSES:
-            logs_by_causation[cid] = log_row
+    log_cols = (
+        "e.causation_id, e.status, e.at_us, e.summary, "
+        "CASE WHEN LOWER(e.status) = 'failed' "
+        "THEN json_extract(e.record_json, '$.metadata.receipt.error.code') ELSE NULL END AS err_code"
+    )
+    logs_by_causation: dict[str, tuple[str, int, Any, str]] = {}
+    for log_row, uri_allowed, _, _ in _query_visible_pilot_rows(
+        store,
+        ctx,
+        columns_sql=log_cols,
+        kind="log",
+        source=source or None,
+        since_us=log_since_us,
+        limit=bounded,
+    ):
+        cid = str(log_row["causation_id"] or "")
+        status_lower = str(log_row["status"] or "").lower()
+        if cid and cid not in logs_by_causation and status_lower in _TERMINAL_STATUSES:
+            summary_val = "[redacted]" if not uri_allowed else str(log_row["summary"] or "")
+            err_code = None if not uri_allowed else log_row["err_code"]
+            logs_by_causation[cid] = (status_lower, int(log_row["at_us"] or 0), err_code, summary_val)
 
     counts: Counter[str] = Counter()
     blocker_counts: Counter[str] = Counter()
@@ -184,27 +278,27 @@ def compute_plan_to_log_metrics(
     unsettled_plan_ids: list[str] = []
     plans_total = 0
 
-    for row in plans:
+    for row, uri_allowed, _, _ in plans:
         pid = str(row["event_id"])
         if exclude_plan_id and pid == exclude_plan_id:
             continue
-        meta = row.get("metadata") or {}
-        if tenant and str(meta.get("tenant") or "default") != tenant:
-            continue
+        if tenant:
+            row_tenant = (str(row["tenant_val"] or "default") if uri_allowed else "default")
+            if row_tenant != tenant:
+                continue
         plans_total += 1
         status = settled.get(pid)
-        log_row = logs_by_causation.get(pid)
-        if status is None and log_row is not None:
-            status = str(log_row.get("status") or "").lower()
+        log_entry = logs_by_causation.get(pid)
+        if status is None and log_entry is not None:
+            status = log_entry[0]
         if status in _TERMINAL_STATUSES:
             counts[status] += 1
-            plan_us = int((row.get("urt") or {}).get("at_us") or 0)
-            log_us = int(((log_row or {}).get("urt") or {}).get("at_us") or 0)
+            plan_us = int(row["at_us"] or 0)
+            log_us = log_entry[1] if log_entry is not None else 0
             if plan_us > 0 and log_us >= plan_us:
                 latencies_ms.append((log_us - plan_us) / 1000.0)
-            if status == "failed" and log_row is not None:
-                err = ((log_row.get("metadata") or {}).get("receipt") or {}).get("error") or {}
-                code = str(err.get("code") or log_row.get("summary") or "failed")
+            if status == "failed" and log_entry is not None:
+                code = str(log_entry[2] or log_entry[3] or "failed")
                 blocker_counts[code] += 1
         else:
             counts["pending"] += 1
@@ -295,19 +389,24 @@ def compute_uribus_reuse_summary(
     bounded_window = max(60, min(int(window_seconds), 7 * 86400))
     bounded_limit = max(1, min(int(limit), 5000))
     since_us = _now_us() - bounded_window * 1_000_000
-    rows = store.query(ctx, since_us=since_us, limit=bounded_limit, order_asc=False)
+    rows = _query_visible_pilot_rows(
+        store,
+        ctx,
+        columns_sql="e.source",
+        since_us=since_us,
+        limit=bounded_limit,
+    )
     sources: Counter[str] = Counter()
     sandbox_services: Counter[str] = Counter()
     uribus_events = 0
-    for row in rows:
-        src = str(row.get("source") or "unknown")
+    for row, _, uri_raw, uri_svc in rows:
+        src = str(row["source"] or "unknown")
         sources[src] += 1
-        uri_raw = str((row.get("uri") or {}).get("raw") or "")
-        uri_svc = str((row.get("uri") or {}).get("service") or "").lower()
+        uri_svc_lower = uri_svc.lower()
         if src == "uribus" or uri_raw.startswith("proc://uribus/"):
             uribus_events += 1
-        if uri_svc in _SANDBOX_SERVICES:
-            sandbox_services[uri_svc] += 1
+        if uri_svc_lower in _SANDBOX_SERVICES:
+            sandbox_services[uri_svc_lower] += 1
     idem_row = store.conn.execute("SELECT COUNT(*) FROM uribus_idempotency").fetchone()
     idem_count = int(idem_row[0]) if idem_row else 0
     metrics = compute_plan_to_log_metrics(

@@ -54,9 +54,12 @@ _URIBUS_HANDLER_EFFECTS: dict[str, str] = {
     "proc://uribus/metrics/plan-to-log": "observe",
     "proc://uribus/telemetry/reuse-summary": "observe",
     "proc://uribus/sandbox/last-check": "observe",
+    "proc://urirun/frameworks/list": "observe",
     "proc://uribus/permissions/check": "read",
+    "proc://uribus/delegation/authorize": "read",
     "proc://uribus/registry/search": "read",
     "proc://uribus/registry/poa": "read",
+    "proc://uribus/task/plan": "read",
     "proc://uribus/task/status": "read",
     "proc://uribus/decision/d1": "read",
     "proc://uribus/eval/circuit-breaker": "read",
@@ -150,6 +153,31 @@ def _resource(
     }
 
 
+def _collect_registry_rows(registry: UnifiedRegistry, ctx: AccessContext, search_limit: int) -> list[dict[str, Any]]:
+    """Fetch URL, URN, and URI entries per kind so observed entries cannot starve canonical resources."""
+    priority_rows: list[dict[str, Any]] = []
+    observed_rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    batches = (
+        registry.search(ctx, kind="url", limit=search_limit),
+        registry.search(ctx, kind="urn", only_canonical=True, limit=search_limit),
+        registry.search(ctx, kind="urn", limit=search_limit),
+        registry.search(ctx, kind="uri", limit=search_limit),
+    )
+    for batch in batches:
+        for item in batch:
+            key = (str(item.get("kind") or ""), str(item.get("address") or ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            is_observed = item.get("revision") == "observed" or str(item.get("entry_id", "")).startswith("observed:")
+            if key[0] == "url" or (key[0] == "urn" and str(item.get("sensitivity") or "") == "secret") or not is_observed:
+                priority_rows.append(item)
+            else:
+                observed_rows.append(item)
+    return [*priority_rows, *observed_rows]
+
+
 def export_resource_access_catalog(
     registry: UnifiedRegistry,
     ctx: AccessContext,
@@ -225,12 +253,7 @@ def export_resource_access_catalog(
             ))
 
     search_limit = max(1, min(500, limit))
-    rows: list[dict[str, Any]] = []
-    for entry_kind in ("url", "urn", "uri"):
-        remaining = search_limit - len(rows)
-        if remaining <= 0:
-            break
-        rows.extend(registry.search(ctx, kind=entry_kind, limit=remaining))
+    rows = _collect_registry_rows(registry, ctx, search_limit)
     updated = {
         r["address"]: int(r["updated_at_us"])
         for r in registry.conn.execute("SELECT address, updated_at_us FROM registry_entries").fetchall()

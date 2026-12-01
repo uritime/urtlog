@@ -1,0 +1,26 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-139",
+  "summary": "Prevent URN starvation in resource-access catalog and export remaining read-only UriBus handlers",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-139/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/resource_access.py",
+    "src/urtlog/server.py",
+    "tests/test_resource_access_export.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

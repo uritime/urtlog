@@ -771,7 +771,7 @@ def build_rest_server(
                                 catalog=facade.catalog,
                                 uribus=facade.uribus,
                                 allowed_effects=facade.allowed_effects,
-                                limit=int(q.get("limit", 256)),
+                                limit=int(q.get("limit", 512)),
                             ),
                         )
                     if parsed.path == "/v1/registry":

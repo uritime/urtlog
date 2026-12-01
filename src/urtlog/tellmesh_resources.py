@@ -8,6 +8,7 @@ executable: grants come from TellMesh decisions, candidates still need a POA bin
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from typing import Any, Iterable, Mapping
@@ -22,6 +23,8 @@ SYNC_SCHEMA = "tellmesh.resource-sync/v1"
 EFFECTS = frozenset({"read", "write", "exec", "actuate", "deploy"})
 RISKS = frozenset({"low", "medium", "high", "critical"})
 MAX_BYTES = 4_000_000
+TOKENS_ENV = "TELLMESH_RESOURCES_TOKEN"
+MAX_TOKENS = 32
 _DEVICE_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _SEGMENT = r"[a-z0-9][a-z0-9_-]{0,39}(?:\.[a-z0-9_-]{1,39}){0,5}"
 
@@ -38,6 +41,32 @@ def fetch_resources(origin: str, token: str, *, timeout: float = 8.0, opener: An
     if not isinstance(data, Mapping) or data.get("ok") is not True or not isinstance(data.get("resources"), list):
         raise ValueError("tellmesh resource list has an unexpected shape")
     return [dict(item) for item in data["resources"] if isinstance(item, Mapping)]
+
+
+def resource_tokens(fallback: str) -> list[str]:
+    """Dedicated read tokens (comma separated, one per device) or the decision token."""
+    dedicated = [t.strip() for t in os.environ.get(TOKENS_ENV, "").split(",") if t.strip()]
+    return list(dict.fromkeys(dedicated))[:MAX_TOKENS] or [fallback]
+
+
+def fetch_all_resources(
+    origin: str, tokens: Iterable[str], *, fetch: Any = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Merge manifests of every token; a rejected token is reported by position, never by value."""
+    merged: dict[str, dict[str, Any]] = {}
+    failures: list[dict[str, Any]] = []
+    first_error: Exception | None = None
+    tokens = list(tokens)
+    for index, token in enumerate(tokens):
+        try:
+            for item in (fetch or fetch_resources)(origin, token):
+                merged[str(item.get("device_id") or "")] = item
+        except (OSError, ValueError) as error:
+            first_error = first_error or error
+            failures.append({"token_index": index, "error": str(error)[:160]})
+    if first_error is not None and len(failures) == len(tokens):
+        raise first_error
+    return list(merged.values()), failures
 
 
 def _operation_entry(device_id: str, device_urn: str, op: Mapping[str, Any], revision: str, expires: str) -> RegistryEntry | None:

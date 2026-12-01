@@ -12,7 +12,7 @@ import pytest
 
 from urtlog import AccessContext, RegistryEntry, UnifiedRegistry, UrtLogStore, UrtServiceFacade, UrnVault, UriBusAuthError
 from urtlog.tellmesh_decisions import TellMeshDecisionClient, register_tellmesh_decision_handlers
-from urtlog.tellmesh_resources import register_resources
+from urtlog.tellmesh_resources import fetch_all_resources, register_resources, resource_tokens
 
 DEVICE = "plesk-test"
 URI = f"proc://device/{DEVICE}/deploy/user.example.test/v1"
@@ -66,6 +66,28 @@ def test_uribus_sync_makes_operations_discoverable_without_granting(tmp_path: Pa
         viewer = AccessContext(principal="a-1", roles=frozenset({"assistant"}), groups=frozenset(), max_sensitivity="internal")
         with pytest.raises(UriBusAuthError):
             facade.uribus_call(viewer, {"uri": "proc://tellmesh/resources/sync"})
+
+
+def test_dedicated_tokens_replace_the_decision_token_for_reads(tmp_path: Path, portal: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TELLMESH_RESOURCES_TOKEN", raising=False)
+    assert resource_tokens("test-decision") == ["test-decision"]
+    monkeypatch.setenv("TELLMESH_RESOURCES_TOKEN", f" {BEARER} ,test-revoked,{BEARER}")
+    assert resource_tokens("test-decision") == [BEARER, "test-revoked"]
+    state = tmp_path / "store"
+    ops = AccessContext(principal="ops-1", roles=frozenset({"ops"}), groups=frozenset(), max_sensitivity="internal")
+    with closing(UrtLogStore(state)) as store, closing(UnifiedRegistry(store.state_dir)) as reg:
+        facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg)
+        register_tellmesh_decision_handlers(facade.uribus, facade.permission_engine,
+                                            TellMeshDecisionClient(portal, token="test-decision"))
+        result = facade.uribus_call(ops, {"uri": "proc://tellmesh/resources/sync"})["result"]
+    assert (result["devices"], result["operations"]) == (1, 1)
+    assert [f["token_index"] for f in result["failed_tokens"]] == [1]
+    assert "test-revoked" not in json.dumps(result)
+
+
+def test_sync_fails_when_every_token_is_rejected(portal: str) -> None:
+    with pytest.raises(OSError):
+        fetch_all_resources(portal, ["test-revoked"])
 
 
 def test_foreign_shapes_and_addresses_are_skipped(tmp_path: Path) -> None:

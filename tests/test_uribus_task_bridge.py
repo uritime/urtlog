@@ -305,3 +305,125 @@ def test_facade_uribus_decision_d1_choice_questions_logs_audit(
             (body["decision_event_id"],),
         ).fetchone()
         assert tuple(row) == ("decision-d1", "audit")
+
+
+def test_facade_uribus_decision_d1_supports_willmux_choice_score_noul_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, object] = {}
+
+    def _fake_post(_origin: str, path: str, payload: dict[str, object], _timeout: float) -> dict[str, object]:
+        captured["path"] = path
+        captured["payload"] = payload
+        return {
+            "model": payload["model"],
+            "probabilities": {
+                "uri_choice": {"dockuri://net/status": 0.91, "dockuri://disk/status": 0.09},
+                "risk_score": {"1": 0.72, "2": 0.2, "3": 0.08},
+                "execution_allowed": {"true": 0.88, "false": 0.12},
+            },
+        }
+
+    monkeypatch.setattr("urtlog.decision._post_loopback_json", _fake_post)
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade, _ = _seeded_facade(tmp_path, store, reg)
+        res = facade.uribus_call(
+            _ctx(),
+            {
+                "uri": "proc://uribus/decision/d1",
+                "arguments": {
+                    "state": {"query": "Sprawdź status sieci", "autonomy_mode": "confirm"},
+                    "questions": [
+                        {
+                            "id": "uri_choice",
+                            "type": "choice",
+                            "question": "Select URI",
+                            "options": {"dockuri://net/status": "Net", "dockuri://disk/status": "Disk"},
+                        },
+                        {"id": "risk_score", "type": "score", "question": "Score risk 1..3", "options": ["1", "2", "3"]},
+                        {"id": "execution_allowed", "type": "noul", "question": "Allow?", "options": ["true", "false"]},
+                    ],
+                },
+            },
+        )
+        assert res["ok"] is True
+        assert captured["path"] == "/v1/decide"
+        sent = captured["payload"]["questions"]
+        assert [(q["id"], q["type"]) for q in sent] == [
+            ("uri_choice", "choice"),
+            ("risk_score", "score"),
+            ("execution_allowed", "noul"),
+        ]
+        assert isinstance(sent[0]["options"], dict)
+        assert sent[1]["options"] == ["1", "2", "3"]
+        assert sent[2]["options"] == ["true", "false"]
+        body = res["result"]
+        assert body["status"] == "proposed"
+        assert body["advisory_only"] is True
+        assert body["execution_allowed"] is False
+        assert body["answers"] == {
+            "uri_choice": "dockuri://net/status",
+            "risk_score": "1",
+            "execution_allowed": "true",
+        }
+        assert body["probabilities"]["risk_score"] == {"1": 0.72, "2": 0.2, "3": 0.08}
+        row = store.conn.execute(
+            "SELECT source, log_type FROM events WHERE event_id = ?",
+            (body["decision_event_id"],),
+        ).fetchone()
+        assert tuple(row) == ("decision-d1", "audit")
+
+
+def test_facade_uribus_decision_d1_list_choice_and_default_noul_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, object] = {}
+
+    def _fake_post(_origin: str, _path: str, payload: dict[str, object], _timeout: float) -> dict[str, object]:
+        captured["questions"] = payload["questions"]
+        return {
+            "model": payload["model"],
+            "probabilities": {
+                "op": {"op_0": 0.82, "CLARIFY": 0.18},
+                "safe": {"true": 0.76, "false": 0.24},
+            },
+        }
+
+    monkeypatch.setattr("urtlog.decision._post_loopback_json", _fake_post)
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade, _ = _seeded_facade(tmp_path, store, reg)
+        res = facade.uribus_call(
+            _ctx(),
+            {
+                "uri": "proc://uribus/decision/d1",
+                "arguments": {
+                    "state": "check",
+                    "questions": [
+                        {"id": "op", "type": "choice", "question": "Pick", "options": ["op_0", "CLARIFY"]},
+                        {"id": "safe", "type": "noul", "question": "Safe?"},
+                    ],
+                },
+            },
+        )
+        assert res["ok"] is True
+        assert captured["questions"][0]["options"] == ["op_0", "CLARIFY"]
+        assert captured["questions"][1]["options"] == ["true", "false"]
+        assert res["result"]["answers"] == {"op": "op_0", "safe": "true"}
+
+
+def test_facade_uribus_decision_d1_rejects_invalid_question_types_and_bounds(tmp_path: Path) -> None:
+    invalid_cases = [
+        [{"id": "q1", "type": "freeform", "question": "Bad?", "options": ["a", "b"]}],
+        [{"id": "s1", "type": "score", "question": "Too many?", "options": [str(i) for i in range(11)]}],
+        [{"id": "n1", "type": "noul", "question": "Bad noul?", "options": ["yes", "no"]}],
+        [{"id": "c1", "type": "choice", "question": "Dupes?", "options": ["op_a", "op_a"]}],
+    ]
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade, _ = _seeded_facade(tmp_path, store, reg)
+        for questions in invalid_cases:
+            res = facade.uribus_call(
+                _ctx(),
+                {"uri": "proc://uribus/decision/d1", "arguments": {"state": "x", "questions": questions}},
+            )
+            assert res["ok"] is False
+            assert res["error"]["code"] == "EXECUTION_ERROR"

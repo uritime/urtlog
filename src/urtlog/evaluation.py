@@ -10,7 +10,7 @@ import re
 import statistics
 from typing import Any
 
-from .dsl import DataRef, OperationUri, UrtEventRecord, UrtTime, res_prefix_path
+from .dsl import DataRef, OperationUri, UrtEventRecord, UrtTime
 from .security import AccessContext
 from .store import UrtLogStore
 
@@ -492,12 +492,13 @@ def evaluate_circuit_breaker(
         kind="log",
         source=EVALUATION_SOURCE,
         repository=repository,
-        res_prefix=res_prefix_path(target_urn),
+        input_urn=target_urn,
         since_us=since_us,
         until_us=ts,
         limit=200,
-        order_asc=True,
+        order_asc=False,
     )
+    rows.reverse()
     evaluations = [ev for ev in _load_evaluations(rows) if ev.target_urn == target_urn]
     if not evaluations:
         return {
@@ -621,8 +622,9 @@ def executor_scorecard(
         since_us=since_us,
         until_us=ts,
         limit=500,
-        order_asc=True,
+        order_asc=False,
     )
+    rows.reverse()
     evaluations = _load_evaluations(rows)
     grouped: dict[str, list[OperationEvaluation]] = defaultdict(list)
     for ev in evaluations:

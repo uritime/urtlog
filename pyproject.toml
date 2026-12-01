@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uritime-urtlog"
-version = "0.4.0"
+version = "0.4.1"
 description = "Unified temporal event database, prefix-tree logic index, Liquid D1 advisor, MCP/REST/CLI & SDK for uritime, monag, diagit, reflex, dockuri, paxlet, taskand, polycell, forge, and Heyasa."
 readme = "README.md"
 requires-python = ">=3.11"

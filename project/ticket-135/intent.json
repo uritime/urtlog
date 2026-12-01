@@ -1,0 +1,82 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-135",
+  "summary": "Bump uritime-urtlog version to 0.4.1 for validator-attested SDK and service release",
+  "workstream": "integration",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-135/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "VERSION",
+    "pyproject.toml"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "85ff6c85b569d27b12336195b457c2c89e877d69",
+    "targetBranch": "main",
+    "outcome": "Bump VERSION and pyproject.toml package version from 0.4.0 to 0.4.1 for validator-attested release.",
+    "nonGoals": [
+      "Alter URTLog runtime library modules or test fixtures outside version metadata."
+    ],
+    "complexity": "XS",
+    "estimatedMinutes": 10,
+    "budgets": {
+      "maxAffectedComponents": 1,
+      "maxImplementationFiles": 2,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Update VERSION and pyproject.toml [project].version to 0.4.1.",
+      "components": [
+        {
+          "name": "packaging-version",
+          "paths": [
+            "VERSION",
+            "pyproject.toml"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert VERSION and pyproject.toml version back to 0.4.0."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 -c \"import pathlib, tomllib; assert pathlib.Path('VERSION').read_text().strip() == '0.4.1'; assert tomllib.load(open('pyproject.toml','rb'))['project']['version'] == '0.4.1'\""
+        ],
+        "evidence": "VERSION and pyproject.toml declare version 0.4.1."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base origin/main",
+          "PYTHONPATH=src pytest -q tests/test_release.py tests/test_evaluation.py",
+          "wellman check"
+        ],
+        "evidence": "Governance gate, release/evaluation tests, and Wellman standards check pass."
+      }
+    ]
+  }
+}

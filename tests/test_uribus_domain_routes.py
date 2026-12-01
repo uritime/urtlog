@@ -240,3 +240,98 @@ def test_domain_invoke_enforces_domain_prefix_delegation_and_fail_closed_roles(t
             assert res["result"]["domain"] == domain
             assert res["result"]["authorization"]["allowed"] is True
             assert res["result"]["authorization"]["uri"] == op_ref
+
+
+
+def test_app_domain_discovers_and_invokes_heyasa_surface_schemes(tmp_path: Path) -> None:
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        sync_tellmesh_services_and_devices(
+            reg,
+            services=[{"url": "https://tellmesh.local/v1", "system": "tellmesh", "online": True}],
+            credentials=[],
+            devices=[],
+        )
+        surface_addresses = (
+            ("surface.heyasa.workspace", "heyasa://app/workspace/list"),
+            ("surface.willmux.focus", "willmux://session/focus"),
+            ("surface.willgui.window", "willgui://window/focus"),
+            ("surface.twinpilot.observe", "twinpilot://desktop/observe"),
+            ("surface.shellmux.pane", "shellmux://pane/inspect"),
+            ("surface.code.ignored", "repo://heyasa/heyasa/check"),
+        )
+        for entry_id, address in surface_addresses:
+            reg.upsert(
+                RegistryEntry(
+                    entry_id=entry_id,
+                    kind="uri",
+                    address=address,
+                    owner="heyasa/surfaces",
+                    system="tellmesh",
+                    description=entry_id,
+                    effects=("read",),
+                    metadata={"service_url": "https://tellmesh.local/v1"},
+                )
+            )
+        grants = (
+            CapabilityGrant(
+                grant_id="grant-app-surfaces",
+                subject_kind="service",
+                uri_pattern="twinpilot://desktop/*",
+                allowed_effects=frozenset({"read"}),
+                allowed_roles=frozenset({"ops", "coder"}),
+            ),
+        )
+        facade = UrtServiceFacade(
+            store,
+            UrnVault(tmp_path / "vault"),
+            reg,
+            permission_engine=ServicePermissionEngine(grants, store=store),
+        )
+        ctx = _ctx()
+
+        discovered = facade.uribus_call(ctx, {"uri": "proc://uribus/app/discover", "arguments": {}})
+        assert discovered["ok"] is True
+        found_addresses = sorted(item["address"] for item in discovered["result"]["items"])
+        assert found_addresses == [
+            "heyasa://app/workspace/list",
+            "shellmux://pane/inspect",
+            "twinpilot://desktop/observe",
+            "willgui://window/focus",
+            "willmux://session/focus",
+        ]
+
+        twinpilot_only = facade.uribus_call(
+            ctx,
+            {"uri": "proc://uribus/app/discover", "arguments": {"prefix": "twinpilot://"}},
+        )
+        assert [item["address"] for item in twinpilot_only["result"]["items"]] == [
+            "twinpilot://desktop/observe"
+        ]
+
+        compiled = facade.compile_task_registry(
+            ctx,
+            {
+                "task_id": "app-surface-1",
+                "goal": "Observe TwinPilot desktop surface",
+                "op_prefixes": ["op/twinpilot/"],
+                "systems": ["tellmesh"],
+                "payload_preview": {"surface": "twinpilot"},
+            },
+        )
+        invoked = facade.uribus_call(
+            ctx,
+            {
+                "uri": "proc://uribus/app/invoke",
+                "arguments": {
+                    "task_id": "app-surface-1",
+                    "registry_digest": compiled["registry_digest"],
+                    "operation_ref": "twinpilot://desktop/observe",
+                },
+            },
+        )
+        assert invoked["ok"] is True
+        assert invoked["result"]["schema"] == "uritime.uribus.domain-invoke/v1"
+        assert invoked["result"]["domain"] == "app"
+        assert invoked["result"]["operation_ref"] == "twinpilot://desktop/observe"
+        assert invoked["result"]["authorization"]["allowed"] is True
+        assert invoked["result"]["authorization"]["uri"] == "twinpilot://desktop/observe"

@@ -766,3 +766,49 @@ def test_reserved_ownership_and_snapshot_changed_trip_breaker_as_state_corruptio
             assert verdict["allow_retry"] is False
             assert verdict["recommended_action"] == "run_deterministic_repair"
             assert verdict["latest_failure_class"] == "state_corruption"
+
+
+def test_circuit_breaker_uses_most_recent_window_when_exceeding_query_limit(tmp_path):
+    base_us = 1_795_990_000_000_000
+    target_urn = "urn:uritime:ticket:tellmesh/uri3:005"
+    with UrtLogStore(tmp_path / "urtlog") as store:
+        ctx = _ctx()
+        for idx in range(203):
+            ev_ok = build_operation_evaluation(
+                subject_event_id=f"ok-{idx}",
+                target_urn=target_urn,
+                repository="tellmesh/uri3",
+                outcome="succeeded",
+                executor="codex",
+                duration_ms=1000.0,
+                progress_delta=1,
+                state_clean=True,
+            )
+            record_operation_evaluation(store, ev_ok, owner_principal="heyasa", at_us=base_us + idx * 1000)
+
+        for idx in range(2):
+            ev_fail = build_operation_evaluation(
+                subject_event_id=f"fail-{idx}",
+                target_urn=target_urn,
+                repository="tellmesh/uri3",
+                outcome="failed",
+                executor="codex",
+                duration_ms=1000.0,
+                progress_delta=0,
+                state_clean=True,
+                reason_code="tests_failed",
+                detail="regression after prior successes",
+            )
+            record_operation_evaluation(store, ev_fail, owner_principal="heyasa", at_us=base_us + (203 + idx) * 1000)
+
+        verdict = evaluate_circuit_breaker(
+            store,
+            ctx,
+            target_urn=target_urn,
+            repository="tellmesh/uri3",
+            now_us=base_us + 300_000,
+        )
+        assert verdict["tripped"] is True
+        assert verdict["allow_retry"] is False
+        assert verdict["consecutive_zero_progress_repeats"] == 2
+        assert verdict["recommended_action"] == "change_strategy"

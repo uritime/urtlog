@@ -212,3 +212,42 @@ def test_preserve_sources_cli_flag_and_cap(tmp_path: Path, capsys: pytest.Captur
     with UrtLogStore(tmp_path) as store:
         ids = [r["event_id"] for r in store.conn.execute("SELECT event_id FROM events ORDER BY at_us, seq")]
         assert ids == ["evt-ret-0002", "evt-ret-0003"]
+
+
+def test_retention_truncates_sibling_registry_wal(tmp_path: Path) -> None:
+    import sqlite3
+
+    base_us = 1_795_000_000_000_000
+    with UrtLogStore(tmp_path) as store:
+        store.append(_make_record(0, base_us))
+    reg = UnifiedRegistry(tmp_path)
+    reg.upsert(
+        RegistryEntry(
+            entry_id="test:reg-wal-1",
+            kind="uri",
+            address="proc://heyasa/pilot/wal-check",
+            owner="heyasa",
+            system="heyasa",
+        )
+    )
+    reg.close()
+    # Force non-empty registry WAL while keeping another connection open so SQLite retains -wal on disk
+    reg_db = tmp_path / "registry.sqlite3"
+    reader = sqlite3.connect(str(reg_db))
+    try:
+        reader.execute("SELECT COUNT(*) FROM registry_entries").fetchone()
+        conn = sqlite3.connect(str(reg_db))
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute(
+            "UPDATE registry_entries SET description = ? WHERE entry_id = ?",
+            ("updated wal frame", "test:reg-wal-1"),
+        )
+        conn.commit()
+        conn.close()
+        assert (tmp_path / "registry.sqlite3-wal").stat().st_size > 0
+
+        report = compact_state_dir(tmp_path, max_events=10, vacuum=True)
+        assert report.events_after == 1
+        assert (tmp_path / "registry.sqlite3-wal").stat().st_size == 0
+    finally:
+        reader.close()

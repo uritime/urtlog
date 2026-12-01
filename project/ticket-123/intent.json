@@ -1,0 +1,28 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-123",
+  "summary": "Fix UriBus plan-to-log ordering, pre-lock RBAC rejection, and registry WAL checkpoint",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P1",
+    "origin": "regression"
+  },
+  "allowedPaths": [
+    "project/ticket-123/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/retention.py",
+    "src/urtlog/server.py",
+    "src/urtlog/uribus_pilot.py",
+    "tests/test_retention.py",
+    "tests/test_uribus_pilot.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

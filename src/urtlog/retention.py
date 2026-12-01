@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
+import sqlite3
 from typing import TYPE_CHECKING, Any, Iterable
 
 from . import chain, event_journal
@@ -88,6 +89,22 @@ def _file_size(path: Path) -> int:
         return path.stat().st_size if path.exists() else 0
     except OSError:
         return 0
+
+
+def _checkpoint_sibling_sqlite(db_path: Path) -> bool:
+    """Truncate uncheckpointed WAL frames on sibling SQLite stores (e.g., registry.sqlite3)."""
+    if not db_path.is_file() or _file_size(Path(f"{db_path}-wal")) <= 0:
+        return False
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return True
+    except sqlite3.Error:
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _sqlite_total_size(db_path: Path) -> int:
@@ -197,6 +214,8 @@ def compact_store(
         store.conn.execute("VACUUM")
         store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         vacuumed = True
+    if policy.vacuum:
+        _checkpoint_sibling_sqlite(store.state_dir / "registry.sqlite3")
 
     return RetentionReport(
         schema="uritime.urtlog.retention-report/v1",

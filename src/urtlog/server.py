@@ -769,6 +769,7 @@ def build_rest_server(
                                 facade.registry,
                                 ctx,
                                 catalog=facade.catalog,
+                                uribus=facade.uribus,
                                 allowed_effects=facade.allowed_effects,
                                 limit=int(q.get("limit", 256)),
                             ),

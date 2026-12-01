@@ -205,7 +205,13 @@ def export_resource_access_catalog(
             invocable=expires is None or expires > now, detail=[DETAIL_REF], revision_basis=row,
         ))
 
-    rows = registry.search(ctx, limit=max(1, min(500, limit)))
+    search_limit = max(1, min(500, limit))
+    rows: list[dict[str, Any]] = []
+    for entry_kind in ("url", "urn", "uri"):
+        remaining = search_limit - len(rows)
+        if remaining <= 0:
+            break
+        rows.extend(registry.search(ctx, kind=entry_kind, limit=remaining))
     updated = {
         r["address"]: int(r["updated_at_us"])
         for r in registry.conn.execute("SELECT address, updated_at_us FROM registry_entries").fetchall()

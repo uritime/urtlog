@@ -3,10 +3,14 @@ from __future__ import annotations
 
 from pathlib import Path
 import sqlite3
+import threading
 import pytest
 
+from urtlog import PolyglotUriCatalog, UrnVault
 from urtlog.dsl import OperationUri, UrtEventRecord, UrtTime
 from urtlog.registry import RegistryEntry, UnifiedRegistry
+from urtlog.security import AccessContext
+from urtlog.server import UrtServiceFacade, build_rest_server
 from urtlog.store import (
     _DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
     UrtLogStore,
@@ -107,3 +111,111 @@ def test_periodic_passive_checkpoint_triggers_and_respects_disable(
         frozen_reg = reg._last_wal_checkpoint_monotonic
         reg.upsert(_entry(2))
         assert reg._last_wal_checkpoint_monotonic == frozen_reg
+
+
+def test_rest_server_offloads_wal_checkpoint_and_stops_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkpoint_event = threading.Event()
+    calls: list[str] = []
+    real_connect = sqlite3.connect
+
+    class _TrackingConn:
+        def __init__(self, inner: sqlite3.Connection, target: str) -> None:
+            self._inner = inner
+            self._target = target
+
+        def execute(self, sql: str, *args, **kwargs):
+            if "wal_checkpoint(PASSIVE)" in sql:
+                calls.append(self._target)
+                if len(calls) >= 2:
+                    checkpoint_event.set()
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def close(self) -> None:
+            self._inner.close()
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    import urtlog.server as server_mod
+
+    def _patched_connect(db_arg, *args, **kwargs):
+        conn = real_connect(db_arg, *args, **kwargs)
+        s = str(db_arg)
+        if not s.startswith("file:") and s.endswith(("urilog.sqlite3", "registry.sqlite3")):
+            return _TrackingConn(conn, Path(s).name)
+        return conn
+
+    monkeypatch.setenv("URTLOG_WAL_CHECKPOINT_INTERVAL_S", "0.02")
+    with UrtLogStore(tmp_path / "store") as store, UnifiedRegistry(tmp_path / "reg") as reg:
+        facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg, catalog=PolyglotUriCatalog())
+        monkeypatch.setattr(server_mod.sqlite3, "connect", _patched_connect)
+        server = build_rest_server(facade, host="127.0.0.1", port=0)
+        try:
+            assert store.inline_wal_checkpoint is False
+            assert reg.inline_wal_checkpoint is False
+            assert checkpoint_event.wait(timeout=2.0)
+            assert "urilog.sqlite3" in calls
+            assert "registry.sqlite3" in calls
+        finally:
+            server.server_close()
+
+        assert not any(t.name == "urtlog-wal-checkpoint" and t.is_alive() for t in threading.enumerate())
+
+
+def test_query_without_joins_and_settled_plan_statuses_multi_batch(tmp_path: Path) -> None:
+    ctx = AccessContext(principal="tester", roles=frozenset({"operator", "admin"}), groups=frozenset({"ops"}))
+    with UrtLogStore(tmp_path) as store:
+        plan_ids: list[str] = []
+        records: list[UrtEventRecord] = []
+        for idx in range(420):
+            pid = f"plan-{idx:04d}"
+            plan_ids.append(pid)
+            records.append(
+                UrtEventRecord(
+                    event_id=pid,
+                    kind="intent",
+                    source="uribus",
+                    urt=UrtTime(at_us=1_796_100_000_000_000 + idx * 10),
+                    uri=OperationUri.parse("proc://uribus/system/ping"),
+                    status="planned",
+                    summary=f"plan {idx}",
+                )
+            )
+            if idx % 2 == 0:
+                records.append(
+                    UrtEventRecord(
+                        event_id=f"log-{idx:04d}-a",
+                        kind="log",
+                        source="uribus",
+                        urt=UrtTime(at_us=1_796_100_000_000_000 + idx * 10 + 1),
+                        uri=OperationUri.parse("proc://uribus/system/ping"),
+                        status="failed",
+                        causation_id=pid,
+                        summary=f"log fail {idx}",
+                    )
+                )
+                records.append(
+                    UrtEventRecord(
+                        event_id=f"log-{idx:04d}-b",
+                        kind="log",
+                        source="uribus",
+                        urt=UrtTime(at_us=1_796_100_000_000_000 + idx * 10 + 2),
+                        uri=OperationUri.parse("proc://uribus/system/ping"),
+                        status="succeeded",
+                        causation_id=pid,
+                        summary=f"log ok {idx}",
+                    )
+                )
+        store.append_many(records)
+
+        queried = store.query(ctx, kind="intent", source="uribus", limit=500, order_asc=False)
+        assert len(queried) == 420
+        assert queried[0]["event_id"] == "plan-0419"
+
+        settled = store.settled_plan_statuses(plan_ids)
+        assert len(settled) == 210
+        assert settled["plan-0000"] == "succeeded"
+        assert settled["plan-0418"] == "succeeded"
+        assert "plan-0419" not in settled

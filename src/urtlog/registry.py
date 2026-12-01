@@ -155,6 +155,7 @@ class UnifiedRegistry:
         )
         self._wal_checkpoint_lock = threading.Lock()
         self._last_wal_checkpoint_monotonic = time.monotonic()
+        self.inline_wal_checkpoint: bool = True
 
     def close(self) -> None:
         self.conn.close()
@@ -170,6 +171,8 @@ class UnifiedRegistry:
         return (int(row[0]), int(row[1]), int(row[2]))
 
     def _maybe_passive_wal_checkpoint(self) -> None:
+        if not getattr(self, "inline_wal_checkpoint", True):
+            return
         interval = _wal_checkpoint_interval_seconds()
         if interval <= 0:
             return

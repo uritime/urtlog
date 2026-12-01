@@ -348,6 +348,7 @@ class UrtLogStore:
             )
             self._wal_checkpoint_lock = threading.Lock()
             self._last_wal_checkpoint_monotonic = time.monotonic()
+            self.inline_wal_checkpoint: bool = True
             if recover_journal and event_journal.needs_recovery(self.conn):
                 self._recover_event_journal()
             if chain.needs_backfill(self.conn):
@@ -397,6 +398,8 @@ class UrtLogStore:
         return (int(row[0]), int(row[1]), int(row[2]))
 
     def _maybe_passive_wal_checkpoint(self, conn: sqlite3.Connection) -> None:
+        if not getattr(self, "inline_wal_checkpoint", True):
+            return
         interval = _wal_checkpoint_interval_seconds()
         if interval <= 0:
             return
@@ -745,7 +748,8 @@ class UrtLogStore:
             params.append(f'"{term}"' if re.fullmatch(r"\w+(?:-\w+)+", term) else text_query)
 
         order_dir = "ASC" if order_asc else "DESC"
-        sql = "SELECT DISTINCT e.record_json, e.at_us, e.seq FROM events e " + " ".join(joins)
+        select_prefix = "SELECT DISTINCT" if joins else "SELECT"
+        sql = f"{select_prefix} e.record_json, e.at_us, e.seq FROM events e " + " ".join(joins)
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += f" ORDER BY e.at_us {order_dir}, e.seq {order_dir} LIMIT ?"

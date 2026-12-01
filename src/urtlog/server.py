@@ -36,6 +36,7 @@ from .evaluation import (
 )
 from .executor import UrtExecutor
 from .registry import UnifiedRegistry
+from .resource_access import export_resource_access_catalog
 from .security import AccessContext, UrnVault
 from .service_permissions import ServicePermissionEngine
 from .store import UrtLogStore
@@ -71,6 +72,28 @@ def package_version() -> str:
 
 def _now_us() -> int:
     return int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+
+
+class _SingleApprovedUriCatalog:
+    """Delegate catalog that unlocks mutating effects only for the single granted URI."""
+
+    def __init__(self, inner: Any, *, approved_uri: str, base_effects: frozenset[str]) -> None:
+        self._inner = inner
+        self._approved_uri = approved_uri
+        self._base_effects = base_effects
+
+    def resolve(self, uri: str, strict: bool = False) -> Any:
+        cap = self._inner.resolve(uri, strict=strict)
+        if cap is None:
+            return None
+        if uri == self._approved_uri:
+            return cap
+        if any(str(eff).strip().lower() not in self._base_effects for eff in getattr(cap, "effects", ())):
+            return replace(cap, effects=("__unapproved_mutating__",))
+        return cap
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 class UrtServiceFacade:
@@ -248,21 +271,30 @@ class UrtServiceFacade:
         if expected_urn and expected_urn != enforcer.registry_urn.lower():
             raise PermissionError("registry_urn does not match compiled task registry")
         auth_result = enforcer.authorize_call(operation_ref, arguments or {})
-        bound_receipt = self._task_receipts.get(cache_key)
+        bound_receipt = (
+            params.get("approval_receipt")
+            or params.get("receipt")
+            or params.get("grant")
+            or self._task_receipts.get(cache_key)
+        )
         op_effect = str(auth_result.get("effect") or "").strip().lower()
-        if self.receipt_verifier is not None and bound_receipt and op_effect in {
+        requires_receipt = op_effect in {
             "mutating",
             "write",
             "exec",
             "actuate",
             "deploy",
-        }:
-            res = self.receipt_verifier.verify_and_consume_for_request(
+        } or bool(auth_result.get("requires_approval"))
+        if self.receipt_verifier is not None and requires_receipt:
+            if not bound_receipt:
+                raise PermissionError("approval_receipt_required: signed approval receipt is required")
+            res = self.receipt_verifier.verify_for_request(
                 bound_receipt,
                 principal=ctx.principal,
                 uri=str(auth_result.get("uri") or operation_ref),
                 effect=op_effect,
                 payload=arguments or {},
+                consume=bool(params.get("consume", True)),
             )
             if not res.valid:
                 raise PermissionError(f"{res.reason_code}: {res.reason}")
@@ -300,6 +332,15 @@ class UrtServiceFacade:
         return {**record, "evicted_registries": evicted}
 
     def registry_search(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+        fmt = str(params.get("format") or "").strip().lower()
+        if fmt in {"resource-access", "resource_access", "wellmanifest.resource-access-catalog/v1"}:
+            return export_resource_access_catalog(
+                self.registry,
+                ctx,
+                catalog=self.catalog,
+                allowed_effects=self.allowed_effects,
+                limit=int(params.get("limit", 256)),
+            )
         items = self.registry.search(
             ctx,
             kind=params.get("kind"),
@@ -329,9 +370,102 @@ class UrtServiceFacade:
             "pending_steps": len(dag["steps"]),
         }
 
+    def _find_registered_plan_receipt(
+        self,
+        *,
+        principal: str,
+        target_uri: str,
+        plan_hash: str,
+        tenant: str,
+    ) -> Any:
+        if self.receipt_verifier is None:
+            return None
+        matches: list[Any] = []
+        with self.receipt_verifier._lock:
+            candidates = list(self.receipt_verifier._receipts.values())
+        for rcpt in candidates:
+            if plan_hash and (rcpt.plan_hash or "").lower() != plan_hash.lower():
+                continue
+            if rcpt.principal and rcpt.principal != principal:
+                continue
+            if rcpt.tenant and rcpt.tenant != tenant:
+                continue
+            if target_uri:
+                res = self.receipt_verifier.verify_for_request(
+                    rcpt,
+                    principal=principal,
+                    uri=target_uri,
+                    effect="mutating",
+                    tenant=tenant,
+                    plan_hash=plan_hash or None,
+                    consume=False,
+                )
+                if not res.valid:
+                    continue
+            matches.append(rcpt)
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise PermissionError("ambiguous_approval_receipt: multiple registered receipts match execution target")
+        return None
+
     def task_execute(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
         now_us = parse_utc_us(params["now"]) if params.get("now") else _now_us()
-        executor = UrtExecutor(self.store, self.vault, self.catalog, allowed_effects=self.allowed_effects)
+        plan_event_id = str(params.get("plan_event_id") or "").strip()
+        plan_hash = str(params.get("plan_hash") or "").strip()
+        target_uri = str(params.get("uri") or "").strip()
+        if plan_event_id and not target_uri:
+            planned_rec = self.store.get_record(plan_event_id)
+            if planned_rec is not None:
+                target_uri = planned_rec.uri.raw
+
+        eff_principal = str(params.get("principal") or ctx.principal).strip() or ctx.principal
+        tenant = str(params.get("tenant") or "default").strip() or "default"
+        raw_receipt = params.get("approval_receipt") or params.get("receipt") or params.get("grant")
+        effective_effects = set(self.allowed_effects)
+        effective_catalog: Any = self.catalog
+
+        if raw_receipt is not None or plan_hash:
+            if self.receipt_verifier is None:
+                raise PermissionError("approval_receipt_verifier_unavailable: cannot verify TellMesh execution grant")
+            if not target_uri:
+                raise PermissionError("approval_receipt_uri_required: uri or plan_event_id is required for granted execution")
+            candidate = raw_receipt
+            if candidate is None and plan_hash:
+                candidate = self._find_registered_plan_receipt(
+                    principal=eff_principal,
+                    target_uri=target_uri,
+                    plan_hash=plan_hash,
+                    tenant=tenant,
+                )
+            ver = self.receipt_verifier.verify_and_consume_for_request(
+                candidate,
+                principal=eff_principal,
+                uri=target_uri,
+                effect="mutating",
+                tenant=tenant,
+                plan_hash=plan_hash or None,
+            )
+            if not ver.valid or ver.receipt is None:
+                raise PermissionError(f"{ver.reason_code}: {ver.reason}")
+            for eff in ver.receipt.effects:
+                low = str(eff).strip().lower()
+                if low:
+                    effective_effects.add(low)
+                    if low in {"write", "exec", "actuate", "deploy", "mutating"}:
+                        effective_effects.add("mutating")
+            effective_catalog = _SingleApprovedUriCatalog(
+                self.catalog,
+                approved_uri=target_uri,
+                base_effects=self.allowed_effects,
+            )
+
+        executor = UrtExecutor(
+            self.store,
+            self.vault,
+            effective_catalog,
+            allowed_effects=frozenset(effective_effects),
+        )
         return executor.run_due(ctx, now_us=now_us, repository=params.get("repository"), max_steps=int(params.get("max_steps", 20)))
 
     def task_status(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
@@ -593,6 +727,17 @@ def build_rest_server(
                         return self._send(200, facade.poa_registry(ctx, limit=int(q.get("limit", 64))))
                     if parsed.path == "/v1/mcp/registry":
                         return self._send(200, facade.registry.export_wellmanifest_mcp_registry(ctx, limit=int(q.get("limit", 64))))
+                    if parsed.path == "/v1/resource-access/catalog":
+                        return self._send(
+                            200,
+                            export_resource_access_catalog(
+                                facade.registry,
+                                ctx,
+                                catalog=facade.catalog,
+                                allowed_effects=facade.allowed_effects,
+                                limit=int(q.get("limit", 256)),
+                            ),
+                        )
                     if parsed.path == "/v1/registry":
                         return self._send(200, facade.registry_search(ctx, q))
                     if parsed.path == "/v1/events":

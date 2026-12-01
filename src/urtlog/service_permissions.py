@@ -20,7 +20,7 @@ VALID_PLACEMENTS = frozenset({"local", "lan", "mesh", "cloud"})
 VALID_PLACEMENT_MODES = frozenset({"any", "local-only"})
 VALID_APPROVAL_MODES = frozenset({"optional", "required", "never"})
 DEFAULT_DEVICE_SCHEMES = frozenset(
-    {"device", "stepper", "kvm", "rdp", "him", "cam", "gpio", "serial", "usb", "tellmesh"}
+    {"device", "dev", "lan", "audio", "gpu", "ipp", "stepper", "kvm", "rdp", "him", "cam", "gpio", "serial", "usb", "tellmesh"}
 )
 DEFAULT_CODE_SERVICE_SCHEMES = frozenset({"code", "pack", "sandbox", "worker", "fn"})
 
@@ -54,10 +54,10 @@ def _parse_uri_parts(uri: str) -> tuple[str, str]:
 
 def infer_subject_kind(uri: str) -> str:
     """Classify an operation URI by scheme into `device`, `code_service`, or `service`."""
-    scheme, _ = _parse_uri_parts(uri)
-    if scheme in DEFAULT_DEVICE_SCHEMES:
+    scheme, op_path = _parse_uri_parts(uri)
+    if scheme in DEFAULT_DEVICE_SCHEMES or op_path.startswith("op/proc/device/"):
         return "device"
-    if scheme in DEFAULT_CODE_SERVICE_SCHEMES:
+    if scheme in DEFAULT_CODE_SERVICE_SCHEMES or op_path.startswith("op/proc/code/"):
         return "code_service"
     return "service"
 

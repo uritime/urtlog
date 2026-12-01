@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .dsl import parse_dsl_line
 from .security import AccessContext
 
 URIBUS_AUTONOMY_PROFILE_ID = "wellmanifest.logs/uribus-autonomy-profile/v1"
@@ -165,14 +166,36 @@ def _domain_invoke(facade: Any, ctx: AccessContext, domain: str, args: dict[str,
         auth_params["registry_urn"] = args["registry_urn"]
     if "arguments" in args:
         auth_params["arguments"] = args["arguments"]
+    for key in ("approval_receipt", "receipt", "grant"):
+        if key in args:
+            auth_params[key] = args[key]
+    if bool(args.get("execute", False)) and any(k in args for k in ("approval_receipt", "receipt", "grant")):
+        auth_params["consume"] = False
     authorization = facade.authorize_task_call(ctx, auth_params)
     planned = None
     executed = None
     dsl = str(args.get("dsl") or "").strip()
     if dsl:
+        parsed_rec = parse_dsl_line(
+            dsl,
+            source="mcp",
+            actor=ctx.principal,
+            owner_principal=ctx.principal,
+            commissioned_by=ctx.principal,
+        )
+        if parsed_rec.uri.raw != operation_ref:
+            raise PermissionError(
+                f"dsl URI '{parsed_rec.uri.raw}' does not match authorized operation_ref '{operation_ref}'"
+            )
         planned = facade.task_plan(ctx, {"dsl": dsl})
         if bool(args.get("execute", False)):
-            exec_params = {k: args[k] for k in ("now", "repository", "max_steps") if k in args}
+            exec_params = {
+                k: args[k]
+                for k in ("now", "repository", "max_steps", "plan_hash", "approval_receipt", "receipt", "grant")
+                if k in args
+            }
+            exec_params["plan_event_id"] = planned["event_id"]
+            exec_params["uri"] = operation_ref
             executed = facade.task_execute(ctx, exec_params)
     return {
         "schema": "uritime.uribus.domain-invoke/v1",

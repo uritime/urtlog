@@ -66,6 +66,7 @@ The native allocator maintains this ticket index.
 | **ticket-061** | [`README.md`](./ticket-061/README.md) | - | - | - | - | - |
 | **ticket-062** | [`README.md`](./ticket-062/README.md) | - | - | - | - | - |
 | **ticket-063** | [`README.md`](./ticket-063/README.md) | - | - | - | - | - |
+| **ticket-064** | [`README.md`](./ticket-064/README.md) | - | - | - | - | - |
 | **ticket-065** | [`README.md`](./ticket-065/README.md) | - | - | - | - | - |
 | **ticket-066** | [`README.md`](./ticket-066/README.md) | - | - | - | - | - |
 | **ticket-067** | [`README.md`](./ticket-067/README.md) | - | - |  [`ai-codex.md`](./ticket-067/ai-codex.md) | - | - |
@@ -109,5 +110,9 @@ The native allocator maintains this ticket index.
 | **ticket-105** | [`README.md`](./ticket-105/README.md) | - | - | - | - | - |
 | **ticket-106** | [`README.md`](./ticket-106/README.md) | - | - | - | - | - |
 | **ticket-107** | [`README.md`](./ticket-107/README.md) | - | - | - | - | - |
+| **ticket-108** | [`README.md`](./ticket-108/README.md) | - | - | - | - | - |
 | **ticket-109** | [`README.md`](./ticket-109/README.md) | - | - | - | - | - |
+| **ticket-110** | [`README.md`](./ticket-110/README.md) | - | - | - | - | - |
+| **ticket-111** | [`README.md`](./ticket-111/README.md) | - | - | - | - | - |
+| **ticket-112** | [`README.md`](./ticket-112/README.md) | - | - | - | - | - |
 <!-- AUTO:TICKET_INDEX:END -->

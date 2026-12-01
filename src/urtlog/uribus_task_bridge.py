@@ -7,6 +7,7 @@ from typing import Any, Iterator
 
 from .security import AccessContext
 from .service_permissions import register_service_permission_handler
+from .uribus_domain_routes import register_domain_uribus_handlers
 
 _ACTIVE_URIBUS_CALLER: ContextVar[AccessContext | None] = ContextVar("urtlog_uribus_caller", default=None)
 
@@ -47,6 +48,25 @@ def _resolve_caller_ctx(env: Any) -> AccessContext:
     return AccessContext(principal=actor, roles=frozenset(), groups=frozenset(), max_sensitivity="internal")
 
 
+def _dispatch_uribus_decide_d1(facade: Any, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+    """Dispatch `proc://uribus/decision/d1` for either goal ranking or bounded choice payloads."""
+    if "questions" in params and not str(params.get("goal") or "").strip():
+        from .decision import UrtDecisionAdvisor
+
+        advisor = UrtDecisionAdvisor(
+            facade.store,
+            facade.registry,
+            catalog=facade.catalog,
+            allowed_effects=facade.advisory_effects,
+            include_mutating_proposals=facade.include_mutating_proposals,
+            model=str(params.get("model") or facade.decision_model),
+            transport=str(params.get("transport") or facade.decision_transport),
+            base_url=params.get("base_url") or facade.decision_url,
+        )
+        return advisor.decide_choice_questions(ctx, params)
+    return facade.decide_d1(ctx, params)
+
+
 def register_facade_uribus_handlers(facade: Any) -> None:
     """Expose unified service/device/app/code operations on UriBus with PLAN->LOG auditing."""
     bus = facade.uribus
@@ -70,10 +90,11 @@ def register_facade_uribus_handlers(facade: Any) -> None:
         ("proc://uribus/task/plan", read_roles, lambda a, e: facade.task_plan(_resolve_caller_ctx(e), dict(a))),
         ("proc://uribus/task/execute", ops_roles, lambda a, e: facade.task_execute(_resolve_caller_ctx(e), dict(a))),
         ("proc://uribus/task/status", read_roles, lambda a, e: facade.task_status(_resolve_caller_ctx(e), dict(a))),
-        ("proc://uribus/decision/d1", read_roles, lambda a, e: facade.decide_d1(_resolve_caller_ctx(e), dict(a))),
+        ("proc://uribus/decision/d1", read_roles, lambda a, e: _dispatch_uribus_decide_d1(facade, _resolve_caller_ctx(e), dict(a))),
         ("proc://uribus/eval/record", ("ops", "admin", "system", "node"), lambda a, e: facade.eval_record(_resolve_caller_ctx(e), dict(a))),
         ("proc://uribus/eval/circuit-breaker", discover_roles, lambda a, e: facade.eval_circuit_breaker(_resolve_caller_ctx(e), dict(a))),
         ("proc://uribus/eval/scorecard", read_roles, lambda a, e: facade.eval_scorecard(_resolve_caller_ctx(e), dict(a))),
     )
     for uri, roles, handler in specs:
         bus.register_handler(uri, handler, allowed_roles=roles, sensitivity="internal", store_result_in_vault=False)
+    register_domain_uribus_handlers(facade, _resolve_caller_ctx)

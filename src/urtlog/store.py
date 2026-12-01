@@ -76,6 +76,8 @@ CREATE INDEX IF NOT EXISTS idx_events_kind_status ON events(kind, status, at_us)
 CREATE INDEX IF NOT EXISTS idx_events_source_repo ON events(source, repository, at_us);
 CREATE INDEX IF NOT EXISTS idx_events_uri_parts ON events(uri_scheme, uri_service, uri_process, uri_action);
 CREATE INDEX IF NOT EXISTS idx_events_causation ON events(causation_id);
+CREATE INDEX IF NOT EXISTS idx_events_causation_terminal ON events(causation_id, status, event_id)
+    WHERE kind = 'log' AND causation_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id, at_us);
 CREATE INDEX IF NOT EXISTS idx_events_at_us_status ON events(at_us, status, source);
 CREATE INDEX IF NOT EXISTS idx_events_reflex_opened ON events(owner_principal, seq)
@@ -226,6 +228,11 @@ _REQUIRED_EVENT_INDEXES: dict[str, str] = {
     "idx_events_reflex_opened": (
         "CREATE INDEX IF NOT EXISTS idx_events_reflex_opened ON events(owner_principal, seq) "
         "WHERE source = 'reflex-check' AND summary = 'opened'"
+    ),
+    "idx_events_causation_terminal": (
+        "CREATE INDEX IF NOT EXISTS idx_events_causation_terminal "
+        "ON events(causation_id, status, event_id) "
+        "WHERE kind = 'log' AND causation_id IS NOT NULL"
     ),
 }
 
@@ -697,9 +704,11 @@ class UrtLogStore:
             return None
         return _record_from_json(row["record_json"])
 
-    def settled_plan_statuses(self) -> dict[str, str]:
+    def settled_plan_statuses(self, plan_ids: Iterable[str] | None = None) -> dict[str, str]:
         with self._event_connection() as conn:
-            return settlements.latest_statuses(conn)
+            if plan_ids is None:
+                return settlements.latest_statuses(conn)
+            return settlements.latest_statuses_for(conn, plan_ids)
 
     def trace_lineage(self, urn: str, ctx: AccessContext, *, max_depth: int = 8) -> dict[str, Any]:
         producers = self.query(ctx, output_urn=urn, limit=100)
@@ -903,7 +912,7 @@ class UrtLogStore:
         include_settled: bool = False,
     ) -> dict[str, Any]:
         intents = self.query(ctx, kind="intent", status="planned", repository=repository, limit=500)
-        settled = {} if include_settled else self.settled_plan_statuses()
+        settled = {} if include_settled else self.settled_plan_statuses(evt["event_id"] for evt in intents)
         if not include_settled and settled:
             intents = [evt for evt in intents if evt["event_id"] not in settled]
         by_id = {evt["event_id"]: evt for evt in intents}

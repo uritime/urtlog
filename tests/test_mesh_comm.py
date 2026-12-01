@@ -346,3 +346,92 @@ def test_evops_adapters_cli_ingest_and_failure_classification(tmp_path: Path) ->
     assert classify_failure_class("MESH_STALE", "clock +120s") == "auth_or_quota"
     assert classify_failure_class("REVISION_CONFLICT", "split_brain") == "state_corruption"
     assert classify_failure_class("STREAM_OWNER_UNAVAILABLE", "dev-silent") == "transient_infra"
+
+
+def test_evops_sqlite_preserves_scheduled_intent_and_local_geofence_envelope_semantics(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    evops_db = tmp_path / "evops-semantics.sqlite"
+    plan_hash = hashlib.sha256(b"plan-row").hexdigest()
+    geo_hash = hashlib.sha256(b"geo-row").hexdigest()
+    plan_env = {
+        "tenant": "demo",
+        "stream": "plan/daily",
+        "eventUrn": "urn:evops:demo:evt:plan-1",
+        "eventType": "plan.plan.scheduled",
+        "processUri": "proc://evops/cmd/plan/daily.schedule/v1",
+        "occurredAt": "2026-11-29T08:00:00Z",
+        "actor": {"id": "scheduler:central"},
+        "meta": {"node": "central"},
+    }
+    geo_env = {
+        "tenant": "demo",
+        "stream": "gate-1",
+        "eventUrn": "urn:evops:demo:evt:geo-1",
+        "eventType": "arrival.geofence.reported",
+        "processUri": "proc://evops/cmd/arrival/geofence.report/v1",
+        "occurredAt": "2026-11-29T08:01:00Z",
+        "actor": {"id": "device:gate-1"},
+        "meta": {"node": "central"},
+    }
+    with sqlite3.connect(evops_db) as conn:
+        conn.execute(
+            "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, tenant TEXT NOT NULL, "
+            "stream TEXT NOT NULL, version BIGINT NOT NULL, event_urn TEXT NOT NULL UNIQUE, "
+            "event_type TEXT NOT NULL, envelope TEXT NOT NULL, event_hash TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO events (tenant, stream, version, event_urn, event_type, envelope, event_hash) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("demo", "plan/daily", 1, plan_env["eventUrn"], plan_env["eventType"], json.dumps(plan_env), plan_hash),
+        )
+        conn.execute(
+            "INSERT INTO events (tenant, stream, version, event_urn, event_type, envelope, event_hash) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("demo", "gate-1", 1, geo_env["eventUrn"], geo_env["eventType"], json.dumps(geo_env), geo_hash),
+        )
+
+    rows = adapt_evops_sqlite(evops_db)
+    assert len(rows) == 2
+    plan_rec, geo_rec = rows
+    assert plan_rec.kind == "intent"
+    assert plan_rec.status == "planned"
+    assert plan_rec.sensitivity == "restricted"
+    assert plan_rec.metadata["event_type"] == "plan.plan.scheduled"
+    assert plan_rec.inputs[0].urn == "urn:evops:demo:stream:plan-daily"
+    assert plan_rec.inputs[0].role == "stream" and plan_rec.inputs[0].planned is True
+    assert plan_rec.outputs[0].urn == "urn:evops:demo:evt:plan-1"
+    assert plan_rec.outputs[0].role == "event" and plan_rec.outputs[0].planned is True
+    assert plan_rec.outputs[0].digest == normalize_ni_sha256(plan_hash)
+
+    assert geo_rec.kind == "log"
+    assert geo_rec.sensitivity == "restricted"
+    assert urt_bus_subject(geo_rec, tenant="demo").startswith("urtl.demo.")
+
+    live = adapt_evops_records(
+        {
+            "subjectUri": "urt.demo.log.facility.ok",
+            "record": {
+                "kind": "LOG",
+                "uri": "proc://evops/cmd/facility/ping/v1",
+                "occurredAt": "2026-11-29T08:02:00Z",
+                "status": "succeeded",
+                "sensitivity": "public",
+                "eventUrn": "urn:evops:demo:evt:live-1",
+            },
+        }
+    )
+    assert live[0].kind == "log" and live[0].status == "succeeded" and live[0].sensitivity == "public"
+
+    state_dir = tmp_path / "urtlog-sqlite-state"
+    capsys.readouterr()
+    assert cli_main(["--state", str(state_dir), "--principal", "central", "ingest", "--source", "evops", "--file", str(evops_db)]) == 0
+    first_out = json.loads(capsys.readouterr().out)
+    assert first_out == {"source": "evops", "inserted": 2}
+
+    assert cli_main(["--state", str(state_dir), "--principal", "central", "ingest", "--source", "evops", "--file", str(evops_db)]) == 0
+    second_out = json.loads(capsys.readouterr().out)
+    assert second_out == {"source": "evops", "inserted": 0}
+
+    with UrtLogStore(state_dir) as store:
+        chain_info = store.verify_chain()
+        assert chain_info["ok"] is True
+        assert chain_info["links"] == 2

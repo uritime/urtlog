@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -37,6 +38,7 @@ from .registry import UnifiedRegistry
 from .security import AccessContext, UrnVault
 from .service_permissions import ServicePermissionEngine
 from .store import UrtLogStore
+from .tellmesh_decisions import TellMeshDecisionClient, register_tellmesh_decision_handlers
 from .table_view import (
     TableFilter,
     compute_column_widths,
@@ -99,17 +101,18 @@ class UrtServiceFacade:
         self.decision_model = decision_model
         self.decision_transport = decision_transport
         self.decision_url = decision_url
+        eff_verifier = receipt_verifier or ApprovalReceiptRegistry.from_env(store=self.store)
         if permission_engine is None:
             self.permission_engine = ServicePermissionEngine(
                 security_policy=self.store.policy,
                 store=self.store,
-                receipt_verifier=receipt_verifier,
+                receipt_verifier=eff_verifier,
             )
         else:
             self.permission_engine = permission_engine
-            if receipt_verifier is not None and self.permission_engine.receipt_verifier is None:
-                self.permission_engine.receipt_verifier = receipt_verifier
-        self.receipt_verifier = receipt_verifier or self.permission_engine.receipt_verifier
+            if eff_verifier is not None and self.permission_engine.receipt_verifier is None:
+                self.permission_engine.receipt_verifier = eff_verifier
+        self.receipt_verifier = eff_verifier or self.permission_engine.receipt_verifier
         self.uribus = UriBus(store, vault=vault, catalog=self.catalog, node_id="urtlog-rest")
         self.uribus.register_handler(
             "proc://uribus/system/ping",
@@ -119,6 +122,20 @@ class UrtServiceFacade:
         self._task_enforcers: OrderedDict[tuple[str, str], tuple[str, TaskRegistryEnforcer]] = OrderedDict()
         self._task_receipts: dict[tuple[str, str], str] = {}
         self._max_task_enforcers = 64
+        if os.environ.get("URTLOG_TELLMESH_DECISIONS", "").strip() == "1" or bool(
+            os.environ.get("TELLMESH_DECISION_TOKEN", "").strip()
+        ):
+            def _evict_on_revoke(_rid: str) -> None:
+                self._task_enforcers.clear()
+                self._task_receipts.clear()
+
+            register_tellmesh_decision_handlers(
+                self.uribus,
+                self.permission_engine,
+                TellMeshDecisionClient(),
+                receipt_verifier=self.receipt_verifier,
+                on_revoke=_evict_on_revoke,
+            )
 
     def uribus_status(self, ctx: AccessContext) -> dict[str, Any]:
         return {**self.uribus.status(), "principal": ctx.principal}

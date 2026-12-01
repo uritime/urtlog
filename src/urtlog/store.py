@@ -77,6 +77,8 @@ CREATE INDEX IF NOT EXISTS idx_events_custody_time ON events(commissioned_by, at
 CREATE INDEX IF NOT EXISTS idx_events_kind_status ON events(kind, status, at_us);
 CREATE INDEX IF NOT EXISTS idx_events_source_repo ON events(source, repository, at_us);
 CREATE INDEX IF NOT EXISTS idx_events_source_kind_time ON events(source, kind, at_us, seq);
+CREATE INDEX IF NOT EXISTS idx_events_service_kind_time ON events(uri_service, kind, at_us, seq);
+CREATE INDEX IF NOT EXISTS idx_events_kind_time ON events(kind, at_us, seq);
 CREATE INDEX IF NOT EXISTS idx_events_uri_parts ON events(uri_scheme, uri_service, uri_process, uri_action);
 CREATE INDEX IF NOT EXISTS idx_events_causation ON events(causation_id);
 CREATE INDEX IF NOT EXISTS idx_events_causation_terminal ON events(causation_id, status, event_id)
@@ -240,6 +242,14 @@ _REQUIRED_EVENT_INDEXES: dict[str, str] = {
     "idx_events_source_kind_time": (
         "CREATE INDEX IF NOT EXISTS idx_events_source_kind_time "
         "ON events(source, kind, at_us, seq)"
+    ),
+    "idx_events_service_kind_time": (
+        "CREATE INDEX IF NOT EXISTS idx_events_service_kind_time "
+        "ON events(uri_service, kind, at_us, seq)"
+    ),
+    "idx_events_kind_time": (
+        "CREATE INDEX IF NOT EXISTS idx_events_kind_time "
+        "ON events(kind, at_us, seq)"
     ),
 }
 

@@ -345,7 +345,13 @@ class UrtServiceFacade:
         dag = self.store.plan_dag(ctx, repository=params.get("repository"))
         return {"dag_ok": dag["ok"], "pending_steps": dag["steps"][:20]}
 
-    def decide_d1(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+    def decide_d1(
+        self,
+        ctx: AccessContext,
+        params: dict[str, Any],
+        *,
+        store_lock: threading.RLock | None = None,
+    ) -> dict[str, Any]:
         goal = str(params.get("goal") or "").strip()
         if not goal:
             raise ValueError("goal is required")
@@ -366,6 +372,7 @@ class UrtServiceFacade:
             repository=params.get("repository"),
             op_prefix=params.get("op_prefix"),
             timeout_seconds=float(params.get("timeout_seconds", 30.0)),
+            store_lock=store_lock,
         )
 
     def eval_record(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
@@ -494,6 +501,13 @@ class UrtServiceFacade:
         }
 
 
+class _LoopbackHTTPServer(ThreadingHTTPServer):
+    """Bound multithreaded loopback HTTP server with daemon worker threads."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def build_rest_server(
     facade: UrtServiceFacade,
     *,
@@ -509,6 +523,8 @@ def build_rest_server(
     req_lock = threading.RLock()
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 15.0
+
         def _ctx(self) -> AccessContext:
             principal = (self.headers.get("X-Urtlog-Principal") or fallback_ctx.principal).strip()
             roles = frozenset(r.strip() for r in (self.headers.get("X-Urtlog-Roles") or "").split(",") if r.strip()) or fallback_ctx.roles
@@ -541,10 +557,12 @@ def build_rest_server(
             parsed = urlsplit(self.path)
             q = {k: v[-1] for k, v in parse_qs(parsed.query).items() if v}
             try:
+                if parsed.path == "/health":
+                    return self._send(200, {"status": "ok", "schema": "uritime.urtlog.rest/v1"})
                 ctx = self._ctx()
+                if parsed.path == "/v1/uribus/status":
+                    return self._send(200, facade.uribus_status(ctx))
                 with req_lock:
-                    if parsed.path == "/health":
-                        return self._send(200, {"status": "ok", "schema": "uritime.urtlog.rest/v1"})
                     if parsed.path == "/v1/poa/registry":
                         return self._send(200, facade.poa_registry(ctx, limit=int(q.get("limit", 64))))
                     if parsed.path == "/v1/mcp/registry":
@@ -597,8 +615,6 @@ def build_rest_server(
                         return self._send(200, facade.eval_circuit_breaker(ctx, q))
                     if parsed.path == "/v1/evaluation/scorecard":
                         return self._send(200, facade.eval_scorecard(ctx, q))
-                    if parsed.path == "/v1/uribus/status":
-                        return self._send(200, facade.uribus_status(ctx))
                     return self._send(404, {"error": "not_found", "path": parsed.path})
             except (BrokenPipeError, ConnectionResetError):
                 return
@@ -612,6 +628,8 @@ def build_rest_server(
             try:
                 ctx = self._ctx()
                 body = self._read_json()
+                if parsed.path == "/v1/decide":
+                    return self._send(200, facade.decide_d1(ctx, body, store_lock=req_lock))
                 with req_lock:
                     if parsed.path == "/v1/events/dsl":
                         rec = parse_dsl_line(str(body.get("dsl") or ""), actor=ctx.principal, owner_principal=ctx.principal)
@@ -619,8 +637,6 @@ def build_rest_server(
                         return self._send(200, {"inserted": inserted, "event_id": rec.event_id, "dsl": rec.to_dsl()})
                     if parsed.path == "/v1/plans/run-due":
                         return self._send(200, facade.task_execute(ctx, body))
-                    if parsed.path == "/v1/decide":
-                        return self._send(200, facade.decide_d1(ctx, body))
                     if parsed.path == "/v1/evaluation/record":
                         return self._send(200, facade.eval_record(ctx, body))
                     if parsed.path == "/v1/uribus/call":
@@ -664,7 +680,7 @@ def build_rest_server(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return _LoopbackHTTPServer((host, port), Handler)
 
 
 MCP_TOOLS: list[dict[str, Any]] = [

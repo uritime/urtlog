@@ -228,3 +228,22 @@ def test_rest_resource_access_catalog_exports_declared_uribus_handlers(tmp_path:
     assert by_address["proc://uribus/system/ping"]["invocable"] is True
     assert by_address["proc://uribus/system/ping"]["provenance"]["mode"] == "declared"
     assert by_address["proc://uribus/device/discover"]["invocable"] is True
+
+
+def test_declared_uribus_handlers_are_not_starved_by_registry_limit(tmp_path: Path) -> None:
+    from contextlib import closing
+    from urtlog import UrtLogStore, UrnVault
+    from urtlog.server import UrtServiceFacade
+
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        for idx in range(30):
+            urn = f"urn:demo:dataset:item-{idx:02d}"
+            reg.upsert(RegistryEntry(urn, "urn", urn, effects=("read",), available=True))
+        facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg)
+        doc = export_resource_access_catalog(reg, OPERATOR, uribus=facade.uribus, limit=25)
+    _assert_conforming_shape(doc)
+    by_address = {item["address"]: item for item in doc["resources"]}
+    assert by_address["proc://uribus/system/ping"]["invocable"] is True
+    assert by_address["proc://uribus/system/ping"]["provenance"]["mode"] == "declared"
+    assert by_address["proc://uribus/decision/d1"]["invocable"] is True
+    assert by_address["proc://uribus/device/discover"]["invocable"] is True

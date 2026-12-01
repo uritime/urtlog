@@ -9,6 +9,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import threading
 from typing import Any, TextIO
@@ -521,6 +522,31 @@ def build_rest_server(
         raise ValueError(f"UrtRestServer binds loopback only (refused host={host})")
     fallback_ctx = default_ctx or AccessContext(principal="heyasa", roles=frozenset({"assistant"}), groups=frozenset({"ops"}))
     req_lock = threading.RLock()
+    replay_lock = threading.Lock()
+    try:
+        replay_conn: sqlite3.Connection | None = sqlite3.connect(
+            f"file:{facade.store.db_path}?mode=ro", uri=True, timeout=5.0, check_same_thread=False
+        )
+        replay_conn.row_factory = sqlite3.Row
+    except sqlite3.Error:
+        replay_conn = None
+
+    def _try_fast_uribus_replay(ctx: AccessContext, body: dict[str, Any]) -> dict[str, Any] | None:
+        if replay_conn is None or body.get("plan_only") or body.get("planOnly"):
+            return None
+        uri = str(body.get("uri") or "").strip()
+        args = body.get("arguments")
+        idem_key = body.get("idempotency_key") or body.get("idempotencyKey")
+        if not uri or not idem_key or (args is not None and not isinstance(args, dict)):
+            return None
+        try:
+            with replay_lock:
+                return facade.uribus.try_fast_replay(
+                    uri, args or {}, actor=ctx.principal, tenant=body.get("tenant"),
+                    idempotency_key=idem_key, conn=replay_conn,
+                )
+        except sqlite3.Error:
+            return None
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 15.0
@@ -630,6 +656,9 @@ def build_rest_server(
                 body = self._read_json()
                 if parsed.path == "/v1/decide":
                     return self._send(200, facade.decide_d1(ctx, body, store_lock=req_lock))
+                if parsed.path == "/v1/uribus/call":
+                    if (fast := _try_fast_uribus_replay(ctx, body)) is not None:
+                        return self._send(200, fast)
                 with req_lock:
                     if parsed.path == "/v1/events/dsl":
                         rec = parse_dsl_line(str(body.get("dsl") or ""), actor=ctx.principal, owner_principal=ctx.principal)
@@ -680,7 +709,15 @@ def build_rest_server(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-    return _LoopbackHTTPServer((host, port), Handler)
+    class _ClosingLoopbackHTTPServer(_LoopbackHTTPServer):
+        def server_close(self) -> None:
+            try:
+                if replay_conn is not None:
+                    replay_conn.close()
+            finally:
+                super().server_close()
+
+    return _ClosingLoopbackHTTPServer((host, port), Handler)
 
 
 MCP_TOOLS: list[dict[str, Any]] = [

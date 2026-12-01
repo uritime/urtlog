@@ -80,6 +80,12 @@ class _TailConflict(ValueError):
     pass
 
 
+def _append_fsync_enabled() -> bool:
+    """Return whether JSONL append transactions call os.fsync() after flush."""
+    val = os.environ.get("URTLOG_JSONL_FSYNC", "1").strip().lower()
+    return val not in {"0", "false", "no", "off"}
+
+
 def _finish_append(path: Path, offset: int, line: bytes) -> None:
     if _size(path) < offset:
         raise ValueError("Event journal is shorter than its committed prefix")
@@ -91,7 +97,8 @@ def _finish_append(path: Path, offset: int, line: bytes) -> None:
             raise _TailConflict("Event journal tail conflicts with its pending record")
         stream.write(line[len(tail):])
         stream.flush()
-        os.fsync(stream.fileno())
+        if _append_fsync_enabled():
+            os.fsync(stream.fileno())
     if created:
         _sync_directory(path)
 

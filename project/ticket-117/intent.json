@@ -1,0 +1,28 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-117",
+  "summary": "Bypass REST req_lock for settled UriBus replays and make JSONL append fsync configurable",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-117/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/event_journal.py",
+    "src/urtlog/server.py",
+    "src/urtlog/uribus.py",
+    "src/urtlog/uribus_idempotency.py",
+    "tests/test_uribus_replay_and_fsync.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

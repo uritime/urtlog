@@ -331,6 +331,21 @@ class UrtServiceFacade:
         self._task_receipts.clear()
         return {**record, "evicted_registries": evicted}
 
+    @staticmethod
+    def _parse_query_bool(value: Any, *, default: bool = False) -> bool:
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        text = str(value).strip().lower()
+        if text in {"1", "true", "yes", "on"}:
+            return True
+        if text in {"0", "false", "no", "off", ""}:
+            return False
+        raise ValueError(f"invalid boolean query value: {value!r}")
+
     def registry_search(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
         fmt = str(params.get("format") or "").strip().lower()
         if fmt in {"resource-access", "resource_access", "wellmanifest.resource-access-catalog/v1"}:
@@ -341,14 +356,15 @@ class UrtServiceFacade:
                 allowed_effects=self.allowed_effects,
                 limit=int(params.get("limit", 256)),
             )
+        raw_avail = params["only_available"] if "only_available" in params else params.get("available_only")
         items = self.registry.search(
             ctx,
             kind=params.get("kind"),
             prefix=params.get("prefix"),
             system=params.get("system"),
             effect=params.get("effect"),
-            only_available=bool(params.get("only_available", False)),
-            only_canonical=bool(params.get("only_canonical", False)),
+            only_available=self._parse_query_bool(raw_avail),
+            only_canonical=self._parse_query_bool(params.get("only_canonical")),
             text=params.get("query") or params.get("text"),
             limit=int(params.get("limit", 32)),
         )

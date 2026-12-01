@@ -9,6 +9,7 @@ Indeks dokumentacji technicznej i analiz operacyjnych repozytorium `uritime/urtl
 
 ## Architektura i refaktoryzacja
 
+- [Rejestr dostępnych opcji: urtlog, TellMesh, OQLLM a standardy wellmanifest](analysis/capability-registry-standard.md) — jak powstaje rejestr usług, oprogramowania, urządzeń, danych, dostępów i operacji; brak jednego standardu w `wellmanifest/*` i propozycja `wellmanifest/registry` (2026-12-01).
 - [Architektura `uritime/urtlog`](ARCHITECTURE.md) — model `URT x URI x URN_IN x URN_OUT`, rejestr POA i dwutrybowy DSL dla Heyasa.
 - [Plan ekstrakcji warstwy TellMesh na bazie urtlog i evops](REFACTORING/TELLMESH_EVOPS_URTLOG_EXTRACTION.md) — granica domen `oqllm`/`tellmesh`/`heyasa`, wzorce z `urtlog` i `evops` oraz kolejność migracji.
 

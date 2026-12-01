@@ -46,6 +46,18 @@ def _ctx_from_args(args: argparse.Namespace) -> AccessContext:
     return AccessContext(principal=args.principal, roles=roles, groups=groups, max_sensitivity=args.clearance)
 
 
+def _service_default_ctx(args: argparse.Namespace, ctx: AccessContext) -> AccessContext:
+    """Apply assistant/ops defaults for daemon entry points unless roles or groups were given."""
+    if args.role or args.group:
+        return ctx
+    return AccessContext(
+        principal=ctx.principal,
+        roles=frozenset({"assistant"}),
+        groups=frozenset({"ops"}),
+        max_sensitivity=ctx.max_sensitivity,
+    )
+
+
 def _advisory_catalog(args: argparse.Namespace) -> PolyglotUriCatalog:
     catalog = PolyglotUriCatalog()
     for path in args.dockuri_registry:
@@ -629,7 +641,7 @@ def main(argv: list[str] | None = None) -> int:
                     advisory_effects=_advisory_effects(args),
                     include_mutating_proposals=args.include_mutating_proposals,
                 )
-                srv = build_rest_server(facade, host=args.host, port=args.port, default_ctx=ctx)
+                srv = build_rest_server(facade, host=args.host, port=args.port, default_ctx=_service_default_ctx(args, ctx))
                 try:
                     srv.serve_forever()
                 except KeyboardInterrupt:
@@ -646,7 +658,7 @@ def main(argv: list[str] | None = None) -> int:
                     advisory_effects=_advisory_effects(args),
                     include_mutating_proposals=args.include_mutating_proposals,
                 )
-                UrtMcpServer(facade, ctx).serve_stdio()
+                UrtMcpServer(facade, _service_default_ctx(args, ctx)).serve_stdio()
                 return 0
     return 1
 

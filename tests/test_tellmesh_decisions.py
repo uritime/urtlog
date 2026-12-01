@@ -246,6 +246,7 @@ def _signed_token(
     secret: str,
     now: float,
     risk_class: str = "boundary",
+    plan_hash: str | None = None,
 ) -> str:
     unsigned = ApprovalReceipt(
         receipt_id=receipt_id,
@@ -258,6 +259,7 @@ def _signed_token(
         expires_at=format_utc_us(int((now + 1200) * 1_000_000)),
         risk_class=risk_class,
         jti=receipt_id,
+        plan_hash=plan_hash,
     )
     return sign_approval_receipt(unsigned, secret).encode_token()
 
@@ -302,6 +304,53 @@ def test_strict_verifier_rejects_unsigned_and_accepts_signed_receipts() -> None:
     grants, receipts = grants_from_approved_decisions(items, now_epoch=now, receipt_verifier=verifier)
     assert len(grants) == 1
     assert receipts == {"d_signed": signed}
+
+
+@pytest.mark.parametrize("with_verifier", [False, True])
+@pytest.mark.parametrize("scope_source", ["decision", "route", "receipt"])
+def test_plan_bound_approval_cannot_become_ambient_grant(
+    with_verifier: bool, scope_source: str,
+) -> None:
+    now = time.time()
+    issuer_key = "isolated-tellmesh-issuer-fixture"
+    verifier = ApprovalReceiptRegistry({"tellmesh.com": issuer_key}) if with_verifier else None
+    plan_digest = "a" * 64
+    uri = "proc://heyasa/deploy/cutover"
+    signed = _signed_token(
+        receipt_id="rcpt-plan-scope",
+        principal="heyasa",
+        uri_pattern=uri,
+        effects=("deploy",),
+        secret=issuer_key,
+        now=now,
+        plan_hash=plan_digest if scope_source == "receipt" else None,
+    )
+    route = {
+        "grant_id": "tellmesh-plan-scope",
+        "subject_kind": "service",
+        "uri_pattern": uri,
+        "allowed_effects": ["deploy"],
+        "allowed_principals": ["heyasa"],
+        "require_approval_for_mutating": False,
+        "tenant": "default",
+        "expires_at": "2099-01-01T00:00:00Z",
+    }
+    decision = {
+        "request_id": "dec-plan-scope",
+        "status": "approved",
+        "effect": "deploy",
+        "approval_receipt": signed,
+        "grant_expires_at": now + 600,
+        "route_grant": route,
+    }
+    if scope_source == "decision":
+        decision["plan_hash"] = plan_digest
+    elif scope_source == "route":
+        route["plan_hash"] = plan_digest
+
+    assert grants_from_approved_decisions(
+        [decision], now_epoch=now, receipt_verifier=verifier, register_receipts=True,
+    ) == ((), {})
 
 
 def test_strict_closed_loop_escalation_redaction_and_revocation_sync(tmp_path: Path) -> None:

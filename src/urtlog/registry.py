@@ -31,6 +31,12 @@ from .store import (
 )
 
 _DEFAULT_REGISTRY_JOURNAL_SIZE_LIMIT_BYTES = 8 * 1024 * 1024
+_MAX_POA_REGISTRY_BYTES = 1_048_576
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
 
 _REGISTRY_SQL = """
 PRAGMA journal_mode=WAL;
@@ -445,10 +451,20 @@ class UnifiedRegistry:
     def import_poa_registry_url(self, url: str = "http://127.0.0.1:11437/v1/poa/registry", *, timeout: float = 5.0) -> int:
         """Fetch loopback `/v1/poa/registry` and import both the URL service and its canonical URI/URN entries."""
         parsed = urlsplit(url)
-        if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.fragment
+        ):
             raise ValueError("import_poa_registry_url only permits literal loopback HTTP origins")
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        with opener.open(url, timeout=timeout) as resp:
+            raw_bytes = resp.read(_MAX_POA_REGISTRY_BYTES + 1)
+        if len(raw_bytes) > _MAX_POA_REGISTRY_BYTES:
+            raise ValueError("POA registry response exceeded 1 MiB")
+        payload = json.loads(raw_bytes.decode("utf-8"))
         self.register_url(
             f"{parsed.scheme}://{parsed.netloc}",
             owner="heyasa/oqllm",

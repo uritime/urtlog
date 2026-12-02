@@ -11,7 +11,7 @@ import time
 from typing import Any, Callable, Iterable, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .approval_receipts import (
     APPROVAL_RECEIPT_TOKEN_PREFIX,
@@ -133,6 +133,25 @@ def _parse_epoch(value: Any) -> float | None:
     return None
 
 
+_MAX_TELLMESH_RESPONSE_BYTES = 1_048_576
+_MAX_TELLMESH_ERROR_BYTES = 65_536
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
+def _is_loopback_origin(origin: str) -> bool:
+    host = (urlsplit(origin).hostname or "").strip().lower()
+    if host == "localhost":
+        return True
+    try:
+        return bool(ipaddress.ip_address(host).is_loopback)
+    except ValueError:
+        return False
+
+
 class TellMeshDecisionClient:
     """Zero-dependency HTTP client for `/login/permissions-api.php` (`tellmesh.autonomy-decision/v1`)."""
 
@@ -152,6 +171,11 @@ class TellMeshDecisionClient:
             else (os.environ.get("TELLMESH_DECISION_TOKEN") or os.environ.get("HEYASA_MESH_TOKEN") or "").strip()
         )
         self.timeout_seconds = float(timeout_seconds)
+        self._opener = (
+            build_opener(ProxyHandler({}), _NoRedirect())
+            if _is_loopback_origin(self.origin)
+            else build_opener(_NoRedirect())
+        )
 
     def _request(self, method: str, query: dict[str, Any], body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         qs = urlencode({k: v for k, v in query.items() if v is not None})
@@ -165,11 +189,18 @@ class TellMeshDecisionClient:
             headers["Content-Type"] = "application/json"
         req = Request(url, data=raw_body, method=method, headers=headers)
         try:
-            with urlopen(req, timeout=self.timeout_seconds) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            with self._opener.open(req, timeout=self.timeout_seconds) as resp:
+                raw_bytes = resp.read(_MAX_TELLMESH_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > _MAX_TELLMESH_RESPONSE_BYTES:
+                raise TellMeshDecisionError(
+                    "TELLMESH_RESPONSE_TOO_LARGE",
+                    f"TellMesh response exceeded {_MAX_TELLMESH_RESPONSE_BYTES} bytes",
+                    status_http=502,
+                )
+            data = json.loads(raw_bytes.decode("utf-8"))
         except HTTPError as exc:
             try:
-                err_data = json.loads(exc.read().decode("utf-8", errors="replace"))
+                err_data = json.loads(exc.read(_MAX_TELLMESH_ERROR_BYTES).decode("utf-8", errors="replace"))
             except json.JSONDecodeError:
                 err_data = {}
             code = str(err_data.get("code") or f"HTTP_{exc.code}")

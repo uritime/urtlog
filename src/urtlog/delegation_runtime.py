@@ -33,6 +33,13 @@ from .service_permissions import (
 )
 from .store import UrtLogStore
 
+_MAX_TASK_REGISTRY_BYTES = 1_048_576
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
 DELEGATION_RUNTIME_SCHEMA = "uritime.urtlog.delegation-runtime/v1"
 DELEGATION_SURFACE_SCHEMA = "uritime.urtlog.delegation-surface/v1"
 MCP_REGISTRY_SCHEMA = "wellmanifest.mcp/registry/v1"
@@ -666,7 +673,14 @@ def fetch_task_registry(
     """Fetch a compiled task registry over loopback HTTP (`POST /v1/delegation/mcp-registry`) and enforce it."""
     parsed = urlsplit(base_url.strip())
     host = (parsed.hostname or "").strip().lower()
-    if parsed.scheme not in {"http", "https"} or not host:
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
         raise ValueError(f"invalid loopback URTLog URL: {base_url!r}")
     if host != "localhost":
         try:
@@ -695,8 +709,12 @@ def fetch_task_registry(
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=float(timeout_seconds)) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    with opener.open(req, timeout=float(timeout_seconds)) as resp:
+        raw_bytes = resp.read(_MAX_TASK_REGISTRY_BYTES + 1)
+    if len(raw_bytes) > _MAX_TASK_REGISTRY_BYTES:
+        raise ValueError("task registry response exceeded 1 MiB")
+    data = json.loads(raw_bytes.decode("utf-8"))
 
     return TaskRegistryEnforcer(
         data,

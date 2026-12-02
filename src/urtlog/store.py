@@ -85,6 +85,7 @@ CREATE INDEX IF NOT EXISTS idx_events_causation_terminal ON events(causation_id,
     WHERE kind = 'log' AND causation_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id, at_us);
 CREATE INDEX IF NOT EXISTS idx_events_at_us_status ON events(at_us, status, source);
+CREATE INDEX IF NOT EXISTS idx_events_at_us_seq ON events(at_us, seq);
 CREATE INDEX IF NOT EXISTS idx_events_reflex_opened ON events(owner_principal, seq)
     WHERE source = 'reflex-check' AND summary = 'opened';
 
@@ -250,6 +251,10 @@ _REQUIRED_EVENT_INDEXES: dict[str, str] = {
     "idx_events_kind_time": (
         "CREATE INDEX IF NOT EXISTS idx_events_kind_time "
         "ON events(kind, at_us, seq)"
+    ),
+    "idx_events_at_us_seq": (
+        "CREATE INDEX IF NOT EXISTS idx_events_at_us_seq "
+        "ON events(at_us, seq)"
     ),
 }
 

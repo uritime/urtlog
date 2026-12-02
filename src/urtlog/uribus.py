@@ -9,7 +9,7 @@ from fnmatch import fnmatchcase
 from typing import Any, Callable, Iterable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import ProxyHandler, Request, build_opener, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .adapters import PolyglotUriCatalog
 from .dsl import Custody, DataRef, OperationUri, UrtEventRecord, UrtTime
@@ -223,6 +223,15 @@ class InMemoryUriTransport:
         raise UriBusNotFoundError("NO_RESPONDERS", f"no responder for {subject}", retryable=True)
 
 
+_MAX_HTTP_RESPONSE_BYTES = 1_048_576
+_MAX_HTTP_ERROR_BYTES = 65_536
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
 def _is_loopback_host(host: str) -> bool:
     if host == "localhost": return True
     try: return bool(ipaddress.ip_address(host).is_loopback)
@@ -232,22 +241,29 @@ def _is_loopback_host(host: str) -> bool:
 class HttpLoopbackUriTransport:
     """Zero-dependency HTTP client for the shared loopback `uritime-urtlog-api` `/v1/uribus/*` bus."""
     def __init__(self, base_url: str = "http://127.0.0.1:18799", *, principal: str = "heyasa", roles: Iterable[str] = ("assistant",), clearance: str = "internal", timeout_s: float = 10.0, allow_remote: bool = False) -> None:
-        host = (urlsplit(base_url.rstrip("/")).hostname or "").strip().lower()
+        cleaned_url = str(base_url).strip().rstrip("/")
+        parsed = urlsplit(cleaned_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+            raise UriBusPlacementError("REMOTE_LOOPBACK_REFUSED", f"invalid UriBus base URL: {cleaned_url!r}")
+        host = (parsed.hostname or "").strip().lower()
         is_loopback = _is_loopback_host(host)
         if not allow_remote and not is_loopback:
             raise UriBusPlacementError("REMOTE_LOOPBACK_REFUSED", f"refusing non-loopback host {host}")
-        self.base_url, self.principal, self.roles, self.clearance, self.timeout_s = base_url.rstrip("/"), principal, tuple(roles), clearance, float(timeout_s)
-        self._opener = build_opener(ProxyHandler({})) if is_loopback else None
+        self.base_url, self.principal, self.roles, self.clearance, self.timeout_s = cleaned_url, principal, tuple(roles), clearance, float(timeout_s)
+        self._opener = build_opener(ProxyHandler({}), _NoRedirect) if is_loopback else build_opener(_NoRedirect)
     def _req(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         headers = {"Accept": "application/json", "X-Urtlog-Principal": self.principal, "X-Urtlog-Roles": ",".join(self.roles), "X-Urtlog-Clearance": self.clearance}
         data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
         if data is not None: headers["Content-Type"] = "application/json"
         req = Request(self.base_url + path, data=data, method=method, headers=headers)
         try:
-            with (self._opener.open(req, timeout=self.timeout_s) if self._opener is not None else urlopen(req, timeout=self.timeout_s)) as resp:
-                raw = resp.read().decode("utf-8")
+            with self._opener.open(req, timeout=self.timeout_s) as resp:
+                raw_bytes = resp.read(_MAX_HTTP_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > _MAX_HTTP_RESPONSE_BYTES:
+                raise UriBusError("URIBUS_RESPONSE_TOO_LARGE", f"response exceeded {_MAX_HTTP_RESPONSE_BYTES} bytes on {method} {path}", status_http=502, retryable=False)
+            raw = raw_bytes.decode("utf-8")
         except HTTPError as exc:
-            try: payload = json.loads(exc.read().decode("utf-8", errors="replace"))
+            try: payload = json.loads(exc.read(_MAX_HTTP_ERROR_BYTES).decode("utf-8", errors="replace"))
             except json.JSONDecodeError: payload = None
             err = payload if isinstance(payload, dict) else {}
             raise UriBusError(str(err.get("code") or f"HTTP_{exc.code}"), str(err.get("message") or err.get("error") or f"HTTP {exc.code}"), status_http=exc.code, retryable=err.get("retryable") is True) from None

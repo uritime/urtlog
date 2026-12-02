@@ -756,3 +756,91 @@ def test_sandbox_last_check_and_kind_queries_avoid_temp_sort_with_indexes(tmp_pa
         res = query_last_sandbox_check(reopened, _ctx(), service="shs")
         assert res["found"] is True
         assert res["event_id"] == "shs-check-idx-1"
+
+
+def test_pilot_metrics_skip_urn_lookup_when_policy_cannot_drop_and_preserve_when_drop_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import urtlog.uribus_pilot as uribus_pilot
+    from urtlog.security_acl import AclRule, SecurityPolicy
+    from urtlog.uribus_pilot import compute_plan_to_log_metrics, compute_uribus_reuse_summary
+
+    now_us = int(time.time() * 1_000_000)
+
+    def seed(store: UrtLogStore) -> None:
+        store.append(
+            UrtEventRecord(
+                event_id="plan-secret-urn",
+                kind="intent",
+                source="uribus",
+                urt=UrtTime(at_us=now_us - 2_000),
+                uri=OperationUri.parse("proc://uribus/public/step"),
+                outputs=(DataRef(urn="urn:secret-box:item:1", role="result", sensitivity="secret"),),
+                status="planned",
+                actor="ops-user",
+                sensitivity="internal",
+                owner_principal="ops-user",
+            )
+        )
+        store.append(
+            UrtEventRecord(
+                event_id="log-secret-urn",
+                kind="log",
+                source="uribus",
+                urt=UrtTime(at_us=now_us - 1_000),
+                uri=OperationUri.parse("proc://uribus/public/step"),
+                outputs=(DataRef(urn="urn:secret-box:item:1", role="result", sensitivity="secret"),),
+                status="succeeded",
+                stage="completed",
+                actor="ops-user",
+                sensitivity="internal",
+                owner_principal="ops-user",
+                causation_id="plan-secret-urn",
+            )
+        )
+
+    orig_lookup = uribus_pilot._urn_refs_by_event_id
+    lookup_calls = 0
+
+    def spy_lookup(store: UrtLogStore, event_ids: list[str]):
+        nonlocal lookup_calls
+        lookup_calls += 1
+        return orig_lookup(store, event_ids)
+
+    monkeypatch.setattr(uribus_pilot, "_urn_refs_by_event_id", spy_lookup)
+
+    viewer = AccessContext(principal="viewer", roles=frozenset({"assistant"}), max_sensitivity="internal")
+    with closing(UrtLogStore(tmp_path / "default-policy", policy=SecurityPolicy(default_on_deny="mask"))) as store:
+        seed(store)
+        metrics = compute_plan_to_log_metrics(store, viewer, source="uribus", window_seconds=3600)
+        summary = compute_uribus_reuse_summary(store, viewer, window_seconds=3600)
+        assert lookup_calls == 0
+        assert metrics["plans_total"] == 1
+        assert summary["events_sampled"] == 2
+
+    drop_default_policy = SecurityPolicy(default_on_deny="drop")
+    with closing(UrtLogStore(tmp_path / "drop-default", policy=drop_default_policy)) as store:
+        seed(store)
+        metrics = compute_plan_to_log_metrics(store, viewer, source="uribus", window_seconds=3600)
+        assert lookup_calls > 0
+        assert metrics["plans_total"] == 0
+
+    lookup_calls = 0
+    rule_drop_policy = SecurityPolicy(
+        default_on_deny="mask",
+        rules=(
+            AclRule(
+                rule_id="drop-secret-urn",
+                target="urn",
+                path_prefix="res/secret-box",
+                min_sensitivity="internal",
+                on_deny="drop",
+                allowed_roles=frozenset({"admin"}),
+            ),
+        ),
+    )
+    with closing(UrtLogStore(tmp_path / "drop-rule", policy=rule_drop_policy)) as store:
+        seed(store)
+        metrics = compute_plan_to_log_metrics(store, viewer, source="uribus", window_seconds=3600)
+        assert lookup_calls > 0
+        assert metrics["plans_total"] == 0

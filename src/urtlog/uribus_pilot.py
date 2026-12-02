@@ -8,7 +8,7 @@ from math import ceil
 from typing import Any
 
 from .dsl import DataRef, UrtEventRecord
-from .security_acl import AccessContext
+from .security_acl import SENSITIVITY_RANK, AccessContext
 from .store import UrtLogStore
 
 _SANDBOX_SERVICES = ("shs", "twinpilot", "sandbox")
@@ -154,6 +154,14 @@ def _urn_refs_by_event_id(store: UrtLogStore, event_ids: list[str]) -> dict[str,
     return refs
 
 
+def _policy_may_drop_on_urn(store: UrtLogStore, ctx: AccessContext) -> bool:
+    """Return True if ACL evaluation on event URNs could drop a row for this caller."""
+    policy = store.policy
+    if policy.default_on_deny == "drop" and ctx.clearance_rank < max(SENSITIVITY_RANK.values()):
+        return True
+    return any(rule.target == "urn" and rule.on_deny == "drop" for rule in policy.rules)
+
+
 def _query_visible_pilot_rows(
     store: UrtLogStore,
     ctx: AccessContext,
@@ -163,9 +171,11 @@ def _query_visible_pilot_rows(
     limit: int,
     kind: str | None = None,
     source: str | None = None,
+    use_at_us: bool = False,
 ) -> list[tuple[Any, bool, str, str]]:
     """Fetch bounded metric columns and apply URI/URN ACL checks without full record JSON hydration."""
-    clauses = ["e.range_end_us >= ?"]
+    time_col = "e.at_us" if use_at_us else "e.range_end_us"
+    clauses = [f"{time_col} >= ?"]
     params: list[Any] = [int(since_us)]
     if kind:
         clauses.append("e.kind = ?")
@@ -183,7 +193,11 @@ def _query_visible_pilot_rows(
     raw_rows = store.conn.execute(sql, params).fetchall()
     if not raw_rows:
         return []
-    urns_map = _urn_refs_by_event_id(store, [str(r["event_id"]) for r in raw_rows])
+    urns_map = (
+        _urn_refs_by_event_id(store, [str(r["event_id"]) for r in raw_rows])
+        if _policy_may_drop_on_urn(store, ctx)
+        else {}
+    )
     visible: list[tuple[Any, bool, str, str]] = []
     for r in raw_rows:
         ok, uri_allowed, eff_uri_raw, eff_uri_svc = store.policy.check_event_row(
@@ -227,6 +241,7 @@ def compute_plan_to_log_metrics(
         source=source or None,
         since_us=since_us,
         limit=bounded,
+        use_at_us=(source == "uribus"),
     )
     if not plans:
         return {
@@ -264,6 +279,7 @@ def compute_plan_to_log_metrics(
         source=source or None,
         since_us=log_since_us,
         limit=bounded,
+        use_at_us=(source == "uribus"),
     ):
         cid = str(log_row["causation_id"] or "")
         status_lower = str(log_row["status"] or "").lower()

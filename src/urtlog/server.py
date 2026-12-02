@@ -143,10 +143,12 @@ class UrtServiceFacade:
             if eff_verifier is not None and self.permission_engine.receipt_verifier is None:
                 self.permission_engine.receipt_verifier = eff_verifier
         self.receipt_verifier = eff_verifier or self.permission_engine.receipt_verifier
-        self.uribus = UriBus(store, vault=vault, catalog=self.catalog, node_id="urtlog-rest")
+        self._store_lock = threading.RLock()
+        self.uribus = UriBus(store, vault=vault, catalog=self.catalog, node_id="urtlog-rest", store_lock=self._store_lock)
         self.uribus.register_handler(
             "proc://uribus/system/ping",
             lambda args, env: {"pong": True, "node": "urtlog-rest", "echo": args},
+            concurrent_io=True,
         )
         register_facade_uribus_handlers(self)
         self._task_enforcers: OrderedDict[tuple[str, str], tuple[str, TaskRegistryEnforcer]] = OrderedDict()
@@ -156,8 +158,9 @@ class UrtServiceFacade:
             os.environ.get("TELLMESH_DECISION_TOKEN", "").strip()
         ):
             def _evict_on_revoke(_rid: str) -> None:
-                self._task_enforcers.clear()
-                self._task_receipts.clear()
+                with self._store_lock:
+                    self._task_enforcers.clear()
+                    self._task_receipts.clear()
 
             register_tellmesh_decision_handlers(
                 self.uribus,
@@ -166,6 +169,17 @@ class UrtServiceFacade:
                 receipt_verifier=self.receipt_verifier,
                 on_revoke=_evict_on_revoke,
             )
+        # External HTTP / D1 handlers acquire _store_lock only around short SQLite ops,
+        # never across network/LLM waits.
+        self.uribus.mark_concurrent_io(
+            "proc://uribus/system/ping",
+            "proc://uribus/profile/conformance",
+            "proc://uribus/decision/d1",
+            "proc://tellmesh/decisions/request",
+            "proc://tellmesh/decisions/sync",
+            "proc://tellmesh/resources/sync",
+            "proc://tellmesh/events/sync",
+        )
 
     def uribus_status(self, ctx: AccessContext) -> dict[str, Any]:
         return {**self.uribus.status(), "principal": ctx.principal}
@@ -529,7 +543,7 @@ class UrtServiceFacade:
             repository=params.get("repository"),
             op_prefix=params.get("op_prefix"),
             timeout_seconds=float(params.get("timeout_seconds", 30.0)),
-            store_lock=store_lock,
+            store_lock=store_lock if store_lock is not None else self._store_lock,
         )
 
     def eval_record(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
@@ -677,7 +691,23 @@ def build_rest_server(
     if not ipaddress.ip_address(check_host).is_loopback:
         raise ValueError(f"UrtRestServer binds loopback only (refused host={host})")
     fallback_ctx = default_ctx or AccessContext(principal="heyasa", roles=frozenset({"assistant"}), groups=frozenset({"ops"}))
-    req_lock = threading.RLock()
+    req_lock = getattr(facade, "_store_lock", None) or threading.RLock()
+    known_locked_get_paths = frozenset(
+        {
+            "/v1/poa/registry",
+            "/v1/mcp/registry",
+            "/v1/resource-access/catalog",
+            "/v1/registry",
+            "/v1/events",
+            "/v1/events/table",
+            "/v1/logic-tree",
+            "/v1/brief",
+            "/v1/custody",
+            "/v1/insights",
+            "/v1/evaluation/circuit-breaker",
+            "/v1/evaluation/scorecard",
+        }
+    )
     replay_lock = threading.Lock()
     try:
         replay_conn: sqlite3.Connection | None = sqlite3.connect(
@@ -757,6 +787,8 @@ def build_rest_server(
                 ctx = self._ctx()
                 if parsed.path == "/v1/uribus/status":
                     return self._send(200, facade.uribus_status(ctx))
+                if parsed.path not in known_locked_get_paths:
+                    return self._send(404, {"error": "not_found", "path": parsed.path})
                 with req_lock:
                     if parsed.path == "/v1/poa/registry":
                         return self._send(200, facade.poa_registry(ctx, limit=int(q.get("limit", 64))))
@@ -841,6 +873,7 @@ def build_rest_server(
                     if (fast := _try_fast_uribus_replay(ctx, body)) is not None:
                         return self._send(200, fast)
                     _preflight_uribus_rbac(ctx, body)
+                    return self._send(200, facade.uribus_call(ctx, body))
                 with req_lock:
                     if parsed.path == "/v1/events/dsl":
                         rec = parse_dsl_line(str(body.get("dsl") or ""), actor=ctx.principal, owner_principal=ctx.principal)
@@ -850,8 +883,6 @@ def build_rest_server(
                         return self._send(200, facade.task_execute(ctx, body))
                     if parsed.path == "/v1/evaluation/record":
                         return self._send(200, facade.eval_record(ctx, body))
-                    if parsed.path == "/v1/uribus/call":
-                        return self._send(200, facade.uribus_call(ctx, body))
                     if parsed.path == "/v1/uribus/recover":
                         return self._send(200, facade.uribus_recover(ctx, body))
                     if parsed.path == "/v1/delegation/mcp-registry":

@@ -175,3 +175,52 @@ def test_recover_unsettled_plans_passes_targeted_plan_ids(tmp_path, monkeypatch)
         assert len(captured) == 1
         assert captured[0] is not None
         assert set(captured[0]) == {p1.event_id, p2.event_id}
+
+
+def test_at_us_seq_index_created_migrated_and_avoids_reuse_summary_temp_btree(tmp_path):
+    db_root = tmp_path / "idx-at-us-seq"
+    with UrtLogStore(db_root) as store:
+        names = {
+            row[0]
+            for row in store.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='events'"
+            ).fetchall()
+        }
+        assert "idx_events_at_us_seq" in names
+        store.conn.execute("DROP INDEX idx_events_at_us_seq")
+        store.conn.commit()
+
+    with UrtLogStore(db_root) as reopened:
+        names_after = {
+            row[0]
+            for row in reopened.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='events'"
+            ).fetchall()
+        }
+        assert "idx_events_at_us_seq" in names_after
+
+        reuse_plan = [
+            str(row["detail"])
+            for row in reopened.conn.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT event_id FROM events "
+                "WHERE range_end_us >= ? "
+                "ORDER BY at_us DESC, seq DESC LIMIT 500",
+                (0,),
+            ).fetchall()
+        ]
+        assert any("idx_events_at_us_seq" in detail for detail in reuse_plan)
+        assert not any("USE TEMP B-TREE FOR" in detail for detail in reuse_plan)
+
+        pilot_plan = [
+            str(row["detail"])
+            for row in reopened.conn.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT event_id FROM events "
+                "WHERE kind = ? AND source = ? AND at_us >= ? "
+                "ORDER BY at_us DESC, seq DESC LIMIT 200",
+                ("intent", "uribus", 0),
+            ).fetchall()
+        ]
+        assert any("idx_events_source_kind_time" in detail for detail in pilot_plan)
+        assert not any("USE TEMP B-TREE FOR" in detail for detail in pilot_plan)

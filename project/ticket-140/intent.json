@@ -23,7 +23,7 @@
   "conflictsWith": [],
   "integrationTicket": null,
   "delivery": {
-    "acceptedBaseSha": "56cc99cae8c7dcc86a167403d693c2aaaf7ff6ad",
+    "acceptedBaseSha": "7c48f3435f98a1d5be90e29c5d2fe949e5f12de8",
     "targetBranch": "main",
     "outcome": "Bump VERSION and pyproject.toml package version from 0.4.1 to 0.4.2 for validator-attested release.",
     "nonGoals": [

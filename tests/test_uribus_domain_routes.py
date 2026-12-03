@@ -27,6 +27,7 @@ from urtlog.approval_receipts import ApprovalReceipt, ApprovalReceiptRegistry, h
 from urtlog.uribus_autonomy_diagnostics import AUTONOMY_DIAGNOSTICS_HANDLERS
 from urtlog.uribus_autonomy_status import AUTONOMY_STATUS_HANDLERS
 from urtlog.uribus_device_queue import DEVICE_QUEUE_HANDLERS
+from urtlog.uribus_fleet_observability import FLEET_OBSERVABILITY_HANDLERS
 from urtlog.uribus_observability import OBSERVABILITY_URIBUS_HANDLERS
 from urtlog.uribus_domain_routes import (
     DOMAIN_URIBUS_HANDLERS,
@@ -141,6 +142,7 @@ def test_uribus_autonomy_profile_conformance_all_12_families_and_25_handlers(tmp
             + len(OBSERVABILITY_URIBUS_HANDLERS)
             + len(AUTONOMY_STATUS_HANDLERS)
             + len(AUTONOMY_DIAGNOSTICS_HANDLERS)
+            + len(FLEET_OBSERVABILITY_HANDLERS)
         )
         assert set(REQUIRED_ROUTE_FAMILIES) <= set(report["families_present"])
         assert report["missing_families"] == []

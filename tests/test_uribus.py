@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import threading
@@ -519,3 +520,65 @@ def test_recover_unsettled_plans_records_skipped_unauthorized_details(tmp_path: 
                 "reason": "recovery_grant_denied",
             }
         ]
+
+
+def test_http_loopback_transport_url_validation_redirect_block_and_size_caps() -> None:
+    from urtlog.uribus import _MAX_HTTP_RESPONSE_BYTES
+
+    for bad_url in (
+        "file://localhost/etc/passwd",
+        "http://u:p@127.0.0.1:18799",
+        "http://127.0.0.1:18799?q=1",
+        "http://127.0.0.1:18799#f",
+    ):
+        with pytest.raises(UriBusPlacementError) as exc_info:
+            HttpLoopbackUriTransport(bad_url)
+        assert exc_info.value.code == "REMOTE_LOOPBACK_REFUSED"
+
+    mode = {"kind": "redirect"}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if mode["kind"] == "redirect":
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:9999/v1/uribus/status")
+                self.end_headers()
+                return
+            if mode["kind"] == "http_502":
+                self.send_response(502)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"E" * 70_000)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"handlers":[],"pad":"' + (b"x" * (_MAX_HTTP_RESPONSE_BYTES + 32)) + b'"}')
+
+        def log_message(self, _fmt: str, *args: object) -> None:
+            return None
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        client = HttpLoopbackUriTransport(f"http://127.0.0.1:{srv.server_port}", timeout_s=3.0)
+        with pytest.raises(UriBusError) as redir_exc:
+            client.status()
+        assert redir_exc.value.status_http == 302
+
+        mode["kind"] = "oversized"
+        with pytest.raises(UriBusError) as size_exc:
+            client.status()
+        assert size_exc.value.code == "URIBUS_RESPONSE_TOO_LARGE"
+        assert size_exc.value.status_http == 502
+
+        mode["kind"] = "http_502"
+        with pytest.raises(UriBusError) as err_exc:
+            client.status()
+        assert err_exc.value.code == "HTTP_502"
+        assert err_exc.value.status_http == 502
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2)

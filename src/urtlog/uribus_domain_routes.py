@@ -1,6 +1,10 @@
 """UriBus domain route families (device, app, code) and autonomy profile conformance check."""
 from __future__ import annotations
 
+import hashlib
+import json
+import re
+from collections.abc import Mapping
 from typing import Any
 
 from .dsl import parse_dsl_line
@@ -80,6 +84,92 @@ _SAFE_DISCOVER_KEYS: tuple[str, ...] = (
     "text",
     "limit",
 )
+_PROC_SEGMENT = r"[a-z0-9][a-z0-9_-]{0,39}(?:\.[a-z0-9_-]{1,39}){0,5}"
+_PROC_DEVICE_URI_RE = re.compile(
+    rf"\Aproc://device/([A-Za-z0-9_-]{{1,64}})/({_PROC_SEGMENT})/({_PROC_SEGMENT})/v[1-9][0-9]?\Z"
+)
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def proc_device_call_plan(
+    uri: str,
+    arguments: Mapping[str, Any] | None = None,
+) -> tuple[str, dict[str, Any], str]:
+    """Return `(device_id, tellmesh_payload, tellmesh_proc_plan_hash)` for `proc://device/<id>/...`."""
+    match = _PROC_DEVICE_URI_RE.fullmatch(str(uri or "").strip())
+    if match is None:
+        raise ValueError(f"Expected proc://device/<device>/<group>/<action>/vN URI, got {uri!r}")
+    device_id = match.group(1)
+    clean_args = dict(arguments or {})
+    payload = {"device": device_id, "uri": match.group(0), "arguments": clean_args}
+    plan_obj = {"schema": "tellmesh.proc-plan/v1", **payload}
+    plan_hash = hashlib.sha256(
+        json.dumps(plan_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    return device_id, payload, plan_hash
+
+
+def _extract_grant_token(raw_receipt: Any) -> str:
+    if isinstance(raw_receipt, str) and raw_receipt.strip():
+        return raw_receipt.strip()
+    if isinstance(raw_receipt, Mapping):
+        for key in ("token", "approval_receipt", "grant"):
+            candidate = raw_receipt.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+    return ""
+
+
+def verify_proc_device_receipt(
+    verifier: Any,
+    raw_receipt: Any,
+    *,
+    principal: str,
+    uri: str,
+    effect: str,
+    arguments: Mapping[str, Any] | None = None,
+    tenant: str | None = None,
+    subject_kind: str | None = None,
+    grant_id: str | None = None,
+    plan_hash: str | None = None,
+    consume: bool = False,
+) -> Any:
+    """Verify (and optionally consume) a receipt, supporting `tellmesh-permissions` `proc://device/` payloads."""
+    clean_args = dict(arguments) if arguments is not None else None
+    kw: dict[str, Any] = {"principal": principal, "uri": uri, "effect": effect, "payload": clean_args}
+    if tenant is not None:
+        kw["tenant"] = tenant
+    if subject_kind is not None:
+        kw["subject_kind"] = subject_kind
+    if grant_id is not None:
+        kw["grant_id"] = grant_id
+    if plan_hash is not None:
+        kw["plan_hash"] = plan_hash
+    fn = verifier.verify_and_consume_for_request if consume else verifier.verify_for_request
+    if not consume:
+        kw["consume"] = False
+    res = fn(raw_receipt, **kw)
+    if (
+        not res.valid
+        and res.reason_code == "approval_receipt_payload_mismatch"
+        and res.receipt is not None
+        and res.receipt.issuer == "tellmesh-permissions"
+        and uri.startswith("proc://device/")
+        and clean_args is not None
+    ):
+        try:
+            _, tm_payload, tm_plan_hash = proc_device_call_plan(uri, clean_args)
+        except ValueError:
+            return res
+        res = fn(
+            raw_receipt,
+            **{
+                **kw,
+                "payload": tm_payload,
+                "plan_hash": plan_hash if plan_hash is not None else tm_plan_hash,
+            },
+        )
+    return res
 
 
 def evaluate_uribus_autonomy_conformance(bus: Any) -> dict[str, Any]:
@@ -127,26 +217,126 @@ def _resolve_domain_btree_prefixes(domain: str, raw_prefix: Any) -> tuple[str, .
     return (f"op/{scheme}{sub}{trailing}", f"url/{scheme}{sub}{trailing}")
 
 
+def _round_robin_merge(buckets: list[list[dict[str, Any]]], limit: int) -> list[dict[str, Any]]:
+    selected: list[dict[str, Any]] = []
+    idx = 0
+    while len(selected) < limit:
+        progressed = False
+        for bucket in buckets:
+            if idx < len(bucket):
+                selected.append(bucket[idx])
+                progressed = True
+                if len(selected) >= limit:
+                    break
+        if not progressed:
+            break
+        idx += 1
+    return selected
+
+
 def _domain_discover(facade: Any, ctx: AccessContext, domain: str, args: dict[str, Any]) -> dict[str, Any]:
     prefixes = _resolve_domain_btree_prefixes(domain, args.get("prefix"))
     base_params = {k: args[k] for k in _SAFE_DISCOVER_KEYS if k in args}
     limit = max(1, min(128, int(base_params.get("limit", 32))))
     uri_prefixes = _DOMAIN_PREFIXES[domain]
     seen: dict[str, dict[str, Any]] = {}
+    buckets: list[list[dict[str, Any]]] = []
     for btree_prefix in prefixes:
         res = facade.registry_search(ctx, {**base_params, "prefix": btree_prefix, "limit": limit})
+        bucket: list[dict[str, Any]] = []
         for item in res.get("items", ()):
             addr = str(item.get("address") or "")
             if not addr.startswith(uri_prefixes):
                 continue
             eid = str(item.get("entry_id") or addr)
-            seen.setdefault(eid, item)
-    items = sorted(seen.values(), key=lambda x: (str(x.get("kind", "")), str(x.get("path_key", ""))))[:limit]
+            if eid not in seen:
+                seen[eid] = item
+                bucket.append(item)
+        if bucket:
+            buckets.append(bucket)
+    selected = list(seen.values()) if len(seen) <= limit else _round_robin_merge(buckets, limit)
+    items = sorted(selected, key=lambda x: (str(x.get("kind", "")), str(x.get("path_key", ""))))
     return {
         "schema": "uritime.uribus.domain-discover/v1",
         "domain": domain,
         "count": len(items),
         "items": items,
+    }
+
+
+def _enqueue_device_proc_call(
+    facade: Any,
+    ctx: AccessContext,
+    canonical_uri: str,
+    authorization: Mapping[str, Any],
+    args: Mapping[str, Any],
+) -> dict[str, Any]:
+    validated_args = dict(authorization.get("arguments") or args.get("arguments") or {})
+    device_id, _, derived_plan_hash = proc_device_call_plan(canonical_uri, validated_args)
+    explicit_hash = str(args.get("plan_hash") or "").strip().lower()
+    if explicit_hash and (not _HEX64_RE.fullmatch(explicit_hash) or explicit_hash != derived_plan_hash):
+        raise PermissionError("proc_call_plan_hash_mismatch")
+
+    cache_key = (str(args.get("task_id") or "").strip(), str(args.get("registry_digest") or "").strip().lower())
+    raw_receipt = (
+        args.get("approval_receipt")
+        or args.get("receipt")
+        or args.get("grant")
+        or (getattr(facade, "_task_receipts", {}) or {}).get(cache_key)
+    )
+    grant_token = _extract_grant_token(raw_receipt)
+    if not grant_token:
+        raise PermissionError("approval_receipt_required: signed approval grant is required for proc://device/ execution")
+
+    tenant = str(args.get("tenant") or "default").strip() or "default"
+    op_effect = str(authorization.get("effect") or "mutating").strip().lower() or "mutating"
+    verifier = getattr(facade, "receipt_verifier", None)
+    if verifier is not None:
+        ver = verify_proc_device_receipt(
+            verifier,
+            raw_receipt,
+            principal=ctx.principal,
+            uri=canonical_uri,
+            effect=op_effect,
+            arguments=validated_args,
+            tenant=tenant,
+            plan_hash=derived_plan_hash,
+            consume=True,
+        )
+        if not ver.valid:
+            raise PermissionError(f"{ver.reason_code}: {ver.reason}")
+
+    enqueue_args: dict[str, Any] = {
+        "device": device_id,
+        "command": {
+            "type": "proc_call",
+            "uri": canonical_uri,
+            "arguments": validated_args,
+            "plan_hash": derived_plan_hash,
+            "grant": grant_token,
+        },
+    }
+    for opt in ("lane", "ttl_s", "idempotency_key"):
+        if args.get(opt) is not None:
+            enqueue_args[opt] = args[opt]
+    enqueue_reply = facade.uribus.call(
+        "proc://uribus/device/queue/enqueue",
+        enqueue_args,
+        actor=ctx.principal,
+        roles=ctx.roles,
+        tenant=tenant,
+    )
+    queue_res = enqueue_reply.get("result") if isinstance(enqueue_reply, Mapping) else enqueue_reply
+    return {
+        "schema": "uritime.uribus.device-queue/v1",
+        "enqueued": True,
+        "device": device_id,
+        "uri": canonical_uri,
+        "plan_hash": derived_plan_hash,
+        "command_id": queue_res.get("id") if isinstance(queue_res, Mapping) else None,
+        "status": queue_res.get("status") if isinstance(queue_res, Mapping) else None,
+        "queue_result": dict(queue_res) if isinstance(queue_res, Mapping) else queue_res,
+        "uribus_log_event_id": enqueue_reply.get("log_event_id") if isinstance(enqueue_reply, Mapping) else None,
     }
 
 
@@ -169,12 +359,14 @@ def _domain_invoke(facade: Any, ctx: AccessContext, domain: str, args: dict[str,
     for key in ("approval_receipt", "receipt", "grant"):
         if key in args:
             auth_params[key] = args[key]
-    if bool(args.get("execute", False)) and any(k in args for k in ("approval_receipt", "receipt", "grant")):
+    dsl = str(args.get("dsl") or "").strip()
+    execute_requested = bool(args.get("execute", False))
+    if execute_requested and (dsl or (domain == "device" and operation_ref.startswith("proc://device/"))):
         auth_params["consume"] = False
     authorization = facade.authorize_task_call(ctx, auth_params)
+    canonical_uri = str(authorization.get("uri") or operation_ref)
     planned = None
     executed = None
-    dsl = str(args.get("dsl") or "").strip()
     if dsl:
         parsed_rec = parse_dsl_line(
             dsl,
@@ -183,20 +375,22 @@ def _domain_invoke(facade: Any, ctx: AccessContext, domain: str, args: dict[str,
             owner_principal=ctx.principal,
             commissioned_by=ctx.principal,
         )
-        if parsed_rec.uri.raw != operation_ref:
+        if parsed_rec.uri.raw != canonical_uri:
             raise PermissionError(
-                f"dsl URI '{parsed_rec.uri.raw}' does not match authorized operation_ref '{operation_ref}'"
+                f"dsl URI '{parsed_rec.uri.raw}' does not match authorized operation_ref '{canonical_uri}'"
             )
         planned = facade.task_plan(ctx, {"dsl": dsl})
-        if bool(args.get("execute", False)):
+        if execute_requested:
             exec_params = {
                 k: args[k]
                 for k in ("now", "repository", "max_steps", "plan_hash", "approval_receipt", "receipt", "grant")
                 if k in args
             }
             exec_params["plan_event_id"] = planned["event_id"]
-            exec_params["uri"] = operation_ref
+            exec_params["uri"] = canonical_uri
             executed = facade.task_execute(ctx, exec_params)
+    elif execute_requested and domain == "device" and canonical_uri.startswith("proc://device/"):
+        executed = _enqueue_device_proc_call(facade, ctx, canonical_uri, authorization, args)
     return {
         "schema": "uritime.uribus.domain-invoke/v1",
         "domain": domain,

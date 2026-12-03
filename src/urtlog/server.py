@@ -309,16 +309,21 @@ class UrtServiceFacade:
             "actuate",
             "deploy",
         } or bool(auth_result.get("requires_approval"))
+        canonical_uri = str(auth_result.get("uri") or operation_ref)
+        consume_flag = bool(params.get("consume", True))
         if self.receipt_verifier is not None and requires_receipt:
             if not bound_receipt:
                 raise PermissionError("approval_receipt_required: signed approval receipt is required")
-            res = self.receipt_verifier.verify_for_request(
+            from .uribus_domain_routes import verify_proc_device_receipt
+
+            res = verify_proc_device_receipt(
+                self.receipt_verifier,
                 bound_receipt,
                 principal=ctx.principal,
-                uri=str(auth_result.get("uri") or operation_ref),
+                uri=canonical_uri,
                 effect=op_effect,
-                payload=arguments or {},
-                consume=bool(params.get("consume", True)),
+                arguments=arguments or {},
+                consume=consume_flag,
             )
             if not res.valid:
                 raise PermissionError(f"{res.reason_code}: {res.reason}")

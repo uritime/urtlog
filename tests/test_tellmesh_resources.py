@@ -12,7 +12,7 @@ import pytest
 
 from urtlog import AccessContext, RegistryEntry, UnifiedRegistry, UrtLogStore, UrtServiceFacade, UrnVault, UriBusAuthError
 from urtlog.tellmesh_decisions import TellMeshDecisionClient, register_tellmesh_decision_handlers
-from urtlog.tellmesh_resources import fetch_all_resources, register_resources, resource_tokens
+from urtlog.tellmesh_resources import fetch_all_resources, fetch_resources, register_resources, resource_tokens
 
 DEVICE = "plesk-test"
 URI = f"proc://device/{DEVICE}/deploy/user.example.test/v1"
@@ -98,3 +98,57 @@ def test_foreign_shapes_and_addresses_are_skipped(tmp_path: Path) -> None:
                                        {**manifest(), "urn": "urn:tellmesh:device:spoof"}])
         assert (out["devices"], out["operations"], out["skipped"]) == (1, 0, 4)
         assert reg.conn.execute("SELECT system FROM registry_entries WHERE address=?", (URI,)).fetchone()["system"] == "other"
+
+
+def test_fetch_resources_default_opener_blocks_redirects_and_bypasses_loopback_proxy(
+    portal: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.error import HTTPError
+
+    leaked: list[dict[str, str]] = []
+
+    class _Sink(BaseHTTPRequestHandler):
+        def log_message(self, *_a: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:  # noqa: N802
+            leaked.append(dict(self.headers))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true,"resources":[]}')
+
+    class _Redirector(BaseHTTPRequestHandler):
+        def log_message(self, *_a: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", f"{sink_url}/login/resources-api.php")
+            self.end_headers()
+
+    sink_srv = ThreadingHTTPServer(("127.0.0.1", 0), _Sink)
+    redir_srv = ThreadingHTTPServer(("127.0.0.1", 0), _Redirector)
+    threading.Thread(target=sink_srv.serve_forever, daemon=True).start()
+    threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
+    sink_url = f"http://127.0.0.1:{sink_srv.server_port}"
+    redir_url = f"http://127.0.0.1:{redir_srv.server_port}"
+    try:
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+        res = fetch_resources(portal, BEARER)
+        assert len(res) == 1 and res[0]["device_id"] == DEVICE
+
+        with pytest.raises(HTTPError) as exc_info:
+            fetch_resources(redir_url, BEARER)
+        assert exc_info.value.code == 302
+        assert leaked == []
+    finally:
+        redir_srv.shutdown()
+        redir_srv.server_close()
+        sink_srv.shutdown()
+        sink_srv.server_close()
+
+    for bad_origin in ("file:///etc/passwd", "http://user:pw@127.0.0.1:8080", "http://127.0.0.1:8080?x=1", "http://127.0.0.1:8080#frag"):
+        with pytest.raises(ValueError):
+            fetch_resources(bad_origin, BEARER)

@@ -148,4 +148,5 @@ The native allocator maintains this ticket index.
 | **ticket-143** | [`README.md`](./ticket-143/README.md) | - | - | - | - | - |
 | **ticket-144** | [`README.md`](./ticket-144/README.md) | - | - | - | - | - |
 | **ticket-145** | [`README.md`](./ticket-145/README.md) | - | - | - | - | - |
+| **ticket-146** | [`README.md`](./ticket-146/README.md) | - | - | - | - | - |
 <!-- AUTO:TICKET_INDEX:END -->

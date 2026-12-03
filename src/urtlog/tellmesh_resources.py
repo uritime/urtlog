@@ -7,12 +7,14 @@ executable: grants come from TellMesh decisions, candidates still need a POA bin
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
 import time
 from typing import Any, Iterable, Mapping
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .dsl import format_utc_us
 from .registry import RegistryEntry, UnifiedRegistry
@@ -29,11 +31,49 @@ _DEVICE_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _SEGMENT = r"[a-z0-9][a-z0-9_-]{0,39}(?:\.[a-z0-9_-]{1,39}){0,5}"
 
 
-def fetch_resources(origin: str, token: str, *, timeout: float = 8.0, opener: Any = urlopen) -> list[dict[str, Any]]:
-    """Read the manifests this bearer may see; the origin is already validated by the caller."""
+class _NoRedirect(HTTPRedirectHandler):
+    """Reject HTTP redirects so bearer tokens are never forwarded across hops."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    """Return True when host resolves cleanly to a loopback address."""
+    text = (host or "").strip().lower()
+    if text in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    try:
+        return bool(ipaddress.ip_address(text).is_loopback)
+    except ValueError:
+        return False
+
+
+def _validate_origin(origin: str) -> str:
+    """Validate a TellMesh origin URL (http/https, hostname, no userinfo/query/fragment)."""
+    parsed = urlsplit(origin)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"Unsupported TellMesh origin URL: {origin!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("TellMesh origin URL must not contain credentials")
+    if parsed.query or parsed.fragment or "?" in origin or "#" in origin:
+        raise ValueError("TellMesh origin URL must not contain query or fragment components")
+    return origin.rstrip("/")
+
+
+def _default_opener(req: Request, *, timeout: float):
+    """Open HTTP(S) request with redirect suppression and loopback proxy isolation."""
+    host = urlsplit(req.full_url).hostname
+    opener = build_opener(ProxyHandler({}), _NoRedirect()) if _is_loopback_host(host) else build_opener(_NoRedirect())
+    return opener.open(req, timeout=timeout)
+
+
+def fetch_resources(origin: str, token: str, *, timeout: float = 8.0, opener: Any = None) -> list[dict[str, Any]]:
+    """Read the manifests this bearer may see; validate origin and isolate default transport."""
+    clean_origin = _validate_origin(origin)
     headers = {"Accept": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})}
-    req = Request(f"{origin}/login/resources-api.php", headers=headers, method="GET")
-    with opener(req, timeout=timeout) as resp:
+    req = Request(f"{clean_origin}/login/resources-api.php", headers=headers, method="GET")
+    with (opener or _default_opener)(req, timeout=timeout) as resp:
         raw = resp.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
         raise ValueError("tellmesh resource list exceeds the size limit")

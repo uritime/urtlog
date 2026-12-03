@@ -209,3 +209,64 @@ def test_tellmesh_events_sync_fetch_ingest_and_cursor(tmp_path: Path) -> None:
     r2 = bus.call(uri, {}, actor="ops", roles=("ops",))["result"]
     assert r2["ingested"] == 0
     assert calls == [None, "evt_2001"]
+
+
+def test_fetch_tellmesh_urtlog_default_opener_hardening(monkeypatch) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.error import HTTPError
+    import pytest
+
+    leaked: list[dict[str, str]] = []
+
+    class _Sink(BaseHTTPRequestHandler):
+        def log_message(self, *_a: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:  # noqa: N802
+            leaked.append(dict(self.headers))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"")
+
+    class _Main(BaseHTTPRequestHandler):
+        def log_message(self, *_a: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.startswith("/redir/"):
+                self.send_response(302)
+                self.send_header("Location", f"{sink_url}/steal")
+                self.end_headers()
+                return
+            row = json.dumps({"event_id": "evt_live_1", "level": "info", "event": "ok"}).encode() + b"\n"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(row)))
+            self.end_headers()
+            self.wfile.write(row)
+
+    sink_srv = ThreadingHTTPServer(("127.0.0.1", 0), _Sink)
+    main_srv = ThreadingHTTPServer(("127.0.0.1", 0), _Main)
+    threading.Thread(target=sink_srv.serve_forever, daemon=True).start()
+    threading.Thread(target=main_srv.serve_forever, daemon=True).start()
+    sink_url = f"http://127.0.0.1:{sink_srv.server_port}"
+    main_url = f"http://127.0.0.1:{main_srv.server_port}"
+    try:
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+        rows = fetch_tellmesh_urtlog(main_url, "tok_secret")
+        assert len(rows) == 1 and rows[0]["event_id"] == "evt_live_1"
+
+        with pytest.raises(HTTPError) as exc_info:
+            fetch_tellmesh_urtlog(f"{main_url}/redir", "tok_secret")
+        assert exc_info.value.code == 302
+        assert leaked == []
+    finally:
+        main_srv.shutdown()
+        main_srv.server_close()
+        sink_srv.shutdown()
+        sink_srv.server_close()
+
+    for bad_origin in ("file:///tmp/events", "http://u:p@127.0.0.1:8080", "http://127.0.0.1:8080?q=1", "http://127.0.0.1:8080#f"):
+        with pytest.raises(ValueError):
+            fetch_tellmesh_urtlog(bad_origin, "tok_secret")

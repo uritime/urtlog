@@ -1,0 +1,29 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-146",
+  "summary": "fix(security): suppress redirects, isolate loopback proxies, and cap responses in cqrs_sink, tellmesh_resources, and tellmesh_events",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P1",
+    "origin": "regression"
+  },
+  "allowedPaths": [
+    "project/ticket-146/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/cqrs_sink.py",
+    "src/urtlog/tellmesh_events.py",
+    "src/urtlog/tellmesh_resources.py",
+    "tests/test_cqrs_sink.py",
+    "tests/test_tellmesh_resources.py",
+    "tests/test_uribus_attach.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

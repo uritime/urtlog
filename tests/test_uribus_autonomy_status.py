@@ -144,6 +144,34 @@ def test_component_status_cache_degraded_and_loopback_validation(tmp_path: Path)
         srv.server_close()
 
 
+def test_taskand_status_probes_healthz_and_checks_ok_flag(tmp_path: Path) -> None:
+    _CACHE.clear()
+    seen_paths: list[str] = []
+    ok_flag = True
+
+    def _handle(path: str) -> tuple[int, dict[str, Any]]:
+        seen_paths.append(path)
+        return 200, {"ok": ok_flag, "node": "nvidia", "version": "3.0.0"}
+
+    srv, base_url = _serve_health(_handle)
+    try:
+        with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+            facade = _facade(tmp_path, store, reg)
+            ctx = _ctx()
+            up = facade.uribus_call(ctx, {"uri": "proc://taskand/status", "arguments": {"url": base_url}})["result"]
+            assert seen_paths == ["/healthz"]
+            assert up["healthy"] is True and up["summary"]["ok"] is True
+
+            ok_flag = False
+            down = facade.uribus_call(
+                ctx, {"uri": "proc://taskand/status", "arguments": {"url": base_url, "bypass_cache": True}}
+            )["result"]
+            assert down["reachable"] is True and down["healthy"] is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_aggregate_autonomy_status_parallel_probes_and_mixed_health(tmp_path: Path) -> None:
     _CACHE.clear()
     srv, ok_url = _serve_health(lambda _p: (200, {"status": "ok", "version": "0.1.127"}))

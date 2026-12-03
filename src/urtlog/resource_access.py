@@ -77,6 +77,9 @@ _URIBUS_HANDLER_EFFECTS: dict[str, str] = {
     "proc://onedev/status": "observe",
     "proc://taskand/status": "observe",
     "proc://autonomy/status": "observe",
+    "proc://willman/blockers/summary": "observe",
+    "proc://uribus/eval/blockers": "observe",
+    "proc://subactor/repo/audit": "observe",
 }
 _LOCATOR = re.compile(r"\A[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9._~:/@%+-]{1,287}\Z")
 _IDENT_BAD = re.compile(r"[^a-z0-9._-]+")

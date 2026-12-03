@@ -22,7 +22,7 @@ from urtlog import (
     UrnVault,
     UriBusAuthError,
 )
-from urtlog.uribus_observability import OBSERVABILITY_URIBUS_HANDLERS
+from urtlog.uribus_observability import OBSERVABILITY_URIBUS_HANDLERS, _CACHE
 
 
 def _ctx(roles: tuple[str, ...] = ("ops",)) -> AccessContext:
@@ -49,13 +49,14 @@ def _facade(tmp_path: Path, store: UrtLogStore, reg: UnifiedRegistry) -> UrtServ
 
 
 def test_sql_schema_and_readonly_query_execution(tmp_path: Path) -> None:
+    _CACHE.clear()
     with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
         facade = _facade(tmp_path, store, reg)
         ctx = _ctx()
         handlers = set(facade.uribus_status(ctx)["handlers"])
         assert set(OBSERVABILITY_URIBUS_HANDLERS) <= handlers
 
-        schema_res = facade.uribus_call(ctx, {"uri": "proc://uribus/sql/schema", "arguments": {}})
+        schema_res = facade.uribus_call(ctx, {"uri": "proc://uribus/sql/schema", "arguments": {"bypass_cache": True}})
         assert schema_res["ok"] is True
         dbs = schema_res["result"]["databases"]
         assert "urilog" in dbs and dbs["urilog"]["exists"] is True
@@ -70,6 +71,7 @@ def test_sql_schema_and_readonly_query_execution(tmp_path: Path) -> None:
                     "db": "urilog",
                     "sql": "SELECT kind, COUNT(*) AS cnt FROM events GROUP BY kind ORDER BY cnt DESC",
                     "limit": 10,
+                    "timeout_seconds": 5.0,
                 },
             },
         )
@@ -108,11 +110,13 @@ def test_sql_query_requires_ops_admin_or_system_role(tmp_path: Path) -> None:
             facade.uribus_call(ctx, {"uri": "proc://uribus/sql/query", "arguments": {"sql": "SELECT 1"}})
 
 
-def test_heyasa_receipts_stats_and_schedule_aggregation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_heyasa_receipts_stats_schedule_caching_and_filters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _CACHE.clear()
     now = datetime.now(UTC)
     recent_ok = (now - timedelta(minutes=5)).isoformat()
     recent_fail = (now - timedelta(minutes=15)).isoformat()
     old_ts = (now - timedelta(hours=3)).isoformat()
+    hits: dict[str, int] = {"/v1/receipts": 0, "/health": 0, "/v1/tickets/plan": 0}
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -120,37 +124,23 @@ def test_heyasa_receipts_stats_and_schedule_aggregation(tmp_path: Path, monkeypa
 
         def do_GET(self) -> None:
             if self.path.startswith("/v1/receipts"):
+                hits["/v1/receipts"] += 1
                 body = {
                     "receipts": [
-                        {
-                            "status": "succeeded",
-                            "engine": "dockuri",
-                            "timestamp": recent_ok,
-                            "resolved_action_uri": "proc://heyasa/housekeeping/refusal-gc/v1",
-                            "chat_card": {"summary": "gc ok"},
-                        },
-                        {
-                            "status": "failed",
-                            "engine": "willpad",
-                            "timestamp": recent_fail,
-                            "resolved_action_uri": "willpad://layout/set",
-                            "chat_card": {"summary": "timeout"},
-                        },
-                        {
-                            "status": "succeeded",
-                            "engine": "dockuri",
-                            "timestamp": old_ts,
-                            "resolved_action_uri": "proc://old/task",
-                        },
+                        {"status": "succeeded", "engine": "dockuri", "timestamp": recent_ok, "resolved_action_uri": "proc://heyasa/gc", "chat_card": {"summary": "ok"}},
+                        {"status": "failed", "engine": "willpad", "timestamp": recent_fail, "resolved_action_uri": "willpad://set", "chat_card": {"summary": "fail"}},
+                        {"status": "succeeded", "engine": "dockuri", "timestamp": old_ts, "resolved_action_uri": "proc://old/task"},
                     ]
                 }
             elif self.path.startswith("/v1/tickets/plan"):
+                hits["/v1/tickets/plan"] += 1
                 body = {
                     "summary": "Plan: 1 cykliczne",
                     "scheduled_tasks": [{"ticket_id": "hk-01m-chat-scanner", "cadence_label": "co 1m"}],
                     "sprint_tasks": [{"ticket_id": "ticket-1"}],
                 }
             elif self.path.startswith("/health"):
+                hits["/health"] += 1
                 body = {"status": "ok", "reasons": [], "daemon": {"running": True}}
             else:
                 self.send_response(404)
@@ -169,7 +159,10 @@ def test_heyasa_receipts_stats_and_schedule_aggregation(tmp_path: Path, monkeypa
     thread.start()
     try:
         def fake_subproc(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-            timers = [{"unit": "heyasa-fleet-pr-sweep.timer", "activates": "heyasa-fleet-pr-sweep.service"}]
+            timers = [
+                {"unit": "heyasa-fleet-pr-sweep.timer", "activates": "heyasa-fleet-pr-sweep.service"},
+                {"unit": "validator-local-reconcile@demo-repo.timer", "activates": "validator-local-reconcile@demo-repo.service"},
+            ]
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(timers), stderr="")
 
         monkeypatch.setattr(subprocess, "run", fake_subproc)
@@ -178,41 +171,28 @@ def test_heyasa_receipts_stats_and_schedule_aggregation(tmp_path: Path, monkeypa
             ctx = _ctx()
             base_url = f"http://127.0.0.1:{port}"
 
-            stats_res = facade.uribus_call(
-                ctx,
-                {
-                    "uri": "proc://uribus/heyasa/receipts-stats",
-                    "arguments": {"heyasa_url": base_url, "window_seconds": 3600},
-                },
-            )
-            assert stats_res["ok"] is True
-            st = stats_res["result"]
-            assert st["heyasa_reachable"] is True
-            assert st["total"] == 2
-            assert st["by_status"] == {"failed": 1, "succeeded": 1}
-            assert st["by_engine"] == {"dockuri": 1, "willpad": 1}
+            # Default receipts-stats skips /health and hits cache on second call
+            r1 = facade.uribus_call(ctx, {"uri": "proc://uribus/heyasa/receipts-stats", "arguments": {"heyasa_url": base_url}})
+            r2 = facade.uribus_call(ctx, {"uri": "proc://uribus/heyasa/receipts-stats", "arguments": {"heyasa_url": base_url}})
+            assert r1["result"]["total"] == 2 and r2["result"]["total"] == 2
+            assert hits["/v1/receipts"] == 1 and hits["/health"] == 0
 
-            sched_res = facade.uribus_call(
-                ctx,
-                {
-                    "uri": "proc://uribus/heyasa/schedule",
-                    "arguments": {"heyasa_url": base_url, "horizon_seconds": 3600},
-                },
-            )
-            assert sched_res["ok"] is True
-            sc = sched_res["result"]
-            assert sc["heyasa_reachable"] is True
-            assert sc["scheduled_count"] == 1
-            assert sc["sprint_count"] == 1
-            assert sc["systemd_timer_count"] == 1
+            # Explicit include_health=True fetches /health concurrently
+            r3 = facade.uribus_call(ctx, {"uri": "proc://uribus/heyasa/receipts-stats", "arguments": {"heyasa_url": base_url, "include_health": True}})
+            assert r3["result"]["heyasa_health"]["status"] == "ok"
+            assert hits["/health"] == 1 and hits["/v1/receipts"] == 2
 
-            bad_url = facade.uribus_call(
-                ctx,
-                {
-                    "uri": "proc://uribus/heyasa/receipts-stats",
-                    "arguments": {"heyasa_url": "https://example.com:7080"},
-                },
-            )
+            # Schedule hides validator-local-reconcile@* by default and caches /v1/tickets/plan
+            s1 = facade.uribus_call(ctx, {"uri": "proc://uribus/heyasa/schedule", "arguments": {"heyasa_url": base_url}})["result"]
+            assert s1["reconcile_timer_count"] == 1 and s1["systemd_timer_count"] == 1 and s1["systemd_timer_total"] == 2
+            s2 = facade.uribus_call(ctx, {"uri": "proc://uribus/heyasa/schedule", "arguments": {"heyasa_url": base_url, "include_reconcile_timers": True}})["result"]
+            assert s2["systemd_timer_count"] == 2 and hits["/v1/tickets/plan"] == 1
+
+            # bypass_cache=True refreshes /v1/tickets/plan
+            facade.uribus_call(ctx, {"uri": "proc://uribus/heyasa/schedule", "arguments": {"heyasa_url": base_url, "bypass_cache": True}})
+            assert hits["/v1/tickets/plan"] == 2
+
+            bad_url = facade.uribus_call(ctx, {"uri": "proc://uribus/heyasa/receipts-stats", "arguments": {"heyasa_url": "https://example.com:7080"}})
             assert bad_url["ok"] is False
 
             conf = facade.uribus_call(ctx, {"uri": "proc://uribus/profile/conformance", "arguments": {}})

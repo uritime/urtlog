@@ -67,6 +67,10 @@ _URIBUS_HANDLER_EFFECTS: dict[str, str] = {
     "proc://uribus/device/discover": "read",
     "proc://uribus/app/discover": "read",
     "proc://uribus/code/discover": "read",
+    "proc://uribus/sql/schema": "observe",
+    "proc://uribus/sql/query": "read",
+    "proc://uribus/heyasa/receipts-stats": "observe",
+    "proc://uribus/heyasa/schedule": "observe",
 }
 _LOCATOR = re.compile(r"\A[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9._~:/@%+-]{1,287}\Z")
 _IDENT_BAD = re.compile(r"[^a-z0-9._-]+")

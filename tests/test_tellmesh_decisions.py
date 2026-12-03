@@ -17,7 +17,9 @@ from urtlog.dsl import format_utc_us
 from urtlog.service_permissions import CapabilityGrant, PermissionRequest, ServicePermissionEngine
 from urtlog.store import UrtLogStore
 from urtlog.tellmesh_decisions import (
+    _MAX_TELLMESH_RESPONSE_BYTES,
     TellMeshDecisionClient,
+    TellMeshDecisionError,
     escalate_permission_denial,
     grants_from_approved_decisions,
     infer_risk_class,
@@ -467,3 +469,56 @@ def test_strict_closed_loop_escalation_redaction_and_revocation_sync(tmp_path: P
             assert blocked.reason_code == "approval_receipt_revoked"
     finally:
         hub.close()
+
+
+def test_tellmesh_decision_client_loopback_proxy_bypass_redirect_block_and_size_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mode = {"kind": "ok"}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if mode["kind"] == "redirect":
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:9999/login/permissions-api.php")
+                self.end_headers()
+                return
+            if mode["kind"] == "oversized":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"items":[],"pad":"' + (b"x" * (_MAX_TELLMESH_RESPONSE_BYTES + 32)) + b'"}')
+                return
+            body = json.dumps({"ok": True, "items": []}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _fmt: str, *args: object) -> None:
+            return None
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+        client = TellMeshDecisionClient(f"http://127.0.0.1:{srv.server_port}", token="t", timeout_seconds=3.0)
+        assert client.list_decisions() == []
+
+        mode["kind"] = "redirect"
+        with pytest.raises(TellMeshDecisionError) as redir_exc:
+            client.list_decisions()
+        assert redir_exc.value.status_http == 302
+
+        mode["kind"] = "oversized"
+        with pytest.raises(TellMeshDecisionError) as size_exc:
+            client.list_decisions()
+        assert size_exc.value.code == "TELLMESH_RESPONSE_TOO_LARGE"
+        assert size_exc.value.status_http == 502
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2)

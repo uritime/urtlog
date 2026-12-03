@@ -1,0 +1,28 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-144",
+  "summary": "fix(security): suppress redirects, isolate loopback proxies, and cap HTTP reads in tellmesh_decisions, registry, and delegation_runtime",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P1",
+    "origin": "regression"
+  },
+  "allowedPaths": [
+    "project/ticket-144/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/delegation_runtime.py",
+    "src/urtlog/registry.py",
+    "src/urtlog/tellmesh_decisions.py",
+    "tests/test_delegation_runtime.py",
+    "tests/test_tellmesh_decisions.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

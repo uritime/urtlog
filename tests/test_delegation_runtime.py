@@ -424,3 +424,104 @@ def test_fetch_task_registry_loopback_only_and_http_roundtrip() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_task_registry_and_poa_registry_url_guards_redirects_and_size_caps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.error
+    from urtlog.delegation_runtime import _MAX_TASK_REGISTRY_BYTES
+    from urtlog.registry import _MAX_POA_REGISTRY_BYTES
+
+    for bad_url in (
+        "http://u:p@127.0.0.1:18799",
+        "http://127.0.0.1:18799?q=1",
+        "http://127.0.0.1:18799#f",
+    ):
+        with pytest.raises(ValueError, match="invalid loopback URTLog URL"):
+            fetch_task_registry(bad_url, {"task_id": "t-bad"})
+
+    reg_db = UnifiedRegistry(tmp_path / "poa-reg")
+    for bad_poa_url in (
+        "http://u:p@127.0.0.1:11437/v1/poa/registry",
+        "http://127.0.0.1:11437/v1/poa/registry#f",
+    ):
+        with pytest.raises(ValueError, match="loopback"):
+            reg_db.import_poa_registry_url(bad_poa_url)
+
+    mode = {"kind": "ok"}
+    reg = _sample_mcp_registry()
+    digest = hashlib.sha256(_canonical_json(reg).encode("utf-8")).hexdigest()
+    bundle = {
+        "schema": DELEGATION_SURFACE_SCHEMA,
+        "task_id": "http-task-2",
+        "principal": "coder-1",
+        "mcp_registry": reg,
+        "registry_digest": digest,
+        "registry_urn": f"ni:///sha-256;{digest}",
+    }
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if mode["kind"] == "redirect":
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:9999/v1/poa/registry")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"operations":[],"pad":"' + (b"x" * (_MAX_POA_REGISTRY_BYTES + 32)) + b'"}')
+
+        def do_POST(self) -> None:
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if mode["kind"] == "redirect":
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:9999/v1/delegation/mcp-registry")
+                self.end_headers()
+                return
+            if mode["kind"] == "oversized":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"schema":"x","pad":"' + (b"x" * (_MAX_TASK_REGISTRY_BYTES + 32)) + b'"}')
+                return
+            body = json.dumps(bundle).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_port}"
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+        enforcer = fetch_task_registry(base, {"task_id": "http-task-2"})
+        assert enforcer.registry_urn == f"ni:///sha-256;{digest}"
+
+        mode["kind"] = "redirect"
+        with pytest.raises(urllib.error.HTTPError) as exc_task_redir:
+            fetch_task_registry(base, {"task_id": "http-task-2"})
+        assert exc_task_redir.value.code == 302
+        with pytest.raises(urllib.error.HTTPError) as exc_poa_redir:
+            reg_db.import_poa_registry_url(f"{base}/v1/poa/registry")
+        assert exc_poa_redir.value.code == 302
+
+        mode["kind"] = "oversized"
+        with pytest.raises(ValueError, match="exceeded 1 MiB"):
+            fetch_task_registry(base, {"task_id": "http-task-2"})
+        with pytest.raises(ValueError, match="exceeded 1 MiB"):
+            reg_db.import_poa_registry_url(f"{base}/v1/poa/registry")
+    finally:
+        reg_db.close()
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2)

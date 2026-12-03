@@ -130,6 +130,26 @@ def test_uribus_routes_roles_and_audit(tmp_path):
             assert f"proc://uribus/device/queue/{op}" in audit
 
 
+def test_empty_lease_skips_redundant_audit_while_nonempty_lease_records_command_id(tmp_path):
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg)
+        ops, node = _ctx({"ops"}), _ctx({"node"}, "dispatcher")
+        journal = store.state_dir / "events.jsonl"
+
+        def call(ctx, op, **arguments):
+            return facade.uribus_call(ctx, {"uri": f"proc://uribus/device/queue/{op}", "arguments": arguments})
+
+        assert call(node, "lease", device="lenovo")["result"]["command"] is None
+        audit_before = journal.read_text(encoding="utf-8") if journal.exists() else ""
+        assert "URN_OUT(urn:uritime:device-queue:lenovo)" not in audit_before
+
+        queued = call(ops, "enqueue", device="lenovo", command={"type": "notify", "text": "ping"})["result"]
+        leased = call(node, "lease", device="lenovo")["result"]["command"]
+        assert leased["id"] == queued["id"]
+        audit_after = journal.read_text(encoding="utf-8")
+        assert f"URI(proc://uribus/device/queue/lease) URN_IN(urn:device:lenovo) URN_OUT(urn:uritime:device-command:{queued['id']})" in audit_after
+
+
 def test_empty_lease_poll_is_ephemeral_and_real_lease_audits_command_id(tmp_path: Path) -> None:
     with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
         facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg)

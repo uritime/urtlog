@@ -37,6 +37,7 @@ def test_rest_server_daemon_threads_and_handler_timeout(tmp_path: Path) -> None:
         server = build_rest_server(facade, host="127.0.0.1", port=0)
         try:
             assert server.daemon_threads is True
+            assert server.request_queue_size >= 128
             assert server.RequestHandlerClass.timeout == 15.0
         finally:
             server.server_close()

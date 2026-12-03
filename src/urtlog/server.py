@@ -686,6 +686,7 @@ class _LoopbackHTTPServer(ThreadingHTTPServer):
 
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 128
 
 
 def build_rest_server(

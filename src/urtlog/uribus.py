@@ -485,12 +485,12 @@ class UriBus:
         from .uribus_pilot import recovery_grant_allowed
         work_items: list[tuple[str, UrtEventRecord, str, dict[str, Any], CommandEnvelope]] = []
         with self._db_lock():
-            plans = self.store.query(ctx, kind="intent", source="uribus", limit=limit, order_asc=True)
+            plans = self.store.query(ctx, kind="intent", source="uribus", limit=limit, order_asc=False)
             settled = self.store.settled_plan_statuses(str(r["event_id"]) for r in plans) if plans else {}
             unsettled, recovered, skipped_unauthorized, skipped_details = [], [], [], []
             caller_roles = set(ctx.roles)
             skipped_claims: dict[str, str] = {}
-            for row in plans:
+            for row in reversed(plans):
                 pid = str(row["event_id"])
                 if pid in settled: continue
                 meta = row.get("metadata") or {}

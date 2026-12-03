@@ -30,8 +30,11 @@ from urtlog.uribus import UriBus
 
 
 class _StubTellMeshHub:
-    def __init__(self) -> None:
+    def __init__(self, *, redact_list: bool = False) -> None:
         self.items: dict[str, dict[str, Any]] = {}
+        self.redact_list = redact_list
+        self.claim_errors: set[str] = set()
+        self.claimed_ids: list[str] = []
         self.last_auth: str | None = None
         self._seq = 0
         self._lock = threading.Lock()
@@ -57,10 +60,20 @@ class _StubTellMeshHub:
                 if action == "list":
                     status_f = (qs.get("status") or [None])[0]
                     with hub._lock:
-                        items = [
+                        raw_items = [
                             dict(it) for it in hub.items.values()
                             if status_f in (None, "", "all") or it["status"] == status_f
                         ]
+                        if hub.redact_list:
+                            items = []
+                            for it in raw_items:
+                                row = {k: v for k, v in it.items() if k not in ("approval_receipt", "route_grant")}
+                                row["grant_available"] = (
+                                    it.get("status") == "approved" and bool(it.get("approval_receipt"))
+                                )
+                                items.append(row)
+                        else:
+                            items = raw_items
                     self._send(200, {"ok": True, "items": items})
                     return
                 self._send(404, {"ok": False, "error": "not found"})
@@ -72,6 +85,20 @@ class _StubTellMeshHub:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
                 action = (qs.get("action") or [body.get("action") or ""])[0]
+                if action == "claim":
+                    req_id = str(body.get("request_id") or "").strip()
+                    with hub._lock:
+                        hub.claimed_ids.append(req_id)
+                        if req_id in hub.claim_errors:
+                            self._send(409, {"ok": False, "code": "grant_unavailable", "error": "claim failed"})
+                            return
+                        it = hub.items.get(req_id)
+                        if it is None:
+                            self._send(404, {"ok": False, "error": "not found"})
+                            return
+                        claimed = dict(it)
+                    self._send(200, {"ok": True, "item": claimed})
+                    return
                 if action == "request":
                     with hub._lock:
                         hub._seq += 1
@@ -522,3 +549,171 @@ def test_tellmesh_decision_client_loopback_proxy_bypass_redirect_block_and_size_
         srv.shutdown()
         srv.server_close()
         t.join(timeout=2)
+
+
+def test_decisions_sync_claims_grant_available_and_normalizes_verified_signed_grant(
+    tmp_path: Path,
+) -> None:
+    hub = _StubTellMeshHub(redact_list=True)
+    secret = "placeholder-tellmesh-claim-secret"
+    verifier = ApprovalReceiptRegistry({"tellmesh.com": secret})
+    client = TellMeshDecisionClient(hub.origin, token="placeholder-client-bearer-token")
+    ctx = AccessContext(principal="heyasa", roles=frozenset({"assistant"}), max_sensitivity="internal")
+    req = PermissionRequest(
+        uri="proc://uribus/plan/uribus-plan-ab26648d",
+        subject_kind="service",
+        effect="write",
+        tenant="default",
+    )
+    try:
+        with closing(UrtLogStore(tmp_path / "store")) as store:
+            verifier.store = store
+            engine = ServicePermissionEngine([], store=store, receipt_verifier=verifier)
+            bus = UriBus(store, node_id="test-bus")
+            register_tellmesh_decision_handlers(bus, engine, client, receipt_verifier=verifier)
+
+            created = client.request_decision(
+                uri=req.uri,
+                summary="Approve plan resume for 7 days",
+                subject_kind="service",
+                effect="write",
+                risk_tier="medium",
+                risk_class="reversible",
+                source="heyasa",
+            )
+            req_id = created["item"]["request_id"]
+            token = _signed_token(
+                receipt_id="rcpt-claim-1",
+                principal="heyasa",
+                uri_pattern=req.uri,
+                effects=("write",),
+                secret=secret,
+                now=time.time(),
+                risk_class="reversible",
+            )
+            hub.approve(
+                req_id,
+                ttl_s=604800,
+                principal="heyasa",
+                approval_receipt=token,
+                require_approval_for_mutating=False,
+                approval_mode="verified_signed_grant",
+            )
+            sync = bus.call("proc://tellmesh/decisions/sync", {"tenant": "default"}, actor="heyasa", roles=("assistant",))
+            assert sync["result"]["ok"] is True
+            assert sync["result"]["strict_receipt_verification"] is True
+            assert sync["result"]["active_grants"] == 1
+            assert hub.claimed_ids == [req_id]
+            assert len(engine.grants) == 1
+            assert engine.grants[0].approval == "optional"
+            decision = engine.evaluate(ctx, req)
+            assert decision.allowed is True
+    finally:
+        hub.close()
+
+
+def test_verified_signed_grant_rejected_without_verifier_or_with_forged_receipt() -> None:
+    now = time.time()
+    secret = "placeholder-tellmesh-strict-secret"
+    verifier = ApprovalReceiptRegistry({"tellmesh.com": secret})
+    forged = _signed_token(
+        receipt_id="rcpt-forged-vsg",
+        principal="heyasa",
+        uri_pattern="proc://uribus/plan/test-plan",
+        effects=("write",),
+        secret="placeholder-wrong-forged-secret",
+        now=now,
+        risk_class="reversible",
+    )
+    route = {
+        "grant_id": "tellmesh-dec-vsg",
+        "subject_kind": "service",
+        "uri_pattern": "proc://uribus/plan/test-plan",
+        "allowed_effects": ["read", "write"],
+        "allowed_principals": ["heyasa"],
+        "require_approval_for_mutating": False,
+        "approval": "verified_signed_grant",
+        "tenant": "default",
+        "expires_at": "2099-01-01T00:00:00Z",
+    }
+    valid_token = _signed_token(
+        receipt_id="rcpt-valid-vsg",
+        principal="heyasa",
+        uri_pattern="proc://uribus/plan/test-plan",
+        effects=("write",),
+        secret=secret,
+        now=now,
+        risk_class="reversible",
+    )
+    assert grants_from_approved_decisions(
+        [{
+            "request_id": "dec_no_verifier",
+            "status": "approved",
+            "effect": "write",
+            "approval_receipt": valid_token,
+            "grant_expires_at": now + 600,
+            "route_grant": route,
+        }],
+        now_epoch=now,
+        receipt_verifier=None,
+    ) == ((), {})
+    assert grants_from_approved_decisions(
+        [{
+            "request_id": "dec_forged",
+            "status": "approved",
+            "effect": "write",
+            "approval_receipt": forged,
+            "grant_expires_at": now + 600,
+            "route_grant": route,
+        }],
+        now_epoch=now,
+        receipt_verifier=verifier,
+    ) == ((), {})
+
+
+def test_decisions_sync_skips_failed_claim_without_aborting_sibling_grants(tmp_path: Path) -> None:
+    hub = _StubTellMeshHub(redact_list=True)
+    secret = "placeholder-tellmesh-sibling-secret"
+    verifier = ApprovalReceiptRegistry({"tellmesh.com": secret})
+    client = TellMeshDecisionClient(hub.origin, token="placeholder-client-bearer-token")
+    try:
+        with closing(UrtLogStore(tmp_path / "store")) as store:
+            verifier.store = store
+            engine = ServicePermissionEngine([], store=store, receipt_verifier=verifier)
+            bus = UriBus(store, node_id="test-bus")
+            register_tellmesh_decision_handlers(bus, engine, client, receipt_verifier=verifier)
+
+            bad = client.request_decision(
+                uri="proc://uribus/plan/bad", summary="Bad claim", effect="write", risk_class="reversible"
+            )["item"]["request_id"]
+            good = client.request_decision(
+                uri="proc://uribus/plan/good", summary="Good claim", effect="write", risk_class="reversible"
+            )["item"]["request_id"]
+            hub.approve(
+                bad,
+                ttl_s=3600,
+                principal="heyasa",
+                approval_receipt=_signed_token(
+                    receipt_id="rcpt-bad", principal="heyasa", uri_pattern="proc://uribus/plan/bad",
+                    effects=("write",), secret=secret, now=time.time(), risk_class="reversible",
+                ),
+                approval_mode="verified_signed_grant",
+            )
+            hub.claim_errors.add(bad)
+            hub.approve(
+                good,
+                ttl_s=604800,
+                principal="heyasa",
+                approval_receipt=_signed_token(
+                    receipt_id="rcpt-good", principal="heyasa", uri_pattern="proc://uribus/plan/good",
+                    effects=("write",), secret=secret, now=time.time(), risk_class="reversible",
+                ),
+                approval_mode="verified_signed_grant",
+            )
+            sync = bus.call("proc://tellmesh/decisions/sync", {"tenant": "default"}, actor="heyasa", roles=("assistant",))
+            assert sync["result"]["ok"] is True
+            assert sync["result"]["active_grants"] == 1
+            assert good in sync["result"]["receipts"]
+            assert bad not in sync["result"]["receipts"]
+    finally:
+        hub.close()

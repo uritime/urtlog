@@ -80,6 +80,11 @@ _URIBUS_HANDLER_EFFECTS: dict[str, str] = {
     "proc://willman/blockers/summary": "observe",
     "proc://uribus/eval/blockers": "observe",
     "proc://subactor/repo/audit": "observe",
+    "proc://uribus/llm/providers/status": "observe",
+    "proc://uribus/validator/status": "observe",
+    "proc://uribus/wellman/fleet/conformance": "observe",
+    "proc://uribus/deployment/drift": "observe",
+    "proc://uribus/registry/list": "observe",
 }
 _LOCATOR = re.compile(r"\A[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9._~:/@%+-]{1,287}\Z")
 _IDENT_BAD = re.compile(r"[^a-z0-9._-]+")
@@ -257,7 +262,15 @@ def export_resource_access_catalog(
         ))
 
     if uribus is not None:
-        handlers = list((uribus.status() or {}).get("handlers") or ())
+        raw_handlers = list((uribus.status() or {}).get("handlers") or ())
+        # Export core UriBus routes ahead of extended observability probes when a tight catalog limit applies.
+        core_priority = {
+            "proc://uribus/system/ping": 0,
+            "proc://uribus/profile/conformance": 1,
+            "proc://uribus/decision/d1": 2,
+            "proc://uribus/device/discover": 3,
+        }
+        handlers = sorted(raw_handlers, key=lambda item: (core_priority.get(str(item), 10), str(item)))
         for pattern in handlers:
             address = str(pattern or "").strip()
             if "*" in address or not _safe_locator(address):

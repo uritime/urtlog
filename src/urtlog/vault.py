@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
+from tempfile import mkstemp
+import threading
 from typing import Any
 
 from .dsl import DataRef, VALID_SENSITIVITIES, res_prefix_path
@@ -24,8 +27,20 @@ class UrnVault:
         self.blobs_dir = self.root / "blobs"
         self.meta_dir = self.root / "meta"
         self.policy = policy or SecurityPolicy()
+        self._write_lock = threading.Lock()
         self.blobs_dir.mkdir(parents=True, exist_ok=True)
         self.meta_dir.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _atomic_write(path: Path, data: bytes) -> None:
+        fd, name = mkstemp(dir=path.parent, prefix=f".{path.name}.")
+        tmp = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def _meta_path(self, urn: str) -> Path:
         key = hashlib.sha256(urn.encode("utf-8")).hexdigest()
@@ -58,8 +73,6 @@ class UrnVault:
         ni_digest = compute_ni_sha256(raw)
         hex_digest = hashlib.sha256(raw).hexdigest()
         blob_path = self.blobs_dir / hex_digest
-        if not blob_path.exists():
-            blob_path.write_bytes(raw)
 
         meta = {
             "urn": urn,
@@ -76,7 +89,11 @@ class UrnVault:
             "allowed_roles": sorted(allowed_roles),
             "allowed_groups": sorted(allowed_groups),
         }
-        self._meta_path(urn).write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        meta_bytes = (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        with self._write_lock:
+            if not blob_path.exists():
+                self._atomic_write(blob_path, raw)
+            self._atomic_write(self._meta_path(urn), meta_bytes)
         return DataRef(urn=urn, digest=ni_digest, sensitivity=sensitivity)
 
     def get(

@@ -300,6 +300,7 @@ class UriBus:
         self._idem_locks: dict[str, threading.Lock] = {}
         self._unsubs: list[Callable[[], None]] = []
         self._lock = threading.RLock()
+        self._vault_lock = threading.Lock()
         self._db_lock_obj = store_lock if store_lock is not None else threading.RLock()
         if transport is not None: self.attach(transport)
         if register_builtins:
@@ -422,20 +423,22 @@ class UriBus:
         plan_id = f"uribus-plan-{command_id[:16]}"
         plan_rec = UrtEventRecord(event_id=plan_id, kind="intent", source="uribus", urt=UrtTime(at_us=_now_us()), uri=op_uri, status="planned", stage="commissioned", actor=actor, sensitivity=eff_sens, owner_principal=actor, causation_id=causation_id, run_id=command_id, parent_run_id=parent_run_id or command_id, summary=f"PLAN {op_uri.raw}", metadata={"tenant": eff_tenant, "arguments": args, "roles": list(roles), "idempotency_key": idempotency_key, "idem_id": idem_id, "input_digest": input_digest, "placement_mode": eff_place}, custody=Custody(commissioned_by=actor, executed_by=f"uribus:{self.node_id}"))
         cmd_env = self._command_for_plan(plan_rec, eff_tenant)
-        with self._db_lock():
-            if idem_id is None: self.store.append(plan_rec)
-            else:
-                claim = self._idempotency.claim(plan_rec, plan_only=plan_only)
-                if claim.status == "conflict": raise UriBusConflictError("IDEMPOTENCY_CONFLICT", "idempotency key reused with different arguments")
-                if claim.status == "in_progress": raise UriBusConflictError("IDEMPOTENCY_IN_PROGRESS", f"plan {claim.plan_event_id} is unsettled", retryable=True)
-                if claim.receipt is not None:
-                    if failure := _replayed_typed_error(claim.receipt): raise failure
-                    return {**claim.receipt, "replayed": True}
-                if claim.status == "expired": raise UriBusConflictError("IDEMPOTENCY_EXPIRED", "idempotency key refers to a retained reservation without its event")
-                if claim.plan_event_id != plan_id:
-                    if (saved := self.store.get_record(claim.plan_event_id)) is None:
-                        raise UriBusConflictError("IDEMPOTENCY_EXPIRED", "idempotency key refers to a retained reservation without its event")
-                    plan_rec, cmd_env = saved, self._command_for_plan(saved, eff_tenant)
+        if idem_id is None:
+            self.store.append(plan_rec)
+        else:
+            claim = self._idempotency.claim(plan_rec, plan_only=plan_only)
+            if claim.status == "conflict": raise UriBusConflictError("IDEMPOTENCY_CONFLICT", "idempotency key reused with different arguments")
+            if claim.status == "in_progress": raise UriBusConflictError("IDEMPOTENCY_IN_PROGRESS", f"plan {claim.plan_event_id} is unsettled", retryable=True)
+            if claim.receipt is not None:
+                if failure := _replayed_typed_error(claim.receipt): raise failure
+                return {**claim.receipt, "replayed": True}
+            if claim.status == "expired": raise UriBusConflictError("IDEMPOTENCY_EXPIRED", "idempotency key refers to a retained reservation without its event")
+            if claim.plan_event_id != plan_id:
+                with self._db_lock():
+                    saved = self.store.get_record(claim.plan_event_id)
+                if saved is None:
+                    raise UriBusConflictError("IDEMPOTENCY_EXPIRED", "idempotency key refers to a retained reservation without its event")
+                plan_rec, cmd_env = saved, self._command_for_plan(saved, eff_tenant)
         if plan_only:
             return {"schema": URIBUS_SCHEMA, "ok": True, "status": "planned", "uri": op_uri.raw, "tenant": eff_tenant, "command_id": plan_rec.run_id, "plan_event_id": plan_rec.event_id, "node": self.node_id, "replayed": plan_rec.event_id != plan_id}
         return self._finish_execution(plan_rec, cmd_env, roles=roles, idem_id=idem_id, input_digest=input_digest)
@@ -464,14 +467,14 @@ class UriBus:
         receipt: dict[str, Any] = {"schema": URIBUS_SCHEMA, "ok": ok, "status": "succeeded" if ok else "failed", "uri": plan_rec.uri.raw, "tenant": cmd_env.tenant, "actor": cmd_env.actor, "command_id": cmd_env.command_id, "plan_event_id": plan_rec.event_id, "log_event_id": log_id, "node": self.node_id, "subject": subj, "replayed": False, ("result" if ok else "error"): result if ok else err_dict}
         if preobserved_result is not None and ok: receipt["reconciled_from_source"] = True
         handler = self._match_handler(plan_rec.uri.raw)
-        with self._db_lock():
+        with self._vault_lock:
             result_ref, stored_receipt = store_uribus_result_in_vault(self.vault, tenant=cmd_env.tenant, plan_id=plan_rec.event_id, sensitivity=plan_rec.sensitivity, actor=cmd_env.actor, receipt=receipt, result=result, force_vault=bool(handler and handler.get("store_result_in_vault"))) if ok else (None, receipt)
-            digest = f"sha256:{hashlib.sha256(canonical_bus_bytes(receipt)).hexdigest()}"
-            outputs: list[DataRef] = [DataRef(urn=f"urn:uribus:{cmd_env.tenant}:receipt:{plan_rec.event_id}", role="receipt", digest=digest, sensitivity=plan_rec.sensitivity)]
-            if result_ref is not None: outputs.append(result_ref)
-            log_rec = UrtEventRecord(event_id=log_id, kind="log", source="uribus", urt=UrtTime(at_us=max(_now_us(), plan_rec.urt.at_us + 1)), uri=plan_rec.uri, outputs=tuple(outputs), status="succeeded" if ok else "failed", stage="completed", log_type="lifecycle" if ok else "error", actor=f"uribus:{self.node_id}", sensitivity=plan_rec.sensitivity, owner_principal=cmd_env.actor, causation_id=plan_rec.event_id, run_id=cmd_env.command_id, parent_run_id=plan_rec.parent_run_id, summary=f"LOG {plan_rec.uri.raw} -> {'succeeded' if ok else err_dict['code']}", metadata={"tenant": cmd_env.tenant, "idem_id": idem_id, "input_digest": input_digest, "receipt": stored_receipt}, custody=Custody(commissioned_by=cmd_env.actor, executed_by=f"uribus:{self.node_id}"))
-            if idem_id is None: self.store.append(log_rec)
-            else: self._idempotency.finish(log_rec)
+        digest = f"sha256:{hashlib.sha256(canonical_bus_bytes(receipt)).hexdigest()}"
+        outputs: list[DataRef] = [DataRef(urn=f"urn:uribus:{cmd_env.tenant}:receipt:{plan_rec.event_id}", role="receipt", digest=digest, sensitivity=plan_rec.sensitivity)]
+        if result_ref is not None: outputs.append(result_ref)
+        log_rec = UrtEventRecord(event_id=log_id, kind="log", source="uribus", urt=UrtTime(at_us=max(_now_us(), plan_rec.urt.at_us + 1)), uri=plan_rec.uri, outputs=tuple(outputs), status="succeeded" if ok else "failed", stage="completed", log_type="lifecycle" if ok else "error", actor=f"uribus:{self.node_id}", sensitivity=plan_rec.sensitivity, owner_principal=cmd_env.actor, causation_id=plan_rec.event_id, run_id=cmd_env.command_id, parent_run_id=plan_rec.parent_run_id, summary=f"LOG {plan_rec.uri.raw} -> {'succeeded' if ok else err_dict['code']}", metadata={"tenant": cmd_env.tenant, "idem_id": idem_id, "input_digest": input_digest, "receipt": stored_receipt}, custody=Custody(commissioned_by=cmd_env.actor, executed_by=f"uribus:{self.node_id}"))
+        if idem_id is None: self.store.append(log_rec)
+        else: self._idempotency.finish(log_rec)
         if self.transport is not None:
             msg = {"subject": subj, "record": log_rec.to_dict(), "receipt": stored_receipt}
             self.transport.publish(subj, self.signer.sign(msg) if self.signer is not None else msg)
@@ -480,6 +483,7 @@ class UriBus:
 
     def recover_unsettled_plans(self, ctx: AccessContext, *, tenant: str | None = None, reexecute: bool = False, limit: int = 200) -> dict[str, Any]:
         from .uribus_pilot import recovery_grant_allowed
+        work_items: list[tuple[str, UrtEventRecord, str, dict[str, Any], CommandEnvelope]] = []
         with self._db_lock():
             plans = self.store.query(ctx, kind="intent", source="uribus", limit=limit, order_asc=True)
             settled = self.store.settled_plan_statuses(str(r["event_id"]) for r in plans) if plans else {}
@@ -503,26 +507,29 @@ class UriBus:
                     skipped_unauthorized.append(pid)
                     skipped_details.append({"event_id": pid, "uri": plan_rec.uri.raw, "tenant": row_tenant, "owner_principal": plan_rec.owner_principal, "reason": "placement_local_only"})
                     continue
-                reconcile_fn, idem_id = handler.get("reconcile_fn"), meta.get("idem_id")
-                input_digest = str(meta.get("input_digest") or "")
-                if idem_id is not None:
-                    # A live or ambiguous prior execution can still be in flight. Recovery
-                    # only acquires plans explicitly persisted without starting a handler.
-                    claim = self._idempotency.claim(plan_rec, plan_only=True)
-                    if claim.status == "planned" and claim.plan_event_id == pid:
-                        claim = self._idempotency.claim(plan_rec)
-                    if claim.status != "acquired":
-                        skipped_claims[pid] = claim.status
-                        continue
-                preobserved = reconcile_fn(cmd_env.arguments, cmd_env) if reconcile_fn is not None else None
-                pre = preobserved if (preobserved is not None and preobserved[0]) else None
-                recovered.append(self._finish_execution(plan_rec, cmd_env, roles=caller_roles, idem_id=idem_id, input_digest=input_digest, preobserved_result=pre))
-            return {
-                "schema": "uritime.uribus.recovery/v1", "inspected": len(plans), "unsettled_count": len(unsettled),
-                "recovered_count": len(recovered), "unsettled": unsettled, "recovered": recovered,
-                "skipped_unauthorized": skipped_unauthorized, "skipped_unauthorized_details": skipped_details,
-                "skipped_claims": skipped_claims,
-            }
+                work_items.append((pid, plan_rec, row_tenant, handler, cmd_env))
+        for pid, plan_rec, _row_tenant, handler, cmd_env in work_items:
+            meta = plan_rec.metadata
+            reconcile_fn, idem_id = handler.get("reconcile_fn"), meta.get("idem_id")
+            input_digest = str(meta.get("input_digest") or "")
+            if idem_id is not None:
+                # A live or ambiguous prior execution can still be in flight. Recovery
+                # only acquires plans explicitly persisted without starting a handler.
+                claim = self._idempotency.claim(plan_rec, plan_only=True)
+                if claim.status == "planned" and claim.plan_event_id == pid:
+                    claim = self._idempotency.claim(plan_rec)
+                if claim.status != "acquired":
+                    skipped_claims[pid] = claim.status
+                    continue
+            preobserved = reconcile_fn(cmd_env.arguments, cmd_env) if reconcile_fn is not None else None
+            pre = preobserved if (preobserved is not None and preobserved[0]) else None
+            recovered.append(self._finish_execution(plan_rec, cmd_env, roles=caller_roles, idem_id=idem_id, input_digest=input_digest, preobserved_result=pre))
+        return {
+            "schema": "uritime.uribus.recovery/v1", "inspected": len(plans), "unsettled_count": len(unsettled),
+            "recovered_count": len(recovered), "unsettled": unsettled, "recovered": recovered,
+            "skipped_unauthorized": skipped_unauthorized, "skipped_unauthorized_details": skipped_details,
+            "skipped_claims": skipped_claims,
+        }
 
     def enqueue(self, subject: str, payload: dict[str, Any], *, urgent: bool = False) -> LanePriority: return self.lanes.push(subject, payload, urgent=urgent)
     def drain_all(self) -> list[tuple[LanePriority, str, dict[str, Any]]]:

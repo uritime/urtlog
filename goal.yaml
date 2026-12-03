@@ -33,7 +33,7 @@ strategies:
   python:
     test: python -m pytest -q
     build: python -m build
-    publish: python -m twine upload --skip-existing --non-interactive dist/uritime_urtlog-{version}* dist/uritime-urtlog-{version}*
+    publish: python -m twine upload --skip-existing --non-interactive dist/uritime_urtlog-{version}*
     publish_enabled: true
 registries:
   pypi:

@@ -71,6 +71,12 @@ _URIBUS_HANDLER_EFFECTS: dict[str, str] = {
     "proc://uribus/sql/query": "read",
     "proc://uribus/heyasa/receipts-stats": "observe",
     "proc://uribus/heyasa/schedule": "observe",
+    "proc://heyasa/status": "observe",
+    "proc://willman/status": "observe",
+    "proc://planfile/status": "observe",
+    "proc://onedev/status": "observe",
+    "proc://taskand/status": "observe",
+    "proc://autonomy/status": "observe",
 }
 _LOCATOR = re.compile(r"\A[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9._~:/@%+-]{1,287}\Z")
 _IDENT_BAD = re.compile(r"[^a-z0-9._-]+")

@@ -228,7 +228,13 @@ def register_device_queue_handlers(facade: Any, ctx_resolver: Any) -> DeviceComm
             ctx, args = ctx_resolver(envelope), dict(arguments)
             result = fn(ctx, args)
             if audited:
-                command_id = result.get("id") if isinstance(result, dict) else None
+                if name == "lease":
+                    leased = result.get("command") if isinstance(result, dict) else None
+                    if not isinstance(leased, dict):
+                        return result
+                    command_id = leased.get("id")
+                else:
+                    command_id = result.get("id") if isinstance(result, dict) else None
                 _audit(facade, ctx, name, _device(args.get("device")), command_id)
             return result
         bus.register_handler(f"proc://uribus/device/queue/{name}", handler, allowed_roles=roles,

@@ -327,3 +327,87 @@ def test_device_queue_handlers_are_concurrent_io_and_do_not_hold_store_lock(
             release.set()
             server.shutdown()
             server.server_close()
+
+
+def test_device_queue_calls_do_not_stall_behind_locked_uribus_handler(tmp_path: Path) -> None:
+    from urtlog import AccessContext
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg, catalog=PolyglotUriCatalog())
+
+        def slow_locked(_args: dict, _env: object) -> dict:
+            entered.set()
+            assert release.wait(timeout=3.0)
+            return {"ok": True}
+
+        facade.uribus.register_handler(
+            "proc://uritime/slow-locked/v1",
+            slow_locked,
+            allowed_roles={"assistant", "ops"},
+            concurrent_io=False,
+        )
+        ops_ctx = AccessContext(
+            principal="heyasa-device-dispatcher",
+            roles=frozenset({"assistant", "ops", "node"}),
+            groups=frozenset({"ops", "tellmesh"}),
+        )
+        server = build_rest_server(facade, host="127.0.0.1", port=0, default_ctx=ops_ctx)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        try:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                slow_fut = pool.submit(
+                    _post_json,
+                    f"{base}/v1/uribus/call",
+                    {"uri": "proc://uritime/slow-locked/v1", "arguments": {}},
+                    timeout=5.0,
+                )
+                assert entered.wait(timeout=2.0)
+
+                started = time.monotonic()
+                e_code, e_body = _post_json(
+                    f"{base}/v1/uribus/call",
+                    {
+                        "uri": "proc://uribus/device/queue/enqueue",
+                        "arguments": {"device": "lenovo", "command": {"type": "notify", "text": "ping"}},
+                    },
+                    timeout=1.5,
+                )
+                cmd_id = e_body["result"]["id"]
+                l_code, l_body = _post_json(
+                    f"{base}/v1/uribus/call",
+                    {"uri": "proc://uribus/device/queue/lease", "arguments": {"device": "lenovo"}},
+                    timeout=1.5,
+                )
+                a_code, a_body = _post_json(
+                    f"{base}/v1/uribus/call",
+                    {
+                        "uri": "proc://uribus/device/queue/ack",
+                        "arguments": {"device": "lenovo", "command_id": cmd_id, "ok": True},
+                    },
+                    timeout=1.5,
+                )
+                q_code, q_body = _post_json(
+                    f"{base}/v1/uribus/call",
+                    {"uri": "proc://uribus/device/queue/list", "arguments": {"device": "lenovo", "include_finished": True}},
+                    timeout=1.5,
+                )
+                elapsed = time.monotonic() - started
+
+                assert (e_code, e_body.get("ok")) == (200, True)
+                assert (l_code, l_body.get("ok"), (l_body.get("result") or {}).get("command", {}).get("id")) == (200, True, cmd_id)
+                assert (a_code, a_body.get("ok"), (a_body.get("result") or {}).get("status")) == (200, True, "done")
+                assert (q_code, q_body.get("ok")) == (200, True)
+                assert elapsed < 1.5 and not slow_fut.done()
+
+                release.set()
+                s_code, s_body = slow_fut.result(timeout=3.0)
+                assert (s_code, s_body.get("ok")) == (200, True)
+        finally:
+            release.set()
+            server.shutdown()
+            server.server_close()

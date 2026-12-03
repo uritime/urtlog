@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -13,9 +14,29 @@ from tempfile import mkstemp
 import time
 from typing import Any, Iterator, Protocol, Sequence
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .chain import GENESIS, link_hash
+
+_MAX_CLICKHOUSE_RESPONSE_BYTES = 1024 * 1024
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    """Reject HTTP redirects so ClickHouse credentials cannot leak across hops."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    """Return True when host resolves cleanly to a loopback address."""
+    text = (host or "").strip().lower()
+    if text in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    try:
+        return bool(ipaddress.ip_address(text).is_loopback)
+    except ValueError:
+        return False
 
 _VALID_SYNC_COMMIT = frozenset({"on", "local", "off", "remote_write"})
 _EVENT_FIELDS = (
@@ -259,8 +280,11 @@ class ClickHouseHttpSink:
             headers["X-ClickHouse-User"] = self.user
         if self.password is not None:
             headers["X-ClickHouse-Key"] = self.password
-        with urlopen(Request(url, data=body, headers=headers, method="POST"), timeout=self.timeout_seconds) as resp:
-            resp.read()
+        host = urlsplit(self.endpoint_url).hostname
+        opener = build_opener(ProxyHandler({}), _NoRedirect()) if _is_loopback_host(host) else build_opener(_NoRedirect())
+        with opener.open(Request(url, data=body, headers=headers, method="POST"), timeout=self.timeout_seconds) as resp:
+            if len(resp.read(_MAX_CLICKHOUSE_RESPONSE_BYTES + 1)) > _MAX_CLICKHOUSE_RESPONSE_BYTES:
+                raise ValueError("ClickHouse response exceeded size limit")
 
     def ensure_schema(self) -> None:
         for ddl in CLICKHOUSE_SCHEMA_SQL:

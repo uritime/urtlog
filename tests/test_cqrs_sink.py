@@ -269,3 +269,76 @@ def test_watermark_atomic_persistence_and_symlink_rejection(tmp_path: Path) -> N
     ndjson_sym.symlink_to(tmp_path)
     with pytest.raises(ValueError, match="symlink"):
         NdjsonPartitionSink(ndjson_sym).ensure_schema()
+
+
+def test_clickhouse_http_sink_blocks_redirects_bypasses_loopback_proxy_and_caps_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urtlog.cqrs_sink as cqrs_sink_mod
+
+    leaked_headers: list[dict[str, str]] = []
+    mode = {"action": "ok"}
+
+    class _SinkHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length > 0:
+                self.rfile.read(length)
+            leaked_headers.append(dict(self.headers))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *_a: object) -> None:
+            return None
+
+    class _MainHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length > 0:
+                self.rfile.read(length)
+            if mode["action"] == "redirect":
+                self.send_response(302)
+                self.send_header("Location", sink_url)
+                self.end_headers()
+            elif mode["action"] == "big":
+                payload = b"x" * 128
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+        def log_message(self, *_a: object) -> None:
+            return None
+
+    sink_srv = ThreadingHTTPServer(("127.0.0.1", 0), _SinkHandler)
+    main_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MainHandler)
+    threading.Thread(target=sink_srv.serve_forever, daemon=True).start()
+    threading.Thread(target=main_srv.serve_forever, daemon=True).start()
+    sink_url = f"http://127.0.0.1:{sink_srv.server_port}"
+    main_url = f"http://127.0.0.1:{main_srv.server_port}"
+    try:
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+        ch = ClickHouseHttpSink(main_url, user="writer", password="test-ch-placeholder")
+        ch._post("SELECT 1")
+
+        mode["action"] = "redirect"
+        with pytest.raises(HTTPError) as exc_info:
+            ch._post("SELECT 1")
+        assert exc_info.value.code == 302
+        assert leaked_headers == []
+
+        mode["action"] = "big"
+        monkeypatch.setattr(cqrs_sink_mod, "_MAX_CLICKHOUSE_RESPONSE_BYTES", 32)
+        with pytest.raises(ValueError, match="exceeded size limit"):
+            ch._post("SELECT 1")
+    finally:
+        main_srv.shutdown()
+        main_srv.server_close()
+        sink_srv.shutdown()
+        sink_srv.server_close()

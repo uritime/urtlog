@@ -572,7 +572,11 @@ def _narrow_input_schema(
 
     if props:
         cleaned["properties"] = props
-    cleaned["additionalProperties"] = False
+        cleaned["additionalProperties"] = False
+    elif isinstance(raw_schema, Mapping):
+        cleaned["additionalProperties"] = (
+            bool(raw_schema["additionalProperties"]) if "additionalProperties" in raw_schema else False
+        )
     return cleaned
 
 
@@ -785,6 +789,7 @@ def compile_task_mcp_registry(
                     sensitivity=eff_sens,
                     run_id=task.task_id,
                     commissioned_by=task.commissioned_by or ctx.principal,
+                    verify_payload_hash=bool(task.payload_preview),
                 ),
             )
             if not decision.allowed:

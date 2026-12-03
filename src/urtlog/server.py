@@ -57,6 +57,7 @@ from .table_view import (
 )
 from .uribus import PayloadTooLargeError, UriBus, UriBusAuthError, UriBusError
 from .uribus_device_queue import DEVICE_QUEUE_HANDLERS
+from .uribus_observability import OBSERVABILITY_URIBUS_HANDLERS
 from .uribus_task_bridge import active_caller_context, register_facade_uribus_handlers
 
 
@@ -181,6 +182,7 @@ class UrtServiceFacade:
             "proc://tellmesh/resources/sync",
             "proc://tellmesh/events/sync",
             *DEVICE_QUEUE_HANDLERS,
+            *OBSERVABILITY_URIBUS_HANDLERS,
         )
 
     def uribus_status(self, ctx: AccessContext) -> dict[str, Any]:

@@ -1,0 +1,31 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-156",
+  "summary": "Add UriBus autonomy diagnostics handlers and taskand healthz path",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-156/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/resource_access.py",
+    "src/urtlog/server.py",
+    "src/urtlog/uribus_autonomy_diagnostics.py",
+    "src/urtlog/uribus_autonomy_status.py",
+    "src/urtlog/uribus_task_bridge.py",
+    "tests/test_uribus_autonomy_diagnostics.py",
+    "tests/test_uribus_autonomy_status.py",
+    "tests/test_uribus_domain_routes.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

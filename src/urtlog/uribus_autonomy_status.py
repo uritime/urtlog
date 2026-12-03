@@ -24,7 +24,7 @@ AUTONOMY_STATUS_HANDLERS: tuple[str, ...] = (
 _MAX_HTTP_BYTES = 1024 * 1024
 _CACHE_TTL_SECONDS = 5.0
 _HEALTHY_STATUSES = frozenset({"ok", "healthy", "ready", "up"})
-_SUMMARY_KEYS = ("status", "ready", "version", "fenced", "workers", "pid")
+_SUMMARY_KEYS = ("status", "ready", "ok", "version", "fenced", "workers", "pid")
 
 
 @dataclass(frozen=True)
@@ -43,7 +43,7 @@ _COMPONENT_SPECS: dict[str, _ComponentSpec] = {
         _ComponentSpec("willman", "proc://willman/status", "WILLMAN_BASE_URL", "http://127.0.0.1:8780"),
         _ComponentSpec("planfile", "proc://planfile/status", "PLANFILE_BASE_URL", "http://127.0.0.1:18769"),
         _ComponentSpec("onedev", "proc://onedev/status", "ONEDEV_WEB_AGENT_URL", "http://127.0.0.1:6612"),
-        _ComponentSpec("taskand", "proc://taskand/status", "TASKAND_MCP_GATEWAY_URL", "http://127.0.0.1:8082"),
+        _ComponentSpec("taskand", "proc://taskand/status", "TASKAND_MCP_GATEWAY_URL", "http://127.0.0.1:8082", health_path="/healthz"),
     )
 }
 
@@ -110,10 +110,10 @@ def _validate_loopback_url(raw_url: str) -> str:
 
 
 def _is_healthy_payload(http_status: int, payload: dict[str, Any]) -> bool:
-    if http_status != 200:
+    if http_status != 200 or payload.get("ok") is False or payload.get("ready") is False:
         return False
     status_val = str(payload.get("status", "ok")).strip().lower()
-    return status_val in _HEALTHY_STATUSES and payload.get("ready") is not False
+    return status_val in _HEALTHY_STATUSES
 
 
 def _probe_component(component: str, args: dict[str, Any]) -> dict[str, Any]:

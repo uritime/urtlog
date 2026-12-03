@@ -56,6 +56,7 @@ from .table_view import (
     resolve_terminal_width,
 )
 from .uribus import PayloadTooLargeError, UriBus, UriBusAuthError, UriBusError
+from .uribus_autonomy_diagnostics import AUTONOMY_DIAGNOSTICS_HANDLERS
 from .uribus_autonomy_status import AUTONOMY_STATUS_HANDLERS
 from .uribus_device_queue import DEVICE_QUEUE_HANDLERS
 from .uribus_observability import OBSERVABILITY_URIBUS_HANDLERS
@@ -185,6 +186,7 @@ class UrtServiceFacade:
             *DEVICE_QUEUE_HANDLERS,
             *OBSERVABILITY_URIBUS_HANDLERS,
             *AUTONOMY_STATUS_HANDLERS,
+            *AUTONOMY_DIAGNOSTICS_HANDLERS,
         )
 
     def uribus_status(self, ctx: AccessContext) -> dict[str, Any]:

@@ -134,16 +134,76 @@ def test_empty_lease_skips_redundant_audit_while_nonempty_lease_records_command_
     with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
         facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg)
         ops, node = _ctx({"ops"}), _ctx({"node"}, "dispatcher")
+        journal = store.state_dir / "events.jsonl"
 
         def call(ctx, op, **arguments):
             return facade.uribus_call(ctx, {"uri": f"proc://uribus/device/queue/{op}", "arguments": arguments})
 
         assert call(node, "lease", device="lenovo")["result"]["command"] is None
-        audit_before = (store.state_dir / "events.jsonl").read_text(encoding="utf-8")
+        audit_before = journal.read_text(encoding="utf-8") if journal.exists() else ""
         assert "URN_OUT(urn:uritime:device-queue:lenovo)" not in audit_before
 
         queued = call(ops, "enqueue", device="lenovo", command={"type": "notify", "text": "ping"})["result"]
         leased = call(node, "lease", device="lenovo")["result"]["command"]
         assert leased["id"] == queued["id"]
-        audit_after = (store.state_dir / "events.jsonl").read_text(encoding="utf-8")
+        audit_after = journal.read_text(encoding="utf-8")
         assert f"URI(proc://uribus/device/queue/lease) URN_IN(urn:device:lenovo) URN_OUT(urn:uritime:device-command:{queued['id']})" in audit_after
+
+
+def test_empty_lease_poll_is_ephemeral_and_real_lease_audits_command_id(tmp_path: Path) -> None:
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg)
+        ops, node = _ctx({"ops"}), _ctx({"node"}, "dispatcher")
+        journal = store.state_dir / "events.jsonl"
+
+        # Empty polls take ephemeral fast-path: zero PLAN/LOG rows written.
+        for _ in range(3):
+            empty = facade.uribus_call(node, {"uri": "proc://uribus/device/queue/lease", "arguments": {"device": "lenovo"}})
+            assert empty["ok"] is True
+            assert empty["ephemeral"] is True
+            assert empty["plan_event_id"] is None
+            assert empty["log_event_id"] is None
+            assert empty["result"] == {"command": None}
+        assert not journal.exists()
+        assert store.query(ops, limit=20) == []
+
+        # plan_only=True and idempotency_key retain full durable execution semantics.
+        planned = facade.uribus_call(
+            node,
+            {"uri": "proc://uribus/device/queue/lease", "arguments": {"device": "lenovo"}, "plan_only": True},
+        )
+        assert planned["plan_event_id"] is not None
+        assert not planned.get("ephemeral")
+
+        idem = facade.uribus_call(
+            node,
+            {"uri": "proc://uribus/device/queue/lease", "arguments": {"device": "lenovo"}, "idempotency_key": "lease-idem-1"},
+        )
+        assert idem["plan_event_id"] is not None
+        assert idem["log_event_id"] is not None
+        assert not idem.get("ephemeral")
+
+        # Enqueue and lease a real command -> full audit & real URN_OUT(urn:uritime:device-command:<id>).
+        enq = facade.uribus_call(
+            ops,
+            {"uri": "proc://uribus/device/queue/enqueue", "arguments": {"device": "lenovo", "command": {"type": "notify", "text": "real"}}},
+        )
+        cmd_id = enq["result"]["id"]
+        leased = facade.uribus_call(node, {"uri": "proc://uribus/device/queue/lease", "arguments": {"device": "lenovo"}})
+        assert leased["ok"] is True
+        assert not leased.get("ephemeral")
+        assert "reconciled_from_source" not in leased
+        assert leased["plan_event_id"] is not None
+        assert leased["log_event_id"] is not None
+        assert leased["result"]["command"]["id"] == cmd_id
+
+        journal_lines = journal.read_text(encoding="utf-8").splitlines()
+        assert any(
+            "proc://uribus/device/queue/lease" in line and f"urn:uritime:device-command:{cmd_id}" in line
+            for line in journal_lines
+        )
+
+        # Unauthorized call fails closed AND persists audit trail.
+        with pytest.raises(UriBusAuthError):
+            facade.uribus_call(ops, {"uri": "proc://uribus/device/queue/lease", "arguments": {"device": "lenovo"}})
+        assert "STATUS(failed)" in journal.read_text(encoding="utf-8")

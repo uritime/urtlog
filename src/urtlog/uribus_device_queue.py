@@ -17,9 +17,10 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .dsl import parse_dsl_line
 
@@ -67,6 +68,7 @@ class DeviceCommandQueue:
         self.clock = clock
         self._lock = threading.Lock()
         with self._db() as db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS commands (
                     id TEXT PRIMARY KEY, device TEXT NOT NULL, lane INTEGER NOT NULL,
@@ -79,10 +81,17 @@ class DeviceCommandQueue:
                     device TEXT PRIMARY KEY, held_by TEXT NOT NULL, reason TEXT NOT NULL, held_at REAL NOT NULL);
             """)
 
-    def _db(self) -> sqlite3.Connection:
+    @contextmanager
+    def _db(self) -> Iterator[sqlite3.Connection]:
         db = sqlite3.connect(self.path, timeout=10.0)
         db.row_factory = sqlite3.Row
-        return db
+        try:
+            db.execute("PRAGMA busy_timeout=5000")
+            db.execute("PRAGMA synchronous=NORMAL")
+            with db:
+                yield db
+        finally:
+            db.close()
 
     @staticmethod
     def _row(row: sqlite3.Row) -> dict[str, Any]:
@@ -91,6 +100,14 @@ class DeviceCommandQueue:
         return out
 
     def _expire(self, db: sqlite3.Connection, device: str, now: float) -> None:
+        has_expired = db.execute(
+            "SELECT 1 FROM commands WHERE device=? AND ("
+            "(status='queued' AND expires_at<=?) OR (status='leased' AND lease_until<=?)"
+            ") LIMIT 1",
+            (device, now, now),
+        ).fetchone()
+        if has_expired is None:
+            return
         db.execute("UPDATE commands SET status='expired', updated_at=? "
                    "WHERE device=? AND status='queued' AND expires_at<=?", (now, device, now))
         # A lease that outlived its window returns to the queue (or expires).
@@ -223,22 +240,33 @@ def register_device_queue_handlers(facade: Any, ctx_resolver: Any) -> DeviceComm
     queue = DeviceCommandQueue(facade.store.state_dir)
     bus = facade.uribus
 
-    def op(name: str, roles: tuple[str, ...], fn: Callable[[Any, dict[str, Any]], Any], audited: bool = True) -> None:
+    def op(
+        name: str,
+        roles: tuple[str, ...],
+        fn: Callable[[Any, dict[str, Any]], Any],
+        audited: bool = True,
+        ephemeral_if: Callable[[Any], bool] | None = None,
+    ) -> None:
         def handler(arguments: dict[str, Any], envelope: Any) -> Any:
             ctx, args = ctx_resolver(envelope), dict(arguments)
             result = fn(ctx, args)
-            if audited:
-                if name == "lease":
-                    leased = result.get("command") if isinstance(result, dict) else None
-                    if not isinstance(leased, dict):
-                        return result
-                    command_id = leased.get("id")
-                else:
-                    command_id = result.get("id") if isinstance(result, dict) else None
+            if audited and not (ephemeral_if is not None and bool(ephemeral_if(result))):
+                command_id = None
+                if isinstance(result, dict):
+                    if isinstance(result.get("id"), str):
+                        command_id = result["id"]
+                    elif isinstance(result.get("command"), dict) and isinstance(result["command"].get("id"), str):
+                        command_id = result["command"]["id"]
                 _audit(facade, ctx, name, _device(args.get("device")), command_id)
             return result
-        bus.register_handler(f"proc://uribus/device/queue/{name}", handler, allowed_roles=roles,
-                             sensitivity="internal", store_result_in_vault=False)
+        bus.register_handler(
+            f"proc://uribus/device/queue/{name}",
+            handler,
+            allowed_roles=roles,
+            sensitivity="internal",
+            store_result_in_vault=False,
+            ephemeral_if=ephemeral_if,
+        )
 
     op("list", READ_ROLES, lambda c, a: queue.list(a.get("device"), include_finished=bool(a.get("include_finished")),
                                                    limit=int(a.get("limit", 100))), audited=False)
@@ -253,7 +281,8 @@ def register_device_queue_handlers(facade: Any, ctx_resolver: Any) -> DeviceComm
     op("reprioritize", CONTROL_ROLES, lambda c, a: queue.reprioritize(a.get("device"), a.get("command_id"),
                                                                        a.get("lane")))
     op("lease", DISPATCH_ROLES, lambda c, a: {"command": queue.lease(a.get("device"),
-                                                                     lease_s=int(a.get("lease_s", 60)))})
+                                                                     lease_s=int(a.get("lease_s", 60)))},
+       ephemeral_if=lambda res: isinstance(res, dict) and res.get("command") is None)
     op("ack", DISPATCH_ROLES, lambda c, a: queue.ack(a.get("device"), a.get("command_id"),
                                                       ok=bool(a.get("ok")), detail=str(a.get("detail") or "")))
     return queue

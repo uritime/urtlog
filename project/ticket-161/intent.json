@@ -1,0 +1,89 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-161",
+  "summary": "Recover an event journal whose tail is zero-filled after power loss",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-161/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/event_journal.py",
+    "tests/test_event_journal.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "628136d8aa3d49d12f2ff0b1f660ce01be2c223e",
+    "outcome": "A store whose event journal ends in a NUL-only tail after power loss truncates that tail and replays the pending record from SQLite instead of crash-looping; any other tail conflict still fails closed.",
+    "complexity": "S",
+    "estimatedMinutes": 40,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "nonGoals": [
+      "Repairing tails that contain any non-NUL byte.",
+      "Rebuilding consumer images that vendor urtlog (shs)."
+    ],
+    "architecture": {
+      "status": "accepted",
+      "decision": "_finish_append first drops a tail after the committed offset when every byte is NUL (valid JSONL never contains NUL), then continues the existing prefix/append logic.",
+      "components": [
+        {
+          "name": "Event journal recovery",
+          "paths": [
+            "src/urtlog/event_journal.py",
+            "tests/test_event_journal.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the commit."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python -m pytest tests/test_event_journal.py -q"
+        ],
+        "evidence": "583-byte and multi-block NUL tails are truncated and the pending record replayed."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "python -m pytest tests/test_event_journal.py -q"
+        ],
+        "evidence": "A tail with NUL and other bytes still raises 'tail conflicts' and is preserved."
+      },
+      {
+        "criterion": "AC-03",
+        "commands": [
+          "./project/governance-check.sh",
+          "wellman check"
+        ],
+        "evidence": "shs-router-1 crash-looped 100 times on 2026-12-03 with exactly this tail (583 NUL bytes at 7068462521)."
+      }
+    ]
+  }
+}

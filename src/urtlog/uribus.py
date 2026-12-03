@@ -316,8 +316,8 @@ class UriBus:
     def close(self) -> None:
         for fn in self._unsubs: fn()
         self._unsubs.clear()
-    def register_handler(self, uri_pattern: str, fn: Callable[[dict[str, Any], CommandEnvelope], Any], *, allowed_roles: Iterable[str] | None = None, sensitivity: str = "internal", placement_mode: str = "any", store_result_in_vault: bool = False, reconcile_fn: Callable[[dict[str, Any], CommandEnvelope], tuple[bool, Any]] | None = None, concurrent_io: bool = False) -> None:
-        with self._lock: self._handlers.append({"pattern": uri_pattern, "fn": fn, "roles": None if allowed_roles is None else frozenset(allowed_roles), "sensitivity": sensitivity, "placement_mode": placement_mode, "store_result_in_vault": bool(store_result_in_vault), "reconcile_fn": reconcile_fn, "concurrent_io": bool(concurrent_io)})
+    def register_handler(self, uri_pattern: str, fn: Callable[[dict[str, Any], CommandEnvelope], Any], *, allowed_roles: Iterable[str] | None = None, sensitivity: str = "internal", placement_mode: str = "any", store_result_in_vault: bool = False, reconcile_fn: Callable[[dict[str, Any], CommandEnvelope], tuple[bool, Any]] | None = None, concurrent_io: bool = False, ephemeral_if: Callable[[Any], bool] | None = None) -> None:
+        with self._lock: self._handlers.append({"pattern": uri_pattern, "fn": fn, "roles": None if allowed_roles is None else frozenset(allowed_roles), "sensitivity": sensitivity, "placement_mode": placement_mode, "store_result_in_vault": bool(store_result_in_vault), "reconcile_fn": reconcile_fn, "concurrent_io": bool(concurrent_io), "ephemeral_if": ephemeral_if})
 
     def mark_concurrent_io(self, *uri_patterns: str, concurrent_io: bool = True) -> int:
         targets = frozenset(uri_patterns)
@@ -423,6 +423,39 @@ class UriBus:
         plan_id = f"uribus-plan-{command_id[:16]}"
         plan_rec = UrtEventRecord(event_id=plan_id, kind="intent", source="uribus", urt=UrtTime(at_us=_now_us()), uri=op_uri, status="planned", stage="commissioned", actor=actor, sensitivity=eff_sens, owner_principal=actor, causation_id=causation_id, run_id=command_id, parent_run_id=parent_run_id or command_id, summary=f"PLAN {op_uri.raw}", metadata={"tenant": eff_tenant, "arguments": args, "roles": list(roles), "idempotency_key": idempotency_key, "idem_id": idem_id, "input_digest": input_digest, "placement_mode": eff_place}, custody=Custody(commissioned_by=actor, executed_by=f"uribus:{self.node_id}"))
         cmd_env = self._command_for_plan(plan_rec, eff_tenant)
+        ephemeral_if = handler.get("ephemeral_if") if handler is not None else None
+        if ephemeral_if is not None and idem_id is None and not plan_only and not _remote_hop:
+            try:
+                result = self._execute_local(op_uri, args, cmd_env, roles=roles)
+            except UriBusError as exc:
+                self.store.append(plan_rec)
+                return self._finish_execution(
+                    plan_rec, cmd_env, roles=roles, idem_id=idem_id, input_digest=input_digest,
+                    precomputed_error=({**exc.as_dict(), "status_http": exc.status_http}, exc),
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.store.append(plan_rec)
+                return self._finish_execution(
+                    plan_rec, cmd_env, roles=roles, idem_id=idem_id, input_digest=input_digest,
+                    precomputed_error=({"code": "EXECUTION_ERROR", "message": str(exc)[:240], "retryable": False}, None),
+                )
+            if bool(ephemeral_if(result)):
+                subj = urt_bus_subject(
+                    op_uri, eff_tenant, mode="log",
+                    cloud_allowed=(eff_sens not in {"restricted", "secret"} and eff_place != "local-only"),
+                )
+                return {
+                    "schema": URIBUS_SCHEMA, "ok": True, "status": "succeeded",
+                    "uri": op_uri.raw, "tenant": eff_tenant, "actor": actor,
+                    "command_id": command_id, "plan_event_id": None, "log_event_id": None,
+                    "node": self.node_id, "subject": subj, "replayed": False,
+                    "ephemeral": True, "result": result,
+                }
+            self.store.append(plan_rec)
+            return self._finish_execution(
+                plan_rec, cmd_env, roles=roles, idem_id=idem_id, input_digest=input_digest,
+                preobserved_result=(True, result), mark_reconciled=False,
+            )
         if idem_id is None:
             self.store.append(plan_rec)
         else:
@@ -449,11 +482,15 @@ class UriBus:
     def _finish_execution(
         self, plan_rec: UrtEventRecord, cmd_env: CommandEnvelope, *, roles: Iterable[str],
         idem_id: str | None, input_digest: str, preobserved_result: tuple[bool, Any] | None = None,
+        precomputed_error: tuple[dict[str, Any], UriBusError | None] | None = None,
+        mark_reconciled: bool = True,
     ) -> dict[str, Any]:
         log_id = f"uribus-log-{plan_rec.event_id.removeprefix('uribus-plan-')}"
         subj = urt_bus_subject(plan_rec.uri, cmd_env.tenant, mode="log", cloud_allowed=(plan_rec.sensitivity not in {"restricted", "secret"} and cmd_env.placement_mode != "local-only"))
         err_dict, result, raised = None, None, None
-        if preobserved_result is not None:
+        if precomputed_error is not None:
+            err_dict, raised = precomputed_error
+        elif preobserved_result is not None:
             settled, result = preobserved_result
             if not settled:
                 err_dict = {"code": "RECONCILE_FAILED", "message": "source state could not settle plan", "retryable": True}
@@ -465,7 +502,7 @@ class UriBus:
         from .uribus_pilot import store_uribus_result_in_vault
         ok = err_dict is None
         receipt: dict[str, Any] = {"schema": URIBUS_SCHEMA, "ok": ok, "status": "succeeded" if ok else "failed", "uri": plan_rec.uri.raw, "tenant": cmd_env.tenant, "actor": cmd_env.actor, "command_id": cmd_env.command_id, "plan_event_id": plan_rec.event_id, "log_event_id": log_id, "node": self.node_id, "subject": subj, "replayed": False, ("result" if ok else "error"): result if ok else err_dict}
-        if preobserved_result is not None and ok: receipt["reconciled_from_source"] = True
+        if preobserved_result is not None and mark_reconciled and ok: receipt["reconciled_from_source"] = True
         handler = self._match_handler(plan_rec.uri.raw)
         with self._vault_lock:
             result_ref, stored_receipt = store_uribus_result_in_vault(self.vault, tenant=cmd_env.tenant, plan_id=plan_rec.event_id, sensitivity=plan_rec.sensitivity, actor=cmd_env.actor, receipt=receipt, result=result, force_vault=bool(handler and handler.get("store_result_in_vault"))) if ok else (None, receipt)

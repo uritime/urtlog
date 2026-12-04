@@ -455,6 +455,104 @@ def record_operation_evaluation(
     return record
 
 
+RECONCILE_SOURCE = "circuit-breaker-reconcile"
+RECONCILE_SCHEMA = "uritime.urtlog.circuit-breaker-reconcile/v1"
+_TARGET_URN_RE = re.compile(r"urn:[A-Za-z0-9][A-Za-z0-9:._/%-]{2,255}")
+_EVENT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9:._-]{0,127}")
+
+
+def record_circuit_breaker_reconcile(
+    store: UrtLogStore,
+    *,
+    target_urn: str,
+    evidence: str,
+    supersedes: str,
+    owner_principal: str,
+    repository: str | None = None,
+    actor: str = "system:operator",
+    at_us: int | None = None,
+) -> UrtEventRecord:
+    """Record audited reconciliation evidence for exactly one failing evaluation.
+
+    The record never asserts success: it states that a human/agent reconciled the
+    state behind `supersedes` (the failing evaluation event) and points at the
+    bounded evidence. `evaluate_circuit_breaker` may permit one retry while this
+    record is the newest one for that failure; a new evaluation consumes it.
+    """
+    if not isinstance(target_urn, str) or not _TARGET_URN_RE.fullmatch(target_urn.strip()):
+        raise ValueError("target_urn is required and must be a bounded URN")
+    if (not isinstance(evidence, str) or not evidence.strip() or len(evidence) > 512
+            or any(ord(char) < 32 or ord(char) == 127 for char in evidence)):
+        raise ValueError("reconcile evidence must be a bounded single line")
+    if not isinstance(supersedes, str) or not _EVENT_ID_RE.fullmatch(supersedes.strip()):
+        raise ValueError("supersedes must name the failing evaluation event")
+    digest_payload = json.dumps(
+        {"target_urn": target_urn, "evidence": evidence, "supersedes": supersedes,
+         "owner_principal": owner_principal, "actor": actor},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ).encode("ascii")
+    digest = hashlib.sha256(digest_payload).hexdigest()[:32]
+    ts_us = _now_us() if at_us is None else int(at_us)
+    record = UrtEventRecord(
+        event_id=f"reconcile-{digest}",
+        kind="log",
+        source=RECONCILE_SOURCE,
+        urt=UrtTime(at_us=ts_us),
+        uri=OperationUri.parse(EVALUATION_OP_URI),
+        inputs=(DataRef(urn=target_urn, role="target"),),
+        outputs=(),
+        status="succeeded",
+        repository=repository,
+        actor=actor,
+        owner_principal=owner_principal,
+        log_type="audit",
+        summary=f"reconcile evidence for {supersedes}",
+        metadata={"schema": RECONCILE_SCHEMA, "target_urn": target_urn,
+                  "evidence": evidence, "supersedes": supersedes,
+                  "repository": repository},
+    )
+    store.append(record)
+    return record
+
+
+def _pending_reconcile(
+    store: UrtLogStore,
+    ctx: AccessContext,
+    *,
+    target_urn: str,
+    repository: str | None,
+    since_us: int,
+    until_us: int,
+    supersedes: str | None,
+) -> dict[str, Any] | None:
+    """Return the newest reconciliation record that still covers `supersedes`."""
+    if not supersedes:
+        return None
+    rows = store.query(
+        ctx,
+        kind="log",
+        source=RECONCILE_SOURCE,
+        repository=repository,
+        input_urn=target_urn,
+        since_us=since_us,
+        until_us=until_us,
+        limit=1,
+        order_asc=False,
+    )
+    if not rows and repository:
+        # A record written without a repository still documents the same target.
+        rows = store.query(
+            ctx, kind="log", source=RECONCILE_SOURCE, input_urn=target_urn,
+            since_us=since_us, until_us=until_us, limit=1, order_asc=False,
+        )
+    if not rows:
+        return None
+    meta = rows[0].get("metadata") or {}
+    if meta.get("schema") != RECONCILE_SCHEMA or meta.get("supersedes") != supersedes:
+        return None
+    return {"event_id": rows[0].get("event_id"), "evidence": meta.get("evidence")}
+
+
 def _load_evaluations(
     rows: list[dict[str, Any]],
 ) -> list[OperationEvaluation]:
@@ -499,6 +597,7 @@ def evaluate_circuit_breaker(
         order_asc=False,
     )
     rows.reverse()
+    newest_event_id = rows[-1].get("event_id") if rows else None
     evaluations = [ev for ev in _load_evaluations(rows) if ev.target_urn == target_urn]
     if not evaluations:
         return {
@@ -549,16 +648,29 @@ def evaluate_circuit_breaker(
     total_zero_progress = sum(1 for ev in trailing if ev.progress_delta <= 0)
 
     if latest.failure_class in NON_RETRYABLE_FAILURE_CLASSES:
-        tripped = True
-        allow_retry = False
-        reason = f"non_retryable_failure_class:{latest.failure_class}"
-        recommended = recommend_next_action(
-            outcome=latest.outcome,
-            failure_class=latest.failure_class,
-            progress_delta=latest.progress_delta,
-            consecutive_zero_progress_repeats=matching_repeats,
-            max_zero_progress_repeats=max_zero_progress_repeats,
+        override = _pending_reconcile(
+            store, ctx, target_urn=target_urn, repository=repository,
+            since_us=since_us, until_us=ts, supersedes=newest_event_id,
         )
+        if override is not None:
+            # The state behind this failure was reconciled and the evidence is
+            # audited. Stay tripped, but permit exactly one retry: the next
+            # evaluation becomes the newest event and consumes this override.
+            tripped = True
+            allow_retry = True
+            reason = "reconciled_override"
+            recommended = "retry"
+        else:
+            tripped = True
+            allow_retry = False
+            reason = f"non_retryable_failure_class:{latest.failure_class}"
+            recommended = recommend_next_action(
+                outcome=latest.outcome,
+                failure_class=latest.failure_class,
+                progress_delta=latest.progress_delta,
+                consecutive_zero_progress_repeats=matching_repeats,
+                max_zero_progress_repeats=max_zero_progress_repeats,
+            )
     elif matching_repeats >= max_zero_progress_repeats:
         tripped = True
         allow_retry = False

@@ -1,8 +1,12 @@
 """Tests for closed-loop operation evaluation, failure circuit-breaker, and executor scorecard."""
 from __future__ import annotations
 
+import pytest
+
 from urtlog.evaluation import (
     EVALUATION_SOURCE,
+    RECONCILE_SCHEMA,
+    RECONCILE_SOURCE,
     OPERATION_EVALUATION_SCHEMA,
     OperationEvaluation,
     build_operation_evaluation,
@@ -11,6 +15,7 @@ from urtlog.evaluation import (
     compute_operation_score,
     evaluate_circuit_breaker,
     executor_scorecard,
+    record_circuit_breaker_reconcile,
     record_operation_evaluation,
 )
 from urtlog.security import AccessContext
@@ -812,3 +817,84 @@ def test_circuit_breaker_uses_most_recent_window_when_exceeding_query_limit(tmp_
         assert verdict["allow_retry"] is False
         assert verdict["consecutive_zero_progress_repeats"] == 2
         assert verdict["recommended_action"] == "change_strategy"
+
+
+def _state_corruption_evaluation(target_urn: str, subject_event_id: str):
+    return build_operation_evaluation(
+        subject_event_id=subject_event_id,
+        target_urn=target_urn,
+        repository="heyasa/willmux",
+        outcome="blocked",
+        executor="willman",
+        duration_ms=60_000.0,
+        progress_delta=0,
+        state_clean=False,
+        diagnosis_accurate=False,
+        reason_code="project_plan_existing_work_requires_reconciliation",
+    )
+
+
+def test_reconcile_record_allows_exactly_one_retry(tmp_path):
+    target_urn = "urn:uritime:willman:heyasa/willmux:issue-307"
+    base_us = 1_795_640_000_000_000
+    with UrtLogStore(tmp_path / "urtlog") as store:
+        ctx = _ctx()
+        first = record_operation_evaluation(
+            store, _state_corruption_evaluation(target_urn, "run-1"),
+            owner_principal="heyasa", at_us=base_us + 10_000,
+        )
+        tripped = evaluate_circuit_breaker(
+            store, ctx, target_urn=target_urn, repository="heyasa/willmux", now_us=base_us + 20_000,
+        )
+        assert tripped["tripped"] is True
+        assert tripped["allow_retry"] is False
+        assert tripped["latest_failure_class"] == "state_corruption"
+
+        reconcile = record_circuit_breaker_reconcile(
+            store, target_urn=target_urn,
+            evidence=".subactor/recovery/ticket-685-abandoned-20261204/ABANDONMENT.json",
+            supersedes=first.event_id, owner_principal="heyasa",
+            repository="heyasa/willmux", at_us=base_us + 30_000,
+        )
+        assert reconcile.source == RECONCILE_SOURCE
+        assert reconcile.metadata["schema"] == RECONCILE_SCHEMA
+        assert reconcile.metadata["supersedes"] == first.event_id
+        assert reconcile.metadata["evidence"].endswith("ABANDONMENT.json")
+
+        allowed = evaluate_circuit_breaker(
+            store, ctx, target_urn=target_urn, repository="heyasa/willmux", now_us=base_us + 40_000,
+        )
+        assert allowed["tripped"] is True, "the failure stays visible, only the retry is permitted"
+        assert allowed["allow_retry"] is True
+        assert allowed["reason"] == "reconciled_override"
+        assert allowed["recommended_action"] == "retry"
+
+        # The retry fails the same way: its evaluation consumes the override.
+        record_operation_evaluation(
+            store, _state_corruption_evaluation(target_urn, "run-2"),
+            owner_principal="heyasa", at_us=base_us + 50_000,
+        )
+        consumed = evaluate_circuit_breaker(
+            store, ctx, target_urn=target_urn, repository="heyasa/willmux", now_us=base_us + 60_000,
+        )
+        assert consumed["allow_retry"] is False
+        assert consumed["reason"] == "non_retryable_failure_class:state_corruption"
+
+
+def test_reconcile_record_refuses_unbounded_inputs(tmp_path):
+    with UrtLogStore(tmp_path / "urtlog") as store:
+        with pytest.raises(ValueError, match="target_urn"):
+            record_circuit_breaker_reconcile(
+                store, target_urn="not-a-urn", evidence="ok", supersedes="eval-1",
+                owner_principal="heyasa",
+            )
+        with pytest.raises(ValueError, match="evidence"):
+            record_circuit_breaker_reconcile(
+                store, target_urn="urn:uritime:willman:a:b", evidence="line\nbreak",
+                supersedes="eval-1", owner_principal="heyasa",
+            )
+        with pytest.raises(ValueError, match="supersedes"):
+            record_circuit_breaker_reconcile(
+                store, target_urn="urn:uritime:willman:a:b", evidence="ok",
+                supersedes="bad id\n", owner_principal="heyasa",
+            )

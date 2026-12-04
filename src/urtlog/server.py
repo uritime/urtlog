@@ -174,6 +174,12 @@ class UrtServiceFacade:
                 receipt_verifier=self.receipt_verifier,
                 on_revoke=_evict_on_revoke,
             )
+        from .oqllm_shares import OqllmShareClient, register_oqllm_share_handlers
+
+        oqllm_shares_client = OqllmShareClient.from_env()
+        if oqllm_shares_client is not None:
+            # TellMesh grants for llm://generate/* -> oqllm model shares (proc://oqllm/shares/sync).
+            register_oqllm_share_handlers(self.uribus, self.permission_engine, oqllm_shares_client)
         # External HTTP / D1 handlers acquire _store_lock only around short SQLite ops,
         # never across network/LLM waits.
         self.uribus.mark_concurrent_io(

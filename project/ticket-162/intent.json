@@ -1,0 +1,91 @@
+{
+ "schema": "new-project.intent/v3",
+ "ticket": "ticket-162",
+ "summary": "Record audited reconciliation and allow one retry after a non-retryable breaker trip",
+ "workstream": "application",
+ "classification": {
+  "kind": "SERVICE",
+  "priority": "P1",
+  "origin": "health"
+ },
+ "allowedPaths": [
+  "project/ticket-162/**",
+  "TODO.md",
+  "project/TICKETS.md",
+  "src/urtlog/evaluation.py",
+  "tests/test_evaluation.py"
+ ],
+ "forbiddenPaths": [
+  "project/ticket-*/user-*.md"
+ ],
+ "stacks": [],
+ "dependsOn": [],
+ "conflictsWith": [],
+ "integrationTicket": null,
+ "delivery": {
+  "acceptedBaseSha": "1462acc5da212093f00f23d22d6a82099d552ed7",
+  "targetBranch": "main",
+  "outcome": "A non-retryable circuit-breaker trip can be followed by exactly one retry when an operator records audited reconciliation evidence for the specific failing evaluation; the trip stays visible and a new failure consumes the override.",
+  "nonGoals": [
+   "Change how failures are classified",
+   "Fabricate a success evaluation",
+   "Add CLI or REST wiring (deferred; src/urtlog/cli.py is reserved by ticket-128)"
+  ],
+  "complexity": "S",
+  "estimatedMinutes": 30,
+  "budgets": {
+   "maxAffectedComponents": 1,
+   "maxImplementationFiles": 2,
+   "maxPublicInterfaceChanges": 1,
+   "maxRuntimeDependencies": 0
+  },
+  "architecture": {
+   "status": "accepted",
+   "decision": "evaluation.py gains record_circuit_breaker_reconcile(), which appends an immutable audit record (source circuit-breaker-reconcile) naming the failing evaluation event it supersedes and a bounded evidence pointer; it never asserts success. evaluate_circuit_breaker() keeps the non-retryable trip but returns allow_retry=True with reason reconciled_override while the newest evaluation is the superseded one. Because the next evaluation becomes newest, the permission is single-use without extra state.",
+   "components": [
+    {
+     "name": "urtlog-evaluation",
+     "paths": [
+      "src/urtlog/evaluation.py",
+      "tests/test_evaluation.py"
+     ]
+    }
+   ],
+   "responsibilityChanges": false,
+   "interfaceChanges": [
+    "evaluation.record_circuit_breaker_reconcile() and the reconciled_override verdict"
+   ],
+   "dataChanges": [],
+   "ui": {
+    "impact": "none",
+    "states": [],
+    "evidence": []
+   },
+   "rollback": "Revert the commit; breaker behaviour returns to refusing every retry after a non-retryable class."
+  },
+  "runtimeDependencies": [],
+  "validation": [
+   {
+    "criterion": "AC-01",
+    "commands": [
+     "PYTHONPATH=src python3 -m pytest tests/test_evaluation.py -q"
+    ],
+    "evidence": "21 passed; the new lifecycle test proves trip, audited override, one permitted retry and consumption."
+   },
+   {
+    "criterion": "AC-02",
+    "commands": [
+     "PYTHONPATH=src python3 -m pytest tests/test_evaluation.py -q -k reconcile"
+    ],
+    "evidence": "Unbounded URN, evidence and supersedes values are refused."
+   },
+   {
+    "criterion": "AC-03",
+    "commands": [
+     "bash project/governance-check.sh --base 1462acc5da212093f00f23d22d6a82099d552ed7"
+    ],
+    "evidence": "governance-check passes on the ticket-162 worktree."
+   }
+  ]
+ }
+}

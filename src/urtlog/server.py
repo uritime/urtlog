@@ -81,6 +81,28 @@ def package_version() -> str:
         return "0.0.0+unknown"
 
 
+def register_lockerless_bus_handlers(bus: Any, environ: Any) -> list[str]:
+    """Register `proc://lockerless/*` when `LOCKERLESS_TOKEN` (an `lk_svc_` token) is set.
+
+    The handlers come from the `lockerless` package (lockerless/lockerless-py) and are
+    generated from the lockerless.com contract, so this server never re-implements the
+    vault. Secret-carrying operations register as `secret` + ephemeral, so neither their
+    arguments nor their results reach URTLog. Without the token or the package nothing
+    is registered and the node starts unchanged.
+    """
+    if not str(environ.get("LOCKERLESS_TOKEN", "")).strip():
+        return []
+    try:
+        from lockerless.client import Client as LockerlessClient
+        from lockerless.uribus import register_lockerless_handlers
+    except ImportError:
+        print("urtlog: LOCKERLESS_TOKEN is set but the lockerless package is not installed; "
+              "proc://lockerless/* stays unregistered", file=sys.stderr)
+        return []
+    return register_lockerless_handlers(
+        bus, LockerlessClient(environ.get("LOCKERLESS_URL") or None, str(environ["LOCKERLESS_TOKEN"]).strip()))
+
+
 def _now_us() -> int:
     return int(datetime.now(timezone.utc).timestamp() * 1_000_000)
 
@@ -180,6 +202,8 @@ class UrtServiceFacade:
         if oqllm_shares_client is not None:
             # TellMesh grants for llm://generate/* -> oqllm model shares (proc://oqllm/shares/sync).
             register_oqllm_share_handlers(self.uribus, self.permission_engine, oqllm_shares_client)
+        # Secrets live in lockerless (proc://lockerless/*); this node keeps no vault copy.
+        register_lockerless_bus_handlers(self.uribus, os.environ)
         # External HTTP / D1 handlers acquire _store_lock only around short SQLite ops,
         # never across network/LLM waits.
         self.uribus.mark_concurrent_io(

@@ -35,6 +35,7 @@ class _StubTellMeshHub:
         self.redact_list = redact_list
         self.claim_errors: set[str] = set()
         self.claimed_ids: list[str] = []
+        self.request_bodies: list[dict[str, Any]] = []
         self.last_auth: str | None = None
         self._seq = 0
         self._lock = threading.Lock()
@@ -100,6 +101,7 @@ class _StubTellMeshHub:
                     self._send(200, {"ok": True, "item": claimed})
                     return
                 if action == "request":
+                    hub.request_bodies.append(dict(body))
                     with hub._lock:
                         hub._seq += 1
                         req_id = f"dec_{hub._seq:04d}"
@@ -715,5 +717,28 @@ def test_decisions_sync_skips_failed_claim_without_aborting_sibling_grants(tmp_p
             assert sync["result"]["active_grants"] == 1
             assert good in sync["result"]["receipts"]
             assert bad not in sync["result"]["receipts"]
+    finally:
+        hub.close()
+
+
+def test_uribus_decision_request_omits_requested_by_unless_given(tmp_path: Path) -> None:
+    """TellMesh rejects requested_by unless it equals its token's subject, so the UriBus caller is not sent."""
+    hub = _StubTellMeshHub()
+    client = TellMeshDecisionClient(hub.origin, token="placeholder-client-bearer-token")
+    try:
+        with closing(UrtLogStore(tmp_path / "store")) as store:
+            engine = ServicePermissionEngine([], store=store)
+            bus = UriBus(store, node_id="test-bus")
+            register_tellmesh_decision_handlers(bus, engine, client)
+            args = {"uri": "proc://willapx/faktury/import/execute", "summary": "Move receipts", "source": "willapx-faktury"}
+            first = bus.call("proc://tellmesh/decisions/request", dict(args), actor="willapx:faktury", roles=("assistant",))
+            assert first["ok"] is True
+            assert "requested_by" not in hub.request_bodies[-1]
+            named = bus.call(
+                "proc://tellmesh/decisions/request", {**args, "summary": "Named", "requested_by": "svc"},
+                actor="willapx:faktury", roles=("assistant",),
+            )
+            assert named["ok"] is True
+            assert hub.request_bodies[-1]["requested_by"] == "svc"
     finally:
         hub.close()

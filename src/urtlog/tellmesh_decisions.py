@@ -625,7 +625,9 @@ def register_tellmesh_decision_handlers(
             repository=args.get("repository"),
             ticket=args.get("ticket"),
             tenant=str(args.get("tenant") or env.tenant or "default"),
-            requested_by=str(args.get("requested_by") or env.actor),
+            # TellMesh accepts requested_by only when it equals the subject of this service's token, so it is sent
+            # only when the caller names it; the UriBus caller stays recorded as the actor of this call's log event.
+            requested_by=(str(args.get("requested_by") or "").strip() or None),
             payload=safe_payload,
             ttl_s=int(args.get("ttl_s", 86400)),
             idempotency_key=args.get("idempotency_key"),

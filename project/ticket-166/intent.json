@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-166",
+  "summary": "Register lockerless proc://lockerless/* handlers on UriBus when a lockerless service token is configured",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P2",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-166/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/server.py",
+    "tests/test_lockerless_bus.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "30ae78f7236a2d09bd19dd964d8f3f57cd046254",
+    "targetBranch": "main",
+    "outcome": "The urtlog server registers proc://lockerless/* handlers from the lockerless package when LOCKERLESS_TOKEN is set, so mesh services lease secrets through the bus.",
+    "nonGoals": [
+      "No vault logic in urtlog",
+      "No new runtime dependency (the lockerless package is optional and imported lazily)",
+      "No change to UriBus persistence rules"
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 30,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 1,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Mirror the env-gated oqllm share registration with one lazily imported function, so urtlog carries no copy of lockerless logic.",
+      "components": [
+        {
+          "name": "server",
+          "paths": [
+            "src/urtlog/server.py",
+            "tests/test_lockerless_bus.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "LOCKERLESS_TOKEN / LOCKERLESS_URL environment for proc://lockerless/*"
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Unset LOCKERLESS_TOKEN or git revert the ticket commit."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "python -m pytest -q tests/test_lockerless_bus.py"
+        ],
+        "evidence": "No registration without the token."
+      },
+      {
+        "criterion": "AC-05",
+        "commands": [
+          "python -m pytest -q tests/test_lockerless_bus.py"
+        ],
+        "evidence": "3 tests pass."
+      }
+    ]
+  }
+}

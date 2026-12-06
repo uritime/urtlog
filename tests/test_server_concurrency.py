@@ -37,6 +37,7 @@ def test_rest_server_daemon_threads_and_handler_timeout(tmp_path: Path) -> None:
         server = build_rest_server(facade, host="127.0.0.1", port=0)
         try:
             assert server.daemon_threads is True
+            assert server.request_queue_size >= 128
             assert server.RequestHandlerClass.timeout == 15.0
         finally:
             server.server_close()
@@ -407,6 +408,69 @@ def test_device_queue_calls_do_not_stall_behind_locked_uribus_handler(tmp_path: 
                 release.set()
                 s_code, s_body = slow_fut.result(timeout=3.0)
                 assert (s_code, s_body.get("ok")) == (200, True)
+        finally:
+            release.set()
+            server.shutdown()
+            server.server_close()
+
+
+def test_empty_device_queue_lease_poll_does_not_block_on_store_append_lock(tmp_path: Path) -> None:
+    from urtlog import AccessContext
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg, catalog=PolyglotUriCatalog())
+        orig_append = store.append
+
+        def gated_append(record):  # type: ignore[no-untyped-def]
+            if getattr(record, "summary", "").startswith("PLAN proc://uritime/block-store/"):
+                entered.set()
+                assert release.wait(timeout=3.0)
+            return orig_append(record)
+
+        store.append = gated_append  # type: ignore[method-assign]
+        facade.uribus.register_handler(
+            "proc://uritime/block-store/v1",
+            lambda _a, _e: {"ok": True},
+            allowed_roles={"assistant", "ops"},
+            concurrent_io=True,
+        )
+        ops_ctx = AccessContext(
+            principal="heyasa-device-dispatcher",
+            roles=frozenset({"assistant", "ops", "node"}),
+            groups=frozenset({"ops", "tellmesh"}),
+        )
+        server = build_rest_server(facade, host="127.0.0.1", port=0, default_ctx=ops_ctx)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        try:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                blocker = pool.submit(
+                    _post_json,
+                    f"{base}/v1/uribus/call",
+                    {"uri": "proc://uritime/block-store/v1", "arguments": {}},
+                    timeout=5.0,
+                )
+                assert entered.wait(timeout=2.0)
+
+                started = time.monotonic()
+                l_code, l_body = _post_json(
+                    f"{base}/v1/uribus/call",
+                    {"uri": "proc://uribus/device/queue/lease", "arguments": {"device": "lenovo"}},
+                    timeout=1.5,
+                )
+                elapsed = time.monotonic() - started
+                assert (l_code, l_body.get("ok"), l_body.get("ephemeral")) == (200, True, True)
+                assert l_body.get("plan_event_id") is None and l_body.get("log_event_id") is None
+                assert l_body.get("result") == {"command": None}
+                assert elapsed < 1.0 and not blocker.done()
+
+                release.set()
+                b_code, b_body = blocker.result(timeout=3.0)
+                assert (b_code, b_body.get("ok")) == (200, True)
         finally:
             release.set()
             server.shutdown()

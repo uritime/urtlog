@@ -86,9 +86,30 @@ def _append_fsync_enabled() -> bool:
     return val not in {"0", "false", "no", "off"}
 
 
+def _drop_zero_fill(path: Path, offset: int) -> None:
+    """Truncate a NUL-only tail left by power loss after the committed prefix.
+
+    A crash can leave the file extended with zero-filled blocks whose data never
+    reached the disk. Valid JSONL never contains a NUL byte, so such a tail holds
+    no record and the pending record is still authoritative in SQLite. Any other
+    tail is left untouched and keeps failing closed.
+    """
+    if _size(path) <= offset:
+        return
+    with path.open("r+b") as stream:
+        stream.seek(offset)
+        while chunk := stream.read(1 << 20):
+            if chunk.count(0) != len(chunk):
+                return
+        stream.truncate(offset)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def _finish_append(path: Path, offset: int, line: bytes) -> None:
     if _size(path) < offset:
         raise ValueError("Event journal is shorter than its committed prefix")
+    _drop_zero_fill(path, offset)
     created = not path.exists()
     with path.open("a+b") as stream:
         stream.seek(offset)

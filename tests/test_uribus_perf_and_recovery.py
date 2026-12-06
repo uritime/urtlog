@@ -177,6 +177,25 @@ def test_recover_unsettled_plans_passes_targeted_plan_ids(tmp_path, monkeypatch)
         assert set(captured[0]) == {p1.event_id, p2.event_id}
 
 
+def test_recover_unsettled_plans_selects_newest_plans_when_bounded(tmp_path):
+    ctx = AccessContext(principal="ops", roles=frozenset({"system", "ops"}), groups=frozenset({"ops"}))
+    with UrtLogStore(tmp_path) as store:
+        bus = UriBus(store, register_builtins=False)
+        bus.register_handler("tellmesh://device/*/ping", lambda args, _env: {"idx": args["idx"]})
+        for idx in range(5):
+            settled_plan = _plan(f"s-{idx}", idem_id=f"k-s-{idx}")
+            assert store.append_many([settled_plan, _log(settled_plan)]) == 2
+        newest_unsettled = bus.call(
+            "tellmesh://device/cam1/ping", {"idx": 99}, actor="ops", roles=("ops",), plan_only=True
+        )
+
+        res = bus.recover_unsettled_plans(ctx, reexecute=True, limit=3)
+        assert res["inspected"] == 3
+        assert res["unsettled_count"] == 1
+        assert res["recovered_count"] == 1
+        assert res["recovered"][0]["plan_event_id"] == newest_unsettled["plan_event_id"]
+
+
 def test_at_us_seq_index_created_migrated_and_avoids_reuse_summary_temp_btree(tmp_path):
     db_root = tmp_path / "idx-at-us-seq"
     with UrtLogStore(db_root) as store:

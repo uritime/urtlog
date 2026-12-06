@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -19,7 +22,13 @@ from urtlog import (
     UriBusNotFoundError,
     sync_tellmesh_services_and_devices,
 )
+from urtlog.tellmesh_resources import register_resources
+from urtlog.approval_receipts import ApprovalReceipt, ApprovalReceiptRegistry, hash_command_payload, sign_approval_receipt
+from urtlog.uribus_autonomy_diagnostics import AUTONOMY_DIAGNOSTICS_HANDLERS
+from urtlog.uribus_autonomy_status import AUTONOMY_STATUS_HANDLERS
 from urtlog.uribus_device_queue import DEVICE_QUEUE_HANDLERS
+from urtlog.uribus_fleet_observability import FLEET_OBSERVABILITY_HANDLERS
+from urtlog.uribus_observability import OBSERVABILITY_URIBUS_HANDLERS
 from urtlog.uribus_domain_routes import (
     DOMAIN_URIBUS_HANDLERS,
     FORBIDDEN_BUS_ROUTES,
@@ -126,7 +135,15 @@ def test_uribus_autonomy_profile_conformance_all_12_families_and_25_handlers(tmp
         assert report["schema"] == "uritime.uribus.autonomy-conformance/v1"
         assert report["profile"] == URIBUS_AUTONOMY_PROFILE_ID
         assert report["compliant"] is True
-        assert report["handler_count"] == 25 + len(DEVICE_QUEUE_HANDLERS)
+        assert (
+            report["handler_count"]
+            == 25
+            + len(DEVICE_QUEUE_HANDLERS)
+            + len(OBSERVABILITY_URIBUS_HANDLERS)
+            + len(AUTONOMY_STATUS_HANDLERS)
+            + len(AUTONOMY_DIAGNOSTICS_HANDLERS)
+            + len(FLEET_OBSERVABILITY_HANDLERS)
+        )
         assert set(REQUIRED_ROUTE_FAMILIES) <= set(report["families_present"])
         assert report["missing_families"] == []
         assert report["missing_core_routes"] == []
@@ -336,3 +353,235 @@ def test_app_domain_discovers_and_invokes_heyasa_surface_schemes(tmp_path: Path)
         assert invoked["result"]["operation_ref"] == "twinpilot://desktop/observe"
         assert invoked["result"]["authorization"]["allowed"] is True
         assert invoked["result"]["authorization"]["uri"] == "twinpilot://desktop/observe"
+
+
+def test_device_domain_discover_prevents_peripheral_starvation_of_proc_device(tmp_path: Path) -> None:
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade, _ = _seeded_domain_facade(tmp_path, store, reg)
+        for idx in range(15):
+            reg.upsert(RegistryEntry(entry_id=f"mesh.audio.{idx:02d}", kind="uri", address=f"audio://192.168.1.{idx+10}/sink/hdmi", owner="heyasa/heyasa", system="heyasa-mesh", description="audio", effects=("read",)))
+        for idx in range(25):
+            reg.upsert(RegistryEntry(entry_id=f"mesh.lan.{idx:02d}", kind="uri", address=f"lan://192.168.1.{idx+40}/root/run", owner="heyasa/heyasa", system="heyasa-mesh", description="lan", effects=("read",)))
+        reg.upsert(RegistryEntry(entry_id="mesh.gpu.0", kind="uri", address="gpu://node/0/info", owner="heyasa/heyasa", system="heyasa-mesh", description="gpu", effects=("read",)))
+        reg.upsert(RegistryEntry(entry_id="mesh.ipp.0", kind="uri", address="ipp://printer/0/status", owner="heyasa/heyasa", system="heyasa-mesh", description="ipp", effects=("read",)))
+        register_resources(
+            reg,
+            [{
+                "schema": "tellmesh.resource-manifest/v1",
+                "device_id": "plesk-prototypowanie",
+                "urn": "urn:tellmesh:device:plesk-prototypowanie",
+                "operations": [
+                    {"uri": "proc://device/plesk-prototypowanie/ops.systemd/restart/v1", "effect": "exec", "risk_tier": "high", "summary": "Restart service"},
+                    {"uri": "proc://device/plesk-prototypowanie/deploy/user.oqllm.com/v1", "effect": "deploy", "risk_tier": "high", "summary": "Deploy site"},
+                ],
+            }],
+        )
+        ctx = _ctx()
+
+        default_res = facade.uribus_call(ctx, {"uri": "proc://uribus/device/discover", "arguments": {}})
+        assert default_res["ok"] is True
+        default_addrs = {item["address"] for item in default_res["result"]["items"]}
+        assert default_res["result"]["count"] == 32
+        assert "proc://device/plesk-prototypowanie/ops.systemd/restart/v1" in default_addrs
+        assert "proc://device/plesk-prototypowanie/deploy/user.oqllm.com/v1" in default_addrs
+        assert "dev://host/sensor/read" in default_addrs
+        assert any(a.startswith("lan://") for a in default_addrs)
+        assert any(a.startswith("audio://") for a in default_addrs)
+
+        tight_res = facade.uribus_call(ctx, {"uri": "proc://uribus/device/discover", "arguments": {"limit": 5}})
+        assert tight_res["ok"] is True
+        tight_addrs = {item["address"] for item in tight_res["result"]["items"]}
+        assert tight_res["result"]["count"] == 5
+        assert any(a.startswith("proc://device/") for a in tight_addrs)
+
+        proc_only = facade.uribus_call(ctx, {"uri": "proc://uribus/device/discover", "arguments": {"prefix": "proc://device/"}})
+        assert sorted(item["address"] for item in proc_only["result"]["items"]) == [
+            "proc://device/plesk-prototypowanie/deploy/user.oqllm.com/v1",
+            "proc://device/plesk-prototypowanie/ops.systemd/restart/v1",
+        ]
+
+
+def test_device_domain_invoke_bridges_proc_device_call_to_device_queue_with_tellmesh_receipt(tmp_path: Path) -> None:
+    secret = "placeholder-tellmesh-permissions-secret"
+    op_uri = "proc://device/plesk-prototypowanie/ops.systemd/restart/v1"
+    op_args = {"unit": "heyasa.service"}
+    tm_payload = {"device": "plesk-prototypowanie", "uri": op_uri, "arguments": op_args}
+    tm_plan_hash = hashlib.sha256(
+        json.dumps({"schema": "tellmesh.proc-plan/v1", **tm_payload}, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    now = datetime.now(timezone.utc)
+
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        sync_tellmesh_services_and_devices(
+            reg,
+            services=[{"url": "https://tellmesh.com", "system": "tellmesh", "online": True}],
+            credentials=[],
+            devices=[{"urn": "urn:tellmesh:device:plesk-prototypowanie", "id": "plesk-prototypowanie", "online": True}],
+        )
+        register_resources(
+            reg,
+            [{
+                "schema": "tellmesh.resource-manifest/v1",
+                "device_id": "plesk-prototypowanie",
+                "urn": "urn:tellmesh:device:plesk-prototypowanie",
+                "operations": [
+                    {"uri": op_uri, "effect": "exec", "risk_tier": "high", "summary": "Restart service"},
+                ],
+            }],
+        )
+        verifier = ApprovalReceiptRegistry({"tellmesh-permissions": secret}, store=store)
+        grants = (
+            CapabilityGrant(
+                grant_id="grant-tm-proc",
+                subject_kind="device",
+                uri_pattern="proc://device/plesk-prototypowanie/*",
+                allowed_effects=frozenset({"exec"}),
+                allowed_roles=frozenset({"ops"}),
+                require_approval_for_mutating=True,
+            ),
+        )
+        engine = ServicePermissionEngine(grants, store=store, receipt_verifier=verifier)
+        facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg, permission_engine=engine, receipt_verifier=verifier)
+        ctx = _ctx(roles=frozenset({"ops", "coder"}))
+        tm_token = sign_approval_receipt(
+            ApprovalReceipt(
+                receipt_id="rcpt_tm_proc_1",
+                issuer="tellmesh-permissions",
+                principal="coder-1",
+                uri_pattern=op_uri,
+                effects=("exec",),
+                issued_at=(now - timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                expires_at=(now + timedelta(seconds=600)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                approved_by="owner:tom",
+                tenant="default",
+                plan_hash=tm_plan_hash,
+                command_payload_sha256=hash_command_payload(tm_payload),
+                single_use=True,
+                jti="jti-tm-proc-1",
+            ),
+            secret,
+        ).encode_token()
+
+        compiled_preview = facade.compile_task_registry(
+            ctx,
+            {
+                "task_id": "tm-dev-preview",
+                "phase": "execute",
+                "op_prefixes": ["op/proc/device/"],
+                "systems": ["tellmesh"],
+                "approved": True,
+                "approval_receipt": tm_token,
+                "payload_preview": op_args,
+                "resources": [{"kind": "device", "urn": "urn:tellmesh:device:plesk-prototypowanie", "device_id": "plesk-prototypowanie", "online": True}],
+            },
+        )
+        assert any(
+            op["uri"] == op_uri and op["available"] is True
+            for op in compiled_preview["mcp_registry"]["operations"]
+        )
+
+        compiled = facade.compile_task_registry(
+            ctx,
+            {
+                "task_id": "tm-dev-1",
+                "phase": "execute",
+                "op_prefixes": ["op/proc/device/"],
+                "systems": ["tellmesh"],
+                "approved": True,
+                "approval_receipt": tm_token,
+                "resources": [{"kind": "device", "urn": "urn:tellmesh:device:plesk-prototypowanie", "device_id": "plesk-prototypowanie", "online": True}],
+            },
+        )
+        digest = compiled["registry_digest"]
+
+        bad_hash = facade.uribus_call(
+            ctx,
+            {
+                "uri": "proc://uribus/device/invoke",
+                "arguments": {
+                    "task_id": "tm-dev-1",
+                    "registry_digest": digest,
+                    "operation_ref": op_uri,
+                    "arguments": op_args,
+                    "approval_receipt": tm_token,
+                    "plan_hash": "0" * 64,
+                    "execute": True,
+                },
+            },
+        )
+        assert bad_hash["ok"] is False
+
+        bad_args = facade.uribus_call(
+            ctx,
+            {
+                "uri": "proc://uribus/device/invoke",
+                "arguments": {
+                    "task_id": "tm-dev-1",
+                    "registry_digest": digest,
+                    "operation_ref": op_uri,
+                    "arguments": {"unit": "other.service"},
+                    "approval_receipt": tm_token,
+                    "execute": True,
+                },
+            },
+        )
+        assert bad_args["ok"] is False
+        assert any(
+            code in str(bad_args.get("error", ""))
+            for code in ("approval_receipt_plan_hash_mismatch", "approval_receipt_payload_mismatch")
+        )
+
+        invoked = facade.uribus_call(
+            ctx,
+            {
+                "uri": "proc://uribus/device/invoke",
+                "arguments": {
+                    "task_id": "tm-dev-1",
+                    "registry_digest": digest,
+                    "operation_ref": op_uri,
+                    "arguments": op_args,
+                    "approval_receipt": tm_token,
+                    "plan_hash": tm_plan_hash,
+                    "execute": True,
+                    "idempotency_key": "dev-invoke-1",
+                },
+            },
+        )
+        assert invoked["ok"] is True, invoked
+        executed = invoked["result"]["executed"]
+        assert executed["schema"] == "uritime.uribus.device-queue/v1"
+        assert executed["enqueued"] is True
+        assert executed["device"] == "plesk-prototypowanie"
+        assert executed["uri"] == op_uri
+        assert executed["plan_hash"] == tm_plan_hash
+        assert executed["status"] == "queued"
+
+        queued = facade.uribus_call(ctx, {"uri": "proc://uribus/device/queue/list", "arguments": {"device": "plesk-prototypowanie"}})
+        assert queued["ok"] is True
+        cmds = queued["result"]["commands"]
+        assert len(cmds) == 1
+        assert cmds[0]["id"] == executed["command_id"]
+        assert cmds[0]["command"] == {
+            "type": "proc_call",
+            "uri": op_uri,
+            "arguments": op_args,
+            "plan_hash": tm_plan_hash,
+            "grant": tm_token,
+        }
+
+        replayed = facade.uribus_call(
+            ctx,
+            {
+                "uri": "proc://uribus/device/invoke",
+                "arguments": {
+                    "task_id": "tm-dev-1",
+                    "registry_digest": digest,
+                    "operation_ref": op_uri,
+                    "arguments": op_args,
+                    "approval_receipt": tm_token,
+                    "execute": True,
+                },
+            },
+        )
+        assert replayed["ok"] is False
+        assert "approval_receipt_replay" in str(replayed.get("error", ""))

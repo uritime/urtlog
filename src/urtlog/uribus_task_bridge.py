@@ -9,6 +9,10 @@ from .security import AccessContext
 from .service_permissions import register_service_permission_handler
 from .uribus_domain_routes import register_domain_uribus_handlers
 from .uribus_device_queue import register_device_queue_handlers
+from .uribus_autonomy_diagnostics import register_autonomy_diagnostics_handlers
+from .uribus_autonomy_status import register_autonomy_status_handlers
+from .uribus_fleet_observability import register_fleet_observability_handlers
+from .uribus_observability import register_observability_handlers
 
 _ACTIVE_URIBUS_CALLER: ContextVar[AccessContext | None] = ContextVar("urtlog_uribus_caller", default=None)
 
@@ -100,3 +104,7 @@ def register_facade_uribus_handlers(facade: Any) -> None:
         bus.register_handler(uri, handler, allowed_roles=roles, sensitivity="internal", store_result_in_vault=False)
     register_domain_uribus_handlers(facade, _resolve_caller_ctx)
     register_device_queue_handlers(facade, _resolve_caller_ctx)
+    register_observability_handlers(facade, _resolve_caller_ctx)
+    register_autonomy_status_handlers(facade)
+    register_autonomy_diagnostics_handlers(facade)
+    register_fleet_observability_handlers(facade)

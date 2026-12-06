@@ -186,6 +186,47 @@ def test_conflicting_pending_tail_is_preserved(tmp_path: Path, monkeypatch) -> N
     assert path.read_bytes() == b"unrelated"
 
 
+@pytest.mark.parametrize("zeros", [583, 3 * 4096 + 7])
+def test_zero_filled_tail_after_power_loss_is_truncated_and_pending_record_replayed(
+    tmp_path: Path, monkeypatch, zeros: int
+) -> None:
+    def power_loss(path: Path, offset: int, line: bytes) -> None:
+        with path.open("ab") as stream:
+            stream.write(b"\0" * zeros)
+        raise OSError("event publishing interrupted")
+
+    with UrtLogStore(tmp_path) as store:
+        assert store.append(_event(1))
+        prefix = store.jsonl_path.read_bytes()
+        with monkeypatch.context() as patch:
+            patch.setattr(event_journal, "_finish_append", power_loss)
+            with pytest.raises(OSError, match="interrupted"):
+                store.append(_event(2))
+        saved = store.conn.execute("SELECT record_json FROM events WHERE event_id = 'evt-2'").fetchone()[0]
+
+    with UrtLogStore(tmp_path) as restarted:
+        assert restarted.jsonl_path.read_bytes() == prefix + saved.encode("utf-8") + b"\n"
+        assert _journal_ids(restarted.jsonl_path) == ["evt-1", "evt-2"]
+
+
+def test_tail_with_zeros_and_other_bytes_still_fails_closed(tmp_path: Path, monkeypatch) -> None:
+    def corrupt(path: Path, offset: int, line: bytes) -> None:
+        with path.open("ab") as stream:
+            stream.write(b"\0" * 16 + b"x")
+        raise OSError("event publishing interrupted")
+
+    with UrtLogStore(tmp_path) as store:
+        assert store.append(_event(1))
+        with monkeypatch.context() as patch:
+            patch.setattr(event_journal, "_finish_append", corrupt)
+            with pytest.raises(OSError, match="interrupted"):
+                store.append(_event(2))
+        before = store.jsonl_path.read_bytes()
+    with pytest.raises(ValueError, match="tail conflicts"):
+        UrtLogStore(tmp_path)
+    assert (tmp_path / "events.jsonl").read_bytes() == before
+
+
 @pytest.mark.parametrize("written", [False, True])
 def test_retention_recovers_interrupted_rebuild(tmp_path: Path, monkeypatch, written: bool) -> None:
     original_replace = event_journal._replace

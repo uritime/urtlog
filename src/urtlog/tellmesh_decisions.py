@@ -273,6 +273,12 @@ class TellMeshDecisionClient:
         item = res.get("item")
         return dict(item) if isinstance(item, Mapping) else {}
 
+    def claim_decision(self, request_id: str) -> dict[str, Any]:
+        """Claim full signed grant material for an approved TellMesh decision."""
+        res = self._request("POST", {"action": "claim"}, {"request_id": str(request_id).strip()})
+        item = res.get("item")
+        return dict(item) if isinstance(item, Mapping) else {}
+
 
 def _deterministic_idempotency_key(
     *,
@@ -455,6 +461,9 @@ def grants_from_approved_decisions(
         uri_pattern = str(route.get("uri_pattern") or route.get("uri") or "").strip()
         if not uri_pattern:
             continue
+        route_approval = str(route.get("approval") or "").strip()
+        if route_approval == "verified_signed_grant" and receipt_verifier is None:
+            continue
         if receipt_verifier is not None:
             if receipt.startswith("rcpt_tm_"):
                 continue
@@ -498,7 +507,8 @@ def grants_from_approved_decisions(
                     receipt_verifier.register_receipt(receipt, actor="tellmesh:permissions-hub", now_us=now_us)
                 except PermissionError:
                     continue
-        routes.append(route)
+        normalized_route = {**route, "approval": "optional"} if route_approval == "verified_signed_grant" else route
+        routes.append(normalized_route)
         receipts[req_id] = receipt
     grants = grants_from_tellmesh_routes(routes, default_tenant=default_tenant) if routes else ()
     return grants, receipts
@@ -553,8 +563,25 @@ def register_tellmesh_decision_handlers(
                 revoked_ids.append(rid)
 
         items = client.list_decisions(status="approved", source=args.get("source"), limit=int(args.get("limit", 100)))
+        hydrated: list[Mapping[str, Any]] = []
+        for item in items:
+            if (
+                isinstance(item, Mapping)
+                and not str(item.get("approval_receipt") or "").strip()
+                and item.get("grant_available") is True
+            ):
+                req_id = str(item.get("request_id") or "").strip()
+                if req_id and hasattr(client, "claim_decision"):
+                    try:
+                        claimed = client.claim_decision(req_id)
+                    except TellMeshDecisionError:
+                        continue
+                    if isinstance(claimed, Mapping) and str(claimed.get("approval_receipt") or "").strip():
+                        hydrated.append(claimed)
+                    continue
+            hydrated.append(item)
         dynamic_grants, receipts = grants_from_approved_decisions(
-            items,
+            hydrated,
             default_tenant=tenant,
             receipt_verifier=verifier,
             register_receipts=(verifier is not None),
@@ -598,7 +625,9 @@ def register_tellmesh_decision_handlers(
             repository=args.get("repository"),
             ticket=args.get("ticket"),
             tenant=str(args.get("tenant") or env.tenant or "default"),
-            requested_by=str(args.get("requested_by") or env.actor),
+            # TellMesh accepts requested_by only when it equals the subject of this service's token, so it is sent
+            # only when the caller names it; the UriBus caller stays recorded as the actor of this call's log event.
+            requested_by=(str(args.get("requested_by") or "").strip() or None),
             payload=safe_payload,
             ttl_s=int(args.get("ttl_s", 86400)),
             idempotency_key=args.get("idempotency_key"),

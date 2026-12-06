@@ -208,6 +208,7 @@ class PermissionRequest:
     owner_principal: str | None = None
     run_id: str | None = None
     commissioned_by: str | None = None
+    verify_payload_hash: bool = True
 
     def __post_init__(self) -> None:
         if not self.uri or not self.uri.strip():
@@ -283,15 +284,19 @@ class ServicePermissionEngine:
                 "approval_receipt_required",
                 f"signed approval_receipt required for {req.effect} (bare approved=True rejected)",
             )
-        result = self.receipt_verifier.verify_for_request(
+        from .uribus_domain_routes import verify_proc_device_receipt
+
+        result = verify_proc_device_receipt(
+            self.receipt_verifier,
             receipt_text,
             principal=ctx.principal,
             uri=req.uri,
             effect=req.effect,
+            arguments=req.payload if req.verify_payload_hash else None,
             tenant=req.tenant,
             subject_kind=req.subject_kind,
             grant_id=grant_id,
-            payload=req.payload,
+            consume=False,
         )
         return result.valid, result.reason_code, result.reason
 

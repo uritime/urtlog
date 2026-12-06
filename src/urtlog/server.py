@@ -56,7 +56,11 @@ from .table_view import (
     resolve_terminal_width,
 )
 from .uribus import PayloadTooLargeError, UriBus, UriBusAuthError, UriBusError
+from .uribus_autonomy_diagnostics import AUTONOMY_DIAGNOSTICS_HANDLERS
+from .uribus_autonomy_status import AUTONOMY_STATUS_HANDLERS
 from .uribus_device_queue import DEVICE_QUEUE_HANDLERS
+from .uribus_fleet_observability import FLEET_OBSERVABILITY_HANDLERS
+from .uribus_observability import OBSERVABILITY_URIBUS_HANDLERS
 from .uribus_task_bridge import active_caller_context, register_facade_uribus_handlers
 
 
@@ -75,6 +79,28 @@ def package_version() -> str:
         return version("uritime-urtlog")
     except PackageNotFoundError:
         return "0.0.0+unknown"
+
+
+def register_lockerless_bus_handlers(bus: Any, environ: Any) -> list[str]:
+    """Register `proc://lockerless/*` when `LOCKERLESS_TOKEN` (an `lk_svc_` token) is set.
+
+    The handlers come from the `lockerless` package (lockerless/lockerless-py) and are
+    generated from the lockerless.com contract, so this server never re-implements the
+    vault. Secret-carrying operations register as `secret` + ephemeral, so neither their
+    arguments nor their results reach URTLog. Without the token or the package nothing
+    is registered and the node starts unchanged.
+    """
+    if not str(environ.get("LOCKERLESS_TOKEN", "")).strip():
+        return []
+    try:
+        from lockerless.client import Client as LockerlessClient
+        from lockerless.uribus import register_lockerless_handlers
+    except ImportError:
+        print("urtlog: LOCKERLESS_TOKEN is set but the lockerless package is not installed; "
+              "proc://lockerless/* stays unregistered", file=sys.stderr)
+        return []
+    return register_lockerless_handlers(
+        bus, LockerlessClient(environ.get("LOCKERLESS_URL") or None, str(environ["LOCKERLESS_TOKEN"]).strip()))
 
 
 def _now_us() -> int:
@@ -170,6 +196,14 @@ class UrtServiceFacade:
                 receipt_verifier=self.receipt_verifier,
                 on_revoke=_evict_on_revoke,
             )
+        from .oqllm_shares import OqllmShareClient, register_oqllm_share_handlers
+
+        oqllm_shares_client = OqllmShareClient.from_env()
+        if oqllm_shares_client is not None:
+            # TellMesh grants for llm://generate/* -> oqllm model shares (proc://oqllm/shares/sync).
+            register_oqllm_share_handlers(self.uribus, self.permission_engine, oqllm_shares_client)
+        # Secrets live in lockerless (proc://lockerless/*); this node keeps no vault copy.
+        register_lockerless_bus_handlers(self.uribus, os.environ)
         # External HTTP / D1 handlers acquire _store_lock only around short SQLite ops,
         # never across network/LLM waits.
         self.uribus.mark_concurrent_io(
@@ -181,6 +215,10 @@ class UrtServiceFacade:
             "proc://tellmesh/resources/sync",
             "proc://tellmesh/events/sync",
             *DEVICE_QUEUE_HANDLERS,
+            *OBSERVABILITY_URIBUS_HANDLERS,
+            *AUTONOMY_STATUS_HANDLERS,
+            *AUTONOMY_DIAGNOSTICS_HANDLERS,
+            *FLEET_OBSERVABILITY_HANDLERS,
         )
 
     def uribus_status(self, ctx: AccessContext) -> dict[str, Any]:
@@ -307,16 +345,21 @@ class UrtServiceFacade:
             "actuate",
             "deploy",
         } or bool(auth_result.get("requires_approval"))
+        canonical_uri = str(auth_result.get("uri") or operation_ref)
+        consume_flag = bool(params.get("consume", True))
         if self.receipt_verifier is not None and requires_receipt:
             if not bound_receipt:
                 raise PermissionError("approval_receipt_required: signed approval receipt is required")
-            res = self.receipt_verifier.verify_for_request(
+            from .uribus_domain_routes import verify_proc_device_receipt
+
+            res = verify_proc_device_receipt(
+                self.receipt_verifier,
                 bound_receipt,
                 principal=ctx.principal,
-                uri=str(auth_result.get("uri") or operation_ref),
+                uri=canonical_uri,
                 effect=op_effect,
-                payload=arguments or {},
-                consume=bool(params.get("consume", True)),
+                arguments=arguments or {},
+                consume=consume_flag,
             )
             if not res.valid:
                 raise PermissionError(f"{res.reason_code}: {res.reason}")
@@ -679,6 +722,7 @@ class _LoopbackHTTPServer(ThreadingHTTPServer):
 
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 128
 
 
 def build_rest_server(

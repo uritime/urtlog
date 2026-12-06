@@ -16,7 +16,7 @@ from .dsl import Custody, DataRef, OperationUri, UrtEventRecord, UrtTime
 from .mesh_comm import CommandEnvelope, LanePriority, PayloadTooLargeError, PriorityLaneQueue, TelemetryWindow, enforce_inline_payload_limit, poa_bus_subject, urt_bus_subject
 from .security import AccessContext, UrnVault
 from .store import UrtLogStore
-from .uribus_idempotency import UriBusIdempotency
+from .uribus_idempotency import UriBusIdempotency, _legacy_claim
 
 URIBUS_SCHEMA = "uritime.uribus/v1"
 
@@ -356,14 +356,83 @@ class UriBus:
             causation_id=payload.get("causation_id"), parent_run_id=payload.get("parent_run_id"), _remote_hop=True,
         )
 
-    def _execute_local(self, op_uri: OperationUri, args: dict[str, Any], env: CommandEnvelope, *, roles: Iterable[str]) -> Any:
-        if env.placement_mode == "local-only" and self.site == "cloud":
-            raise UriBusPlacementError("PLACEMENT_LOCAL_ONLY", f"{op_uri.raw} cannot execute on cloud node")
-        handler = self._match_handler(op_uri.raw)
-        if handler is None: raise UriBusNotFoundError("NO_HANDLER", f"no handler registered for {op_uri.raw}")
+    def _authorize_local(self, op_uri: OperationUri, handler: dict[str, Any] | None, roles: Iterable[str]) -> dict[str, Any]:
+        if handler is None:
+            raise UriBusNotFoundError("NO_HANDLER", f"no handler registered for {op_uri.raw}")
         allowed, role_set = handler["roles"], set(roles)
         if allowed is not None and "*" not in allowed and "system" not in role_set and not (allowed & role_set):
             raise UriBusAuthError("FORBIDDEN", f"roles {sorted(role_set)} not allowed for {op_uri.raw}")
+        return handler
+
+    def _existing_settled_receipt(self, idem_id: str, input_digest: str) -> dict[str, Any] | None:
+        if (claim := self._idempotency._fast_settled_replay(idem_id, input_digest)) is not None and claim.receipt is not None:
+            if failure := _replayed_typed_error(claim.receipt):
+                raise failure
+            return {**claim.receipt, "replayed": True}
+        with self._idempotency._read_lock:
+            prior = _legacy_claim(self.store.conn, idem_id)
+            if prior is None:
+                return None
+            prior_digest, _plan_id, phase, log_event_id = prior
+            if prior_digest != input_digest:
+                raise UriBusConflictError("IDEMPOTENCY_CONFLICT", "idempotency key reused with different arguments")
+            if phase == "settled" and log_event_id:
+                row = self.store.conn.execute(
+                    "SELECT record_json FROM events WHERE event_id = ?", (log_event_id,)
+                ).fetchone()
+                if row is not None:
+                    receipt = json.loads(row["record_json"])["metadata"]["receipt"]
+                    if failure := _replayed_typed_error(receipt):
+                        raise failure
+                    return {**receipt, "replayed": True}
+        return None
+
+    def _record_preflight_refusal(
+        self,
+        op_uri: OperationUri,
+        *,
+        exc: UriBusError,
+        actor: str,
+        roles: Iterable[str],
+        eff_tenant: str,
+        eff_sens: str,
+        eff_place: str,
+        input_digest: str,
+        causation_id: str | None,
+        parent_run_id: str | None,
+    ) -> None:
+        command_id = uuid.uuid4().hex
+        refusal_rec = UrtEventRecord(
+            event_id=f"uribus-refusal-{command_id[:16]}",
+            kind="log",
+            source="uribus",
+            urt=UrtTime(at_us=_now_us()),
+            uri=op_uri,
+            status="failed",
+            stage="completed",
+            log_type="error",
+            actor=f"uribus:{self.node_id}",
+            sensitivity=eff_sens,
+            owner_principal=actor,
+            causation_id=causation_id,
+            run_id=command_id,
+            parent_run_id=parent_run_id or command_id,
+            summary=f"REFUSED {op_uri.raw} -> {exc.code}",
+            metadata={
+                "tenant": eff_tenant,
+                "roles": list(roles),
+                "input_digest": input_digest,
+                "placement_mode": eff_place,
+                "error": {**exc.as_dict(), "status_http": exc.status_http},
+            },
+            custody=Custody(commissioned_by=actor, executed_by=f"uribus:{self.node_id}"),
+        )
+        self.store.append(refusal_rec)
+
+    def _execute_local(self, op_uri: OperationUri, args: dict[str, Any], env: CommandEnvelope, *, roles: Iterable[str]) -> Any:
+        if env.placement_mode == "local-only" and self.site == "cloud":
+            raise UriBusPlacementError("PLACEMENT_LOCAL_ONLY", f"{op_uri.raw} cannot execute on cloud node")
+        handler = self._authorize_local(op_uri, self._match_handler(op_uri.raw), roles)
         if handler.get("concurrent_io"):
             return handler["fn"](args, env)
         with self._db_lock():
@@ -419,6 +488,24 @@ class UriBus:
         if handler is None and not _remote_hop and self.transport is not None and not plan_only:
             fwd = {"uri": op_uri.raw, "arguments": args, "actor": actor, "roles": list(roles), "tenant": eff_tenant, "idempotency_key": idempotency_key, "sensitivity": sensitivity, "placement_mode": placement_mode, "causation_id": causation_id, "parent_run_id": parent_run_id}
             return self.transport.request(poa_bus_subject(op_uri, eff_tenant), self.signer.sign(fwd) if self.signer else fwd)
+        if idem_id is not None and (replayed := self._existing_settled_receipt(idem_id, input_digest)) is not None:
+            return replayed
+        try:
+            self._authorize_local(op_uri, handler, roles)
+        except UriBusError as exc:
+            self._record_preflight_refusal(
+                op_uri,
+                exc=exc,
+                actor=actor,
+                roles=roles,
+                eff_tenant=eff_tenant,
+                eff_sens=eff_sens,
+                eff_place=eff_place,
+                input_digest=input_digest,
+                causation_id=causation_id,
+                parent_run_id=parent_run_id,
+            )
+            raise
         command_id = uuid.uuid4().hex
         plan_id = f"uribus-plan-{command_id[:16]}"
         plan_rec = UrtEventRecord(event_id=plan_id, kind="intent", source="uribus", urt=UrtTime(at_us=_now_us()), uri=op_uri, status="planned", stage="commissioned", actor=actor, sensitivity=eff_sens, owner_principal=actor, causation_id=causation_id, run_id=command_id, parent_run_id=parent_run_id or command_id, summary=f"PLAN {op_uri.raw}", metadata={"tenant": eff_tenant, "arguments": args, "roles": list(roles), "idempotency_key": idempotency_key, "idem_id": idem_id, "input_digest": input_digest, "placement_mode": eff_place}, custody=Custody(commissioned_by=actor, executed_by=f"uribus:{self.node_id}"))

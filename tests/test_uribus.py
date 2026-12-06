@@ -582,3 +582,77 @@ def test_http_loopback_transport_url_validation_redirect_block_and_size_caps() -
         srv.shutdown()
         srv.server_close()
         t.join(timeout=2)
+
+
+def test_refused_calls_do_not_persist_plan_or_arguments(tmp_path: Path) -> None:
+    from hashlib import sha256
+
+    secret_val = "SECRET_TOKEN_VALUE_DO_NOT_LOG"
+    args = {"value": secret_val}
+    with UrtLogStore(tmp_path) as store, closing(UriBus(store, register_builtins=False)) as bus:
+        bus.register_handler(
+            "proc://lockerless/secrets/write",
+            lambda a, _env: {"written": True},
+            allowed_roles=("ops",),
+            sensitivity="secret",
+        )
+        bus.register_handler(
+            "proc://lockerless/secrets/ephemeral",
+            lambda a, _env: {"written": True},
+            allowed_roles=("ops",),
+            sensitivity="secret",
+            ephemeral_if=lambda _res: True,
+        )
+
+        # 1. Unknown URI (NO_HANDLER) — plain, idempotent, and plan_only
+        for kwargs in ({}, {"idempotency_key": "k-nohandler"}, {"plan_only": True}):
+            with pytest.raises(UriBusNotFoundError) as exc_nf:
+                bus.call("proc://missing/secret/endpoint", args, actor="caller", roles=("assistant",), **kwargs)
+            assert exc_nf.value.code == "NO_HANDLER"
+
+        # 2. Role refusal (FORBIDDEN) on secret & ephemeral_if handlers
+        for target_uri in ("proc://lockerless/secrets/write", "proc://lockerless/secrets/ephemeral"):
+            with pytest.raises(UriBusAuthError) as exc_fb:
+                bus.call(
+                    target_uri,
+                    args,
+                    actor="caller",
+                    roles=("assistant",),
+                    idempotency_key=f"k-{target_uri.rsplit('/', 1)[-1]}",
+                )
+            assert exc_fb.value.code == "FORBIDDEN"
+
+        # Verify zero PLAN records, zero arguments anywhere in JSONL or SQLite, and digests present
+        jsonl_text = store.jsonl_path.read_text(encoding="utf-8")
+        assert secret_val not in jsonl_text
+        db_bytes = (tmp_path / "urilog.sqlite3").read_bytes()
+        assert secret_val.encode("utf-8") not in db_bytes
+        wal_path = tmp_path / "urilog.sqlite3-wal"
+        if wal_path.exists():
+            assert secret_val.encode("utf-8") not in wal_path.read_bytes()
+
+        plans = store.conn.execute("SELECT COUNT(*) FROM events WHERE kind = 'intent' AND source = 'uribus'").fetchone()[0]
+        assert plans == 0
+
+        refusals = store.conn.execute(
+            "SELECT event_id, status, record_json FROM events WHERE kind = 'log' AND source = 'uribus' ORDER BY seq"
+        ).fetchall()
+        assert len(refusals) == 5
+        expected_no_handler_digest = sha256(
+            canonical_bus_bytes({"uri": "proc://missing/secret/endpoint", "args": args})
+        ).hexdigest()
+        first_meta = json.loads(refusals[0]["record_json"])["metadata"]
+        assert first_meta["input_digest"] == expected_no_handler_digest
+        assert "arguments" not in first_meta
+        assert first_meta["error"]["code"] == "NO_HANDLER"
+
+        # Refused call with idempotency_key must not poison subsequent authorized execution
+        res = bus.call(
+            "proc://lockerless/secrets/write",
+            args,
+            actor="caller",
+            roles=("ops",),
+            idempotency_key="k-write",
+        )
+        assert res["ok"] is True
+        assert res["result"] == {"written": True}

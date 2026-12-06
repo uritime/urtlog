@@ -124,44 +124,76 @@ def _finish_append(path: Path, offset: int, line: bytes) -> None:
         _sync_directory(path)
 
 
-def _finish_mixed_append(conn: sqlite3.Connection, path: Path, offset: int, pending: bytes) -> None:
+def _parse_line_event_id(raw: bytes, message: str) -> str:
+    """Extract and validate a JSONL event_id, raising ValueError on malformed rows."""
+    try:
+        event_id = json.loads(raw)["event_id"]
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(message) from error
+    if not isinstance(event_id, str):
+        raise ValueError(message)
+    return event_id
+
+
+def _pending_items(pending: bytes | Iterable[bytes], message: str) -> list[tuple[str, bytes]]:
+    raw_items = [pending] if isinstance(pending, (bytes, bytearray)) else list(pending)
+    items: list[tuple[str, bytes]] = []
+    seen: set[str] = set()
+    for raw_item in raw_items:
+        for line in bytes(raw_item).splitlines(keepends=True):
+            event_id = _parse_line_event_id(line, message)
+            if event_id in seen:
+                raise ValueError(message)
+            seen.add(event_id)
+            items.append((event_id, line))
+    return items
+
+
+def _finish_mixed_append(
+    conn: sqlite3.Connection,
+    path: Path,
+    offset: int,
+    pending: bytes | Iterable[bytes],
+) -> None:
     """An older writer can publish its committed rows between our two transactions."""
     message = "Event journal tail conflicts with its pending record"
+    pending_items = _pending_items(pending, message)
+    if not pending_items:
+        return
+    pending_by_id = dict(pending_items)
+
     tail_ids: set[str] = set()
-    pending_written = False
+    seen_pending: set[str] = set()
     with path.open("rb") as stream:
         stream.seek(offset)
         while True:
             end = stream.tell()
             raw = stream.readline()
             if not raw.endswith(b"\n"):
-                if not pending.startswith(raw) or (pending_written and raw):
+                remaining = b"".join(line for eid, line in pending_items if eid not in seen_pending)
+                if not remaining.startswith(raw):
                     raise ValueError(message)
                 break
-            try:
-                event_id = json.loads(raw)["event_id"]
-            except (KeyError, TypeError, ValueError) as error:
-                raise ValueError(message) from error
-            if not isinstance(event_id, str) or event_id in tail_ids:
+            event_id = _parse_line_event_id(raw, message)
+            if event_id in tail_ids:
                 raise ValueError(message)
             row = conn.execute("SELECT record_json FROM events WHERE event_id = ?", (event_id,)).fetchone()
             if not row or _line(row[0]) != raw:
                 raise ValueError(message)
             tail_ids.add(event_id)
-            pending_written |= raw == pending
+            if pending_by_id.get(event_id) == raw:
+                seen_pending.add(event_id)
 
-        # Never bless a duplicate of a committed prefix entry, including the pending ID.
-        tail_ids.add(json.loads(pending)["event_id"])
+        # Never bless a duplicate of a committed prefix entry, including pending IDs.
+        forbidden_prefix_ids = tail_ids | pending_by_id.keys()
         stream.seek(0)
         while stream.tell() < offset:
             raw = stream.readline()
-            try:
-                event_id = json.loads(raw)["event_id"]
-            except (KeyError, TypeError, ValueError) as error:
-                raise ValueError(message) from error
-            if not isinstance(event_id, str) or event_id in tail_ids or stream.tell() > offset:
+            event_id = _parse_line_event_id(raw, message)
+            if event_id in forbidden_prefix_ids or stream.tell() > offset:
                 raise ValueError(message)
-    _finish_append(path, end, b"" if pending_written else pending)
+    remaining = b"".join(line for eid, line in pending_items if eid not in seen_pending)
+    _finish_append(path, end, remaining)
 
 
 def needs_recovery(conn: sqlite3.Connection) -> bool:
@@ -181,26 +213,16 @@ def recover(conn: sqlite3.Connection, path: Path) -> None:
     if kind == "append":
         if not isinstance(event_id, str) or offset is None:
             raise ValueError("Missing authoritative pending event")
-        if "\n" in event_id:
-            lines: list[bytes] = []
-            for pending_id in event_id.split("\n"):
-                stored = conn.execute("SELECT record_json FROM events WHERE event_id = ?", (pending_id,)).fetchone()
-                if stored is None:
-                    raise ValueError("Missing authoritative pending event")
-                lines.append(_line(stored[0]))
-            try:
-                _finish_append(path, offset, b"".join(lines))
-            except _TailConflict as error:
-                raise ValueError("Event journal tail conflicts with its pending record") from error
-        else:
-            stored = conn.execute("SELECT record_json FROM events WHERE event_id = ?", (event_id,)).fetchone()
+        lines: list[bytes] = []
+        for pending_id in event_id.split("\n"):
+            stored = conn.execute("SELECT record_json FROM events WHERE event_id = ?", (pending_id,)).fetchone()
             if stored is None:
                 raise ValueError("Missing authoritative pending event")
-            line = _line(stored[0])
-            try:
-                _finish_append(path, offset, line)
-            except _TailConflict:
-                _finish_mixed_append(conn, path, offset, line)
+            lines.append(_line(stored[0]))
+        try:
+            _finish_append(path, offset, b"".join(lines))
+        except _TailConflict:
+            _finish_mixed_append(conn, path, offset, lines)
     else:
         rows = conn.execute("SELECT record_json FROM events ORDER BY at_us, seq")
         _replace(path, (_line(record[0]) for record in rows))

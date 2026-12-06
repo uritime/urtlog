@@ -316,6 +316,63 @@ def test_refuse_unverified_mixed_writer_tail(tmp_path: Path, fault: str) -> None
     assert path.read_bytes() == original
 
 
+@pytest.mark.parametrize(
+    "state",
+    ["absent", "partial-first", "after-first", "partial-second", "present", "before-foreign"],
+)
+def test_recover_batch_around_verified_mixed_writer_appends(tmp_path: Path, state: str) -> None:
+    with UrtLogStore(tmp_path) as store:
+        assert store.append_many([_event(i) for i in (1, 2, 3, 4, 5)]) == 5
+        path = store.jsonl_path
+        prefix, p1, p2, f1, f2 = path.read_bytes().splitlines(keepends=True)
+        foreign = f1 + f2
+        tails = {
+            "absent": foreign,
+            "partial-first": foreign + p1[:20],
+            "after-first": foreign + p1,
+            "partial-second": foreign + p1 + p2[:20],
+            "present": foreign + p1 + p2,
+            "before-foreign": p1 + p2 + foreign,
+        }
+        original = prefix + tails[state]
+        path.write_bytes(original)
+        store.conn.execute(
+            "UPDATE event_journal SET pending_kind='append', event_id='evt-2\nevt-3', byte_offset=?",
+            (len(prefix),),
+        )
+        store.conn.commit()
+    with UrtLogStore(tmp_path) as reopened:
+        assert reopened.append_many([_event(2), _event(3)]) == 0
+        assert path.read_bytes().startswith(original)
+        assert sorted(_journal_ids(path)) == ["evt-1", "evt-2", "evt-3", "evt-4", "evt-5"]
+        assert reopened.verify_chain()["ok"] is True
+
+
+@pytest.mark.parametrize("fault", ["altered", "duplicate", "prefix", "truncated", "unknown"])
+def test_refuse_unverified_mixed_writer_batch_tail(tmp_path: Path, fault: str) -> None:
+    with UrtLogStore(tmp_path) as store:
+        assert store.append_many([_event(i) for i in (1, 2, 3, 4)]) == 4
+        path = store.jsonl_path
+        prefix, *_pending, foreign = path.read_bytes().splitlines(keepends=True)
+        tails = {
+            "altered": foreign.replace(b"fixture", b"altered"),
+            "duplicate": foreign + foreign,
+            "prefix": foreign + prefix,
+            "truncated": foreign + b"broken",
+            "unknown": foreign.replace(b"evt-4", b"evt-x"),
+        }
+        original = prefix + tails[fault]
+        path.write_bytes(original)
+        store.conn.execute(
+            "UPDATE event_journal SET pending_kind='append', event_id='evt-2\nevt-3', byte_offset=?",
+            (len(prefix),),
+        )
+        store.conn.commit()
+    with pytest.raises(ValueError, match="tail conflicts"):
+        UrtLogStore(tmp_path)
+    assert path.read_bytes() == original
+
+
 def test_event_connection_sets_busy_timeout(tmp_path: Path) -> None:
     with UrtLogStore(tmp_path) as store:
         assert store.conn.execute("PRAGMA busy_timeout").fetchone()[0] >= 30_000

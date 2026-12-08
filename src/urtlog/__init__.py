@@ -159,6 +159,14 @@ from .uribus import (
     subject_matches,
     uri_matches,
 )
+from .uribus_client import (
+    UriBusAsgiMiddleware,
+    UriBusClient,
+    UriBusConfig,
+    build_uribus_record as build_client_uribus_record,
+    flush_jsonl_to_uribus,
+    resolve_uribus_config,
+)
 
 __all__ = [
     "CallScope",
@@ -307,4 +315,10 @@ __all__ = [
     "sign_approval_receipt",
     "verify_receipt_signature",
     "verify_subactor_apply_grant",
+    "UriBusAsgiMiddleware",
+    "UriBusClient",
+    "UriBusConfig",
+    "build_client_uribus_record",
+    "flush_jsonl_to_uribus",
+    "resolve_uribus_config",
 ]

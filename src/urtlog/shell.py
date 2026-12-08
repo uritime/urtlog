@@ -42,7 +42,7 @@ def _parse_bool(value: str) -> bool:
 
 
 def _add_query_filter_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--kind", choices=("log", "intent"))
+    parser.add_argument("--kind", choices=("log", "intent", "template", "trigger", "sensor"))
     parser.add_argument("--source")
     parser.add_argument("--repo")
     parser.add_argument("--op-prefix")
@@ -312,10 +312,10 @@ class UrtShell(cmd.Cmd):
         return False
 
     def do_append(self, arg: str) -> bool:
-        """Parse and append one LOG/PLAN DSL statement (`append LOG URT(...) ...`)."""
+        """Parse and append one LOG/PLAN/TEMPLATE/TRIGGER/SENSOR DSL statement."""
         line = arg.strip()
         if not line:
-            self._err("usage: append <LOG|PLAN URT(...) URI(...) URN_IN(...) URN_OUT(...) STATUS(...)>")
+            self._err("usage: append <LOG|PLAN|TEMPLATE|TRIGGER|SENSOR URT(...) URI(...) ...>")
             return False
         try:
             rec = parse_dsl_line(line, actor=self.ctx.principal, owner_principal=self.ctx.principal)

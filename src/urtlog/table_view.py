@@ -204,7 +204,13 @@ def extract_table_row(
 ) -> dict[str, Any]:
     """Extract normalized 2-line (addresses vs. values) fields in URTLog standard."""
     kind_raw = str(event.get("kind") or "log").lower()
-    kind_label = "PLAN" if kind_raw == "intent" else "LOG"
+    kind_label = {
+        "log": "LOG",
+        "intent": "PLAN",
+        "template": "TEMPLATE",
+        "trigger": "TRIGGER",
+        "sensor": "SENSOR",
+    }.get(kind_raw, kind_raw.upper())
     status = sanitize_cell_text(event.get("status") or "unknown")
     stage = sanitize_cell_text(event.get("stage") or "completed")
     event_id = sanitize_cell_text(event.get("event_id") or "")
@@ -676,7 +682,7 @@ def configure_table_parser(parser: argparse.ArgumentParser) -> argparse.Argument
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI color output")
     parser.add_argument("--json", dest="json_output", action="store_true", help="Emit structured two-line rows as JSONL")
 
-    parser.add_argument("--kind", choices=("log", "intent"))
+    parser.add_argument("--kind", choices=("log", "intent", "template", "trigger", "sensor"))
     parser.add_argument("--source")
     parser.add_argument("--repo")
     parser.add_argument("--op-prefix")

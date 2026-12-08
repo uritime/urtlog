@@ -18,14 +18,64 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 SCHEMA = "uritime.urtlog.record/v2"
-VALID_KINDS = frozenset({"log", "intent"})
-VALID_STATUSES = frozenset({"planned", "started", "succeeded", "failed", "unknown", "canceled"})
+VALID_KINDS = frozenset({"log", "intent", "template", "trigger", "sensor"})
+DSL_KIND_PREFIXES: dict[str, str] = {
+    "log": "LOG",
+    "intent": "PLAN",
+    "template": "TEMPLATE",
+    "trigger": "TRIGGER",
+    "sensor": "SENSOR",
+}
+KIND_ALIASES: dict[str, str] = {
+    "LOG": "log",
+    "PLAN": "intent",
+    "INTENT": "intent",
+    "TEMPLATE": "template",
+    "FLOW": "template",
+    "TRIGGER": "trigger",
+    "SENSOR": "sensor",
+}
+_TEMPLATE_STATUSES = frozenset({"defined", "active", "deprecated", "archived", "planned", "canceled"})
+_TRIGGER_STATUSES = frozenset({"armed", "fired", "suppressed", "disabled", "canceled"})
+_SENSOR_STATUSES = frozenset({"ok", "degraded", "alert", "critical", "unknown", "offline"})
+VALID_STATUSES = (
+    frozenset({"planned", "started", "succeeded", "failed", "unknown", "canceled"})
+    | _TEMPLATE_STATUSES
+    | _TRIGGER_STATUSES
+    | _SENSOR_STATUSES
+)
 VALID_SENSITIVITIES = frozenset({"public", "internal", "restricted", "secret"})
 VALID_STAGES = frozenset(
-    {"commissioned", "input_bound", "started", "in_flight", "output_committed", "completed", "access_audit"}
+    {
+        "commissioned",
+        "input_bound",
+        "started",
+        "in_flight",
+        "output_committed",
+        "completed",
+        "access_audit",
+        "defined",
+        "armed",
+        "fired",
+        "observed",
+    }
 )
 VALID_LOG_TYPES = frozenset(
-    {"lifecycle", "trace", "checkpoint", "metric", "warning", "error", "security", "audit", "stderr", "summary"}
+    {
+        "lifecycle",
+        "trace",
+        "checkpoint",
+        "metric",
+        "warning",
+        "error",
+        "security",
+        "audit",
+        "stderr",
+        "summary",
+        "template",
+        "trigger",
+        "sensor",
+    }
 )
 
 _DURATION_RE = re.compile(r"^(?P<neg>-)?PT(?:(?P<h>\d+)H)?(?:(?P<m>\d+)M)?(?:(?P<s>\d+)S)?$")
@@ -381,8 +431,23 @@ class UrtEventRecord:
             raise ValueError(f"invalid sensitivity: {self.sensitivity}")
         if self.kind == "intent" and self.status not in {"planned", "canceled"}:
             raise ValueError("intent records must have status 'planned' or 'canceled'")
+        if self.kind == "template" and self.status not in _TEMPLATE_STATUSES:
+            raise ValueError(f"template records require status in {sorted(_TEMPLATE_STATUSES)}, got: {self.status}")
+        if self.kind == "trigger" and self.status not in _TRIGGER_STATUSES:
+            raise ValueError(f"trigger records require status in {sorted(_TRIGGER_STATUSES)}, got: {self.status}")
+        if self.kind == "sensor" and self.status not in _SENSOR_STATUSES:
+            raise ValueError(f"sensor records require status in {sorted(_SENSOR_STATUSES)}, got: {self.status}")
         if self.stage is None:
-            inferred = "commissioned" if self.kind == "intent" else ("started" if self.status == "started" else "completed")
+            if self.kind == "intent":
+                inferred = "commissioned"
+            elif self.kind == "template":
+                inferred = "defined"
+            elif self.kind == "trigger":
+                inferred = "fired" if self.status == "fired" else "armed"
+            elif self.kind == "sensor":
+                inferred = "observed"
+            else:
+                inferred = "started" if self.status == "started" else "completed"
             object.__setattr__(self, "stage", inferred)
         if self.stage not in VALID_STAGES:
             raise ValueError(f"invalid stage: {self.stage}")
@@ -427,7 +492,7 @@ class UrtEventRecord:
         return self.custody or Custody(commissioned_by=self.owner_principal or self.actor, executed_by=self.actor)
 
     def to_dsl(self) -> str:
-        prefix = "PLAN" if self.kind == "intent" else "LOG"
+        prefix = DSL_KIND_PREFIXES.get(self.kind, "LOG")
         in_str = ", ".join(ref.urn for ref in self.inputs) if self.inputs else "none"
         out_str = ", ".join(ref.urn for ref in self.outputs) if self.outputs else "none"
         base = (
@@ -489,8 +554,8 @@ class UrtEventRecord:
         if not isinstance(data, dict):
             raise ValueError("UrtEventRecord requires an object mapping")
         raw_kind = str(data.get("kind") or "log").strip()
-        kind = {"LOG": "log", "PLAN": "intent"}.get(raw_kind.upper(), raw_kind.lower())
-        planned = kind == "intent"
+        kind = KIND_ALIASES.get(raw_kind.upper(), raw_kind.lower())
+        planned = kind in {"intent", "template"}
 
         raw_urt = data.get("urt")
         if isinstance(raw_urt, dict):
@@ -498,31 +563,43 @@ class UrtEventRecord:
             if isinstance(at_us, bool) or not isinstance(at_us, int):
                 at_raw = raw_urt.get("at")
                 if not isinstance(at_raw, str):
-                    raise ValueError("urt.at_us or urt.at is required")
-                at_us = parse_utc_us(at_raw)
+                    if kind in {"template", "trigger", "sensor"}:
+                        at_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+                    else:
+                        raise ValueError("urt.at_us or urt.at is required")
+                else:
+                    at_us = parse_utc_us(at_raw)
             start_us = raw_urt.get("start_us")
             if start_us is None and isinstance(raw_urt.get("start"), str):
                 start_us = parse_utc_us(raw_urt["start"])
             end_us = raw_urt.get("end_us")
             if end_us is None and isinstance(raw_urt.get("end"), str):
                 end_us = parse_utc_us(raw_urt["end"])
+            default_anchor = {"template": "template", "trigger": "reactive", "sensor": "sensor"}.get(kind)
             urt = UrtTime(
                 at_us=at_us,
                 start_us=start_us,
                 end_us=end_us,
                 step_seconds=int(raw_urt.get("step_seconds") or 0),
-                anchor=raw_urt.get("anchor"),
+                anchor=raw_urt.get("anchor") or default_anchor,
                 tzid=str(raw_urt.get("tzid") or "UTC"),
             )
         else:
             at_raw = data.get("occurredAt") or data.get("at") or data.get("at_us")
             if isinstance(at_raw, int) and not isinstance(at_raw, bool):
                 at_us = at_raw
+                urt = UrtTime(at_us=at_us)
             elif isinstance(at_raw, str):
                 at_us = parse_utc_us(at_raw)
+                urt = UrtTime(at_us=at_us)
+            elif kind in {"template", "trigger", "sensor"}:
+                at_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+                urt = UrtTime(
+                    at_us=at_us,
+                    anchor={"template": "template", "trigger": "reactive", "sensor": "sensor"}[kind],
+                )
             else:
                 raise ValueError("record timestamp is required")
-            urt = UrtTime(at_us=at_us)
 
         raw_uri = data.get("uri")
         if isinstance(raw_uri, dict):
@@ -570,7 +647,14 @@ class UrtEventRecord:
         causation_id = data.get("causation_id") if "causation_id" in data else data.get("causationUrn")
         log_type = str(data.get("log_type") or data.get("logType") or "lifecycle")
         log_urn = data.get("log_urn") if "log_urn" in data else data.get("logUrn")
-        status = str(data.get("status") or ("planned" if planned else "succeeded")).strip().lower()
+        default_status_map = {
+            "intent": "planned",
+            "log": "succeeded",
+            "template": "active",
+            "trigger": "armed",
+            "sensor": "ok",
+        }
+        status = str(data.get("status") or default_status_map.get(kind, "succeeded")).strip().lower()
         event_id = data.get("event_id") or data.get("eventUrn")
         if not isinstance(event_id, str) or not event_id.strip():
             basis = json.dumps(
@@ -640,41 +724,63 @@ def parse_dsl_line(
     commissioned_by: str | None = None,
     recipients: tuple[str, ...] = (),
 ) -> UrtEventRecord:
-    """Parse one `LOG ...` or `PLAN ...` DSL line into a validated UrtEventRecord."""
+    """Parse one `LOG`, `PLAN`, `TEMPLATE`/`FLOW`, `TRIGGER`, or `SENSOR` DSL line into a validated UrtEventRecord."""
     text = line.strip()
     if not text:
         raise ValueError("empty DSL line")
-    if text.startswith("PLAN "):
-        kind = "intent"
-        default_status = "planned"
-    elif text.startswith("LOG "):
-        kind = "log"
-        default_status = "succeeded"
-    else:
-        raise ValueError("DSL statement must start with 'LOG ' or 'PLAN '")
+    head, _, _rest = text.partition(" ")
+    if not _rest.strip():
+        raise ValueError("DSL statement must start with LOG, PLAN, TEMPLATE, FLOW, TRIGGER, or SENSOR")
+    head_upper = head.upper()
+    if head_upper not in KIND_ALIASES or head_upper == "INTENT":
+        raise ValueError("DSL statement must start with LOG, PLAN, TEMPLATE, FLOW, TRIGGER, or SENSOR")
+    kind = KIND_ALIASES[head_upper]
+    default_status = {
+        "intent": "planned",
+        "log": "succeeded",
+        "template": "active",
+        "trigger": "armed",
+        "sensor": "ok",
+    }[kind]
+    proactive = kind in {"template", "trigger", "sensor"}
 
     blocks = {m.group(1): m.group(2).strip() for m in _BLOCK_RE.finditer(text)}
-    for required in ("URT", "URI", "URN_IN", "URN_OUT"):
+    required_clauses = ("URI",) if proactive else ("URT", "URI", "URN_IN", "URN_OUT")
+    for required in required_clauses:
         if required not in blocks:
             raise ValueError(f"missing required DSL clause: {required}(...)")
 
-    urt_kv = _parse_kv_pairs(blocks["URT"])
-    if "at" not in urt_kv:
-        raise ValueError("URT(...) requires at=<RFC3339>")
-    at_us = parse_utc_us(urt_kv["at"])
-    start_us = end_us = None
-    if "range" in urt_kv and urt_kv["range"].lower() != "none":
-        if "/" not in urt_kv["range"]:
-            raise ValueError("URT range must be start/end")
-        s_raw, e_raw = urt_kv["range"].split("/", 1)
-        start_us = parse_utc_us(s_raw)
-        end_us = parse_utc_us(e_raw)
-        if start_us >= end_us:
-            raise ValueError("URT interval requires start < end")
-    step_seconds = parse_duration_seconds(urt_kv.get("step", "PT0S"))
-    anchor = urt_kv.get("anchor")
-    tzid = urt_kv.get("tz", "UTC")
-    urt = UrtTime(at_us=at_us, start_us=start_us, end_us=end_us, step_seconds=step_seconds, anchor=anchor, tzid=tzid)
+    if "URT" in blocks:
+        urt_kv = _parse_kv_pairs(blocks["URT"])
+        at_token = urt_kv.get("at")
+        if at_token is None:
+            if not proactive:
+                raise ValueError("URT(...) requires at=<RFC3339>")
+            at_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+            anchor = urt_kv.get("anchor") or {"template": "template", "trigger": "reactive", "sensor": "sensor"}[kind]
+        elif proactive and at_token.strip().lower() in {"none", "template", "now", "reactive", "sensor"}:
+            at_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+            anchor = urt_kv.get("anchor") or at_token.strip().lower()
+        else:
+            at_us = parse_utc_us(at_token)
+            anchor = urt_kv.get("anchor")
+        start_us = end_us = None
+        if "range" in urt_kv and urt_kv["range"].lower() != "none":
+            if "/" not in urt_kv["range"]:
+                raise ValueError("URT range must be start/end")
+            s_raw, e_raw = urt_kv["range"].split("/", 1)
+            start_us = parse_utc_us(s_raw)
+            end_us = parse_utc_us(e_raw)
+            if start_us >= end_us:
+                raise ValueError("URT interval requires start < end")
+        step_seconds = parse_duration_seconds(urt_kv.get("step", "PT0S"))
+        tzid = urt_kv.get("tz", "UTC")
+        urt = UrtTime(at_us=at_us, start_us=start_us, end_us=end_us, step_seconds=step_seconds, anchor=anchor, tzid=tzid)
+    else:
+        urt = UrtTime(
+            at_us=int(datetime.now(timezone.utc).timestamp() * 1_000_000),
+            anchor={"template": "template", "trigger": "reactive", "sensor": "sensor"}[kind],
+        )
 
     op_uri = OperationUri.parse(blocks["URI"])
     meta_kv = _parse_kv_pairs(blocks["META"]) if "META" in blocks else {}
@@ -684,10 +790,10 @@ def parse_dsl_line(
     sensitivity = meta_kv.get("sensitivity", "internal")
     repository = meta_kv.get("repo") or op_uri.params.get("repo") or op_uri.params.get("repository")
     status = blocks.get("STATUS", default_status).strip().lower()
-    planned = kind == "intent"
+    planned = kind in {"intent", "template"}
 
-    inputs = _parse_urn_list(blocks["URN_IN"], planned=planned, sensitivity=sensitivity)
-    outputs = _parse_urn_list(blocks["URN_OUT"], planned=planned, sensitivity=sensitivity)
+    inputs = _parse_urn_list(blocks.get("URN_IN", "none"), planned=planned, sensitivity=sensitivity)
+    outputs = _parse_urn_list(blocks.get("URN_OUT", "none"), planned=planned, sensitivity=sensitivity)
 
     parsed_recipients = tuple(
         r.strip()

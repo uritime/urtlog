@@ -496,3 +496,92 @@ def register_uribus_pilot_handlers(bus: Any) -> None:
         sensitivity="internal",
         store_result_in_vault=False,
     )
+
+    bus.register_handler(
+        "proc://uribus/template/publish",
+        lambda args, env: bus.publish_template(
+            str(args["uri"]),
+            steps=args.get("steps") or (),
+            parameters=args.get("parameters"),
+            summary=str(args.get("summary") or ""),
+            actor=env.actor,
+            tenant=args.get("tenant") or env.tenant,
+            sensitivity=str(args.get("sensitivity") or "internal"),
+            status=str(args.get("status") or "active"),
+            inputs=args.get("inputs") or (),
+            outputs=args.get("outputs") or (),
+            metadata=args.get("metadata"),
+        ).to_dict(),
+        allowed_roles=("assistant", "ops", "admin", "node", "system"),
+        sensitivity="internal",
+    )
+    bus.register_handler(
+        "proc://uribus/template/instantiate",
+        lambda args, env: bus.instantiate_template(
+            str(args["template_event_id"]),
+            at_us=args.get("at_us"),
+            arguments=args.get("arguments"),
+            actor=env.actor,
+            tenant=args.get("tenant") or env.tenant,
+            causation_id=args.get("causation_id") or env.causation_id,
+            step_seconds=int(args.get("step_seconds") or 0),
+        ).to_dict(),
+        allowed_roles=("assistant", "ops", "admin", "node", "system"),
+        sensitivity="internal",
+    )
+    bus.register_handler(
+        "proc://uribus/trigger/register",
+        lambda args, env: bus.register_trigger(
+            str(args["uri"]),
+            on_uri_pattern=str(args.get("on_uri_pattern") or "*"),
+            on_kind=str(args.get("on_kind") or "sensor"),
+            on_statuses=args.get("on_statuses") or ("alert", "critical"),
+            target_template_id=args.get("target_template_id"),
+            target_uri=args.get("target_uri"),
+            summary=str(args.get("summary") or ""),
+            actor=env.actor,
+            tenant=args.get("tenant") or env.tenant,
+            sensitivity=str(args.get("sensitivity") or "internal"),
+            inputs=args.get("inputs") or (),
+            outputs=args.get("outputs") or (),
+            metadata=args.get("metadata"),
+        ).to_dict(),
+        allowed_roles=("assistant", "ops", "admin", "node", "system"),
+        sensitivity="internal",
+    )
+    bus.register_handler(
+        "proc://uribus/sensor/publish",
+        lambda args, env: bus.publish_sensor(
+            str(args["uri"]),
+            status=str(args.get("status") or "ok"),
+            readings=args.get("readings"),
+            summary=str(args.get("summary") or ""),
+            actor=env.actor,
+            tenant=args.get("tenant") or env.tenant,
+            sensitivity=str(args.get("sensitivity") or "internal"),
+            inputs=args.get("inputs") or (),
+            outputs=args.get("outputs") or (),
+            metadata=args.get("metadata"),
+            evaluate_triggers=bool(args.get("evaluate_triggers", True)),
+        ),
+        allowed_roles=("assistant", "ops", "admin", "node", "system"),
+        sensitivity="internal",
+    )
+
+    def _list_proactive(args: dict[str, Any], env: Any) -> dict[str, Any]:
+        ctx = _caller_ctx(env.actor)
+        limit = max(1, min(int(args.get("limit", 100)), 500))
+        req_kind = args.get("kind")
+        kinds = (str(req_kind),) if req_kind in {"template", "trigger", "sensor"} else ("template", "trigger", "sensor")
+        items = {
+            k: bus.store.query(ctx, kind=k, limit=limit, order_asc=False)
+            for k in kinds
+        }
+        return {"schema": "uritime.uribus.proactive-list/v1", "items": items}
+
+    bus.register_handler(
+        "proc://uribus/proactive/list",
+        _list_proactive,
+        allowed_roles=("assistant", "ops", "admin", "node", "system"),
+        sensitivity="internal",
+    )

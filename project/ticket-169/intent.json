@@ -1,0 +1,32 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-169",
+  "summary": "Extend UriBus and URTLog taxonomy with TEMPLATE, TRIGGER, and SENSOR proactive records",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-169/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/__init__.py",
+    "src/urtlog/dsl.py",
+    "src/urtlog/mesh_comm.py",
+    "src/urtlog/server.py",
+    "src/urtlog/shell.py",
+    "src/urtlog/table_view.py",
+    "src/urtlog/uribus.py",
+    "src/urtlog/uribus_pilot.py",
+    "tests/test_proactive_uribus_kinds.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

@@ -662,6 +662,158 @@ class UriBus:
         return items
     def publish_telemetry(self, device_id: str, metric: str, value: Any, *, at_s: float | None = None) -> bool:
         return self.telemetry.ingest(device_id, metric, value, at_s=time.time() if at_s is None else at_s)
+
+    def _coerce_refs(self, items: Iterable[str | DataRef], *, planned: bool, sensitivity: str) -> tuple[DataRef, ...]:
+        refs: list[DataRef] = []
+        for item in items:
+            if isinstance(item, DataRef):
+                refs.append(item)
+            else:
+                refs.append(DataRef(urn=str(item).strip(), planned=planned, sensitivity=sensitivity))
+        return tuple(refs)
+
+    def _emit_proactive_record(self, rec: UrtEventRecord, eff_tenant: str, eff_place: str, *, payload_extra: dict[str, Any] | None = None) -> str:
+        with self._db_lock():
+            self.store.append(rec)
+        subj = urt_bus_subject(rec, eff_tenant, cloud_allowed=(rec.sensitivity not in {"restricted", "secret"} and eff_place != "local-only"))
+        if self.transport is not None:
+            msg: dict[str, Any] = {"subject": subj, "record": rec.to_dict()}
+            if payload_extra:
+                msg.update(payload_extra)
+            self.transport.publish(subj, self.signer.sign(msg) if self.signer is not None else msg)
+        return subj
+
+    def publish_template(
+        self, uri: str | OperationUri, *, steps: Iterable[dict[str, Any]] = (),
+        parameters: dict[str, Any] | None = None, summary: str = "", actor: str = "system",
+        tenant: str | None = None, sensitivity: str = "internal", placement_mode: str = "any",
+        status: str = "active", inputs: Iterable[str | DataRef] = (), outputs: Iterable[str | DataRef] = (),
+        metadata: dict[str, Any] | None = None, event_id: str | None = None,
+    ) -> UrtEventRecord:
+        """Persist and broadcast a timeless reusable workflow TEMPLATE onto UriBus."""
+        op_uri = uri if isinstance(uri, OperationUri) else OperationUri.parse(uri)
+        eff_tenant, tid = tenant or self.tenant, event_id or f"uribus-tpl-{uuid.uuid4().hex[:16]}"
+        step_list, param_map = [dict(s) for s in steps], dict(parameters or {})
+        meta = {**(metadata or {}), "tenant": eff_tenant, "steps": step_list, "parameters": param_map, "placement_mode": placement_mode}
+        rec = UrtEventRecord(
+            event_id=tid, kind="template", source="uribus",
+            urt=UrtTime(at_us=_now_us(), anchor="template"), uri=op_uri,
+            inputs=self._coerce_refs(inputs, planned=True, sensitivity=sensitivity),
+            outputs=self._coerce_refs(outputs, planned=True, sensitivity=sensitivity),
+            status=status, stage="defined", log_type="template", actor=actor, sensitivity=sensitivity,
+            owner_principal=actor, summary=summary or f"TEMPLATE {op_uri.raw}", metadata=meta,
+            custody=Custody(commissioned_by=actor, executed_by=f"uribus:{self.node_id}"),
+        )
+        self._emit_proactive_record(rec, eff_tenant, placement_mode)
+        return rec
+
+    def instantiate_template(
+        self, template_event_id: str, *, at_us: int | None = None, arguments: dict[str, Any] | None = None,
+        actor: str = "system", tenant: str | None = None, causation_id: str | None = None, step_seconds: int = 0,
+    ) -> UrtEventRecord:
+        """Materialize a timestamped PLAN (`kind='intent'`) from a stored TEMPLATE."""
+        with self._db_lock():
+            tpl = self.store.get_record(template_event_id)
+        if tpl is None or tpl.kind != "template":
+            raise UriBusNotFoundError("TEMPLATE_NOT_FOUND", f"template not found: {template_event_id}")
+        tpl_meta = tpl.metadata or {}
+        eff_tenant = tenant or str(tpl_meta.get("tenant") or self.tenant)
+        eff_place = str(tpl_meta.get("placement_mode") or "any")
+        cmd_id = uuid.uuid4().hex
+        plan_rec = UrtEventRecord(
+            event_id=f"uribus-plan-{cmd_id[:16]}", kind="intent", source="uribus",
+            urt=UrtTime(at_us=_now_us() if at_us is None else int(at_us), step_seconds=int(step_seconds)),
+            uri=tpl.uri, inputs=tpl.inputs, outputs=tpl.outputs, status="planned", stage="commissioned",
+            log_type="lifecycle", actor=actor, sensitivity=tpl.sensitivity, owner_principal=actor,
+            causation_id=causation_id or tpl.event_id, run_id=cmd_id, parent_run_id=cmd_id,
+            summary=f"PLAN {tpl.uri.raw} (from {tpl.event_id})",
+            metadata={"tenant": eff_tenant, "template_event_id": tpl.event_id, "arguments": dict(arguments or {}), "steps": list(tpl_meta.get("steps") or ()), "placement_mode": eff_place},
+            custody=Custody(commissioned_by=actor, executed_by=f"uribus:{self.node_id}"),
+        )
+        self._emit_proactive_record(plan_rec, eff_tenant, eff_place)
+        return plan_rec
+
+    def register_trigger(
+        self, uri: str | OperationUri, *, on_uri_pattern: str = "*", on_kind: str = "sensor",
+        on_statuses: Iterable[str] = ("alert", "critical"), target_template_id: str | None = None,
+        target_uri: str | None = None, summary: str = "", actor: str = "system", tenant: str | None = None,
+        sensitivity: str = "internal", placement_mode: str = "any", inputs: Iterable[str | DataRef] = (),
+        outputs: Iterable[str | DataRef] = (), metadata: dict[str, Any] | None = None, event_id: str | None = None,
+    ) -> UrtEventRecord:
+        """Register and arm a reactive TRIGGER rule on UriBus for proactive sensor matching."""
+        op_uri = uri if isinstance(uri, OperationUri) else OperationUri.parse(uri)
+        eff_tenant, trig_id = tenant or self.tenant, event_id or f"uribus-trg-{uuid.uuid4().hex[:16]}"
+        rule = {"on_uri_pattern": str(on_uri_pattern), "on_kind": str(on_kind).lower(), "on_statuses": [str(s).lower() for s in on_statuses], "target_template_id": target_template_id, "target_uri": target_uri}
+        meta = {**(metadata or {}), "tenant": eff_tenant, "trigger_rule": rule, "placement_mode": placement_mode}
+        rec = UrtEventRecord(
+            event_id=trig_id, kind="trigger", source="uribus",
+            urt=UrtTime(at_us=_now_us(), anchor="reactive"), uri=op_uri,
+            inputs=self._coerce_refs(inputs, planned=False, sensitivity=sensitivity),
+            outputs=self._coerce_refs(outputs, planned=False, sensitivity=sensitivity),
+            status="armed", stage="armed", log_type="trigger", actor=actor, sensitivity=sensitivity,
+            owner_principal=actor, summary=summary or f"TRIGGER {op_uri.raw}", metadata=meta,
+            custody=Custody(commissioned_by=actor, executed_by=f"uribus:{self.node_id}"),
+        )
+        self._emit_proactive_record(rec, eff_tenant, placement_mode)
+        return rec
+
+    def publish_sensor(
+        self, uri: str | OperationUri, *, status: str = "ok", readings: dict[str, Any] | None = None,
+        summary: str = "", actor: str = "system", tenant: str | None = None, sensitivity: str = "internal",
+        placement_mode: str = "any", inputs: Iterable[str | DataRef] = (), outputs: Iterable[str | DataRef] = (),
+        metadata: dict[str, Any] | None = None, evaluate_triggers: bool = True, event_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Publish a SENSOR reading onto UriBus, firing matching armed triggers and materializing PLANS."""
+        op_uri = uri if isinstance(uri, OperationUri) else OperationUri.parse(uri)
+        eff_tenant, sensor_id = tenant or self.tenant, event_id or f"uribus-sns-{uuid.uuid4().hex[:16]}"
+        eff_status = str(status).strip().lower()
+        reading_map = dict(readings or {})
+        meta = {**(metadata or {}), "tenant": eff_tenant, "readings": reading_map, "placement_mode": placement_mode}
+        sensor_rec = UrtEventRecord(
+            event_id=sensor_id, kind="sensor", source="uribus",
+            urt=UrtTime(at_us=_now_us(), anchor="sensor"), uri=op_uri,
+            inputs=self._coerce_refs(inputs, planned=False, sensitivity=sensitivity),
+            outputs=self._coerce_refs(outputs, planned=False, sensitivity=sensitivity),
+            status=eff_status, stage="observed", log_type="sensor", actor=actor, sensitivity=sensitivity,
+            owner_principal=actor, summary=summary or f"SENSOR {op_uri.raw} -> {eff_status}", metadata=meta,
+            custody=Custody(commissioned_by=actor, executed_by=f"uribus:{self.node_id}"),
+        )
+        subj = self._emit_proactive_record(sensor_rec, eff_tenant, placement_mode)
+        fired_triggers, materialized_plans = [], []
+        if evaluate_triggers:
+            with self._db_lock():
+                rows = self.store.conn.execute("SELECT record_json FROM events WHERE kind = 'trigger' AND status = 'armed' ORDER BY at_us ASC, seq ASC").fetchall()
+            for row in rows:
+                trig = UrtEventRecord.from_dict(json.loads(row["record_json"]))
+                tmeta = trig.metadata or {}
+                if str(tmeta.get("tenant") or self.tenant) != eff_tenant:
+                    continue
+                rule = tmeta.get("trigger_rule") or {}
+                statuses = [str(s).lower() for s in (rule.get("on_statuses") or ())]
+                if rule.get("on_kind", "sensor") != "sensor" or not uri_matches(op_uri.raw, (str(rule.get("on_uri_pattern") or "*"),)):
+                    continue
+                if statuses and eff_status not in statuses:
+                    continue
+                fired_rec = UrtEventRecord(
+                    event_id=f"uribus-trgf-{uuid.uuid4().hex[:14]}", kind="trigger", source="uribus",
+                    urt=UrtTime(at_us=max(_now_us(), sensor_rec.urt.at_us + 1), anchor="reactive"), uri=trig.uri,
+                    inputs=(DataRef(urn=f"urn:uribus:{eff_tenant}:sensor:{sensor_rec.event_id}", role="sensor", sensitivity=sensor_rec.sensitivity),),
+                    status="fired", stage="fired", log_type="trigger", actor=f"uribus:{self.node_id}",
+                    sensitivity=trig.sensitivity, owner_principal=trig.owner_principal, causation_id=sensor_rec.event_id,
+                    summary=f"TRIGGER FIRED {trig.uri.raw} by {op_uri.raw}",
+                    metadata={"tenant": eff_tenant, "armed_trigger_id": trig.event_id, "sensor_event_id": sensor_rec.event_id, "sensor_status": eff_status, "readings": reading_map},
+                    custody=Custody(commissioned_by=trig.owner_principal or trig.actor, executed_by=f"uribus:{self.node_id}"),
+                )
+                self._emit_proactive_record(fired_rec, eff_tenant, str(tmeta.get("placement_mode") or "any"))
+                fired_triggers.append(fired_rec.event_id)
+                if tpl_id := rule.get("target_template_id"):
+                    plan_rec = self.instantiate_template(
+                        str(tpl_id), actor=f"trigger:{trig.event_id}", tenant=eff_tenant, causation_id=fired_rec.event_id,
+                        arguments={"sensor_event_id": sensor_rec.event_id, "sensor_uri": op_uri.raw, "sensor_status": eff_status, "readings": reading_map},
+                    )
+                    materialized_plans.append(plan_rec.event_id)
+        return {"schema": "uritime.uribus.sensor-publish/v1", "sensor": sensor_rec.to_dict(), "subject": subj, "fired_triggers": fired_triggers, "materialized_plans": materialized_plans}
+
     def status(self) -> dict[str, Any]:
         with self._lock: patterns = sorted(h["pattern"] for h in self._handlers)
         return {"schema": "uritime.uribus.status/v1", "node": self.node_id, "site": self.site, "tenant": self.tenant, "handlers": patterns, "lanes": self.lanes.stats(), "transport": type(self.transport).__name__ if self.transport else "local-store"}

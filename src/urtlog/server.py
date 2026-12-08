@@ -1153,7 +1153,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["log", "intent"]},
+                "kind": {"type": "string", "enum": ["log", "intent", "template", "trigger", "sensor"]},
                 "source": {"type": "string"},
                 "repository": {"type": "string"},
                 "op_prefix": {"type": "string"},
@@ -1177,7 +1177,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "limit": {"type": "integer"},
                 "width": {"type": "integer"},
                 "ascii": {"type": "boolean"},
-                "kind": {"type": "string", "enum": ["log", "intent"]},
+                "kind": {"type": "string", "enum": ["log", "intent", "template", "trigger", "sensor"]},
                 "source": {"type": "string"},
                 "repository": {"type": "string"},
                 "op_prefix": {"type": "string"},

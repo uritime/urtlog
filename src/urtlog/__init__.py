@@ -59,6 +59,8 @@ from .delegation_runtime import (
     validate_mcp_registry_document,
 )
 from .dsl import (
+    DSL_KIND_PREFIXES,
+    VALID_KINDS,
     Custody,
     DataRef,
     OperationUri,
@@ -225,6 +227,8 @@ __all__ = [
     "normalize_ni_sha256",
     "parse_dsl_line",
     "poa_bus_subject",
+    "DSL_KIND_PREFIXES",
+    "VALID_KINDS",
     "prefix_upper_bound",
     "recommend_next_action",
     "record_operation_evaluation",

@@ -143,6 +143,15 @@ def poa_bus_subject(uri: OperationUri | str, tenant: str = "default") -> str:
     return f"poa.{_tok(tenant)}." + ".".join(segs)
 
 
+_KIND_TO_BUS_MODE = {
+    "intent": "plan",
+    "log": "log",
+    "template": "template",
+    "trigger": "trigger",
+    "sensor": "sensor",
+}
+
+
 def urt_bus_subject(
     record_or_uri: UrtEventRecord | OperationUri | str,
     tenant: str = "default",
@@ -157,7 +166,7 @@ def urt_bus_subject(
         op = record_or_uri.uri
         is_restricted = record_or_uri.sensitivity in {"restricted", "secret"}
         if resolved_mode is None:
-            resolved_mode = "plan" if record_or_uri.kind == "intent" else "log"
+            resolved_mode = _KIND_TO_BUS_MODE.get(record_or_uri.kind, "log")
     elif isinstance(record_or_uri, OperationUri):
         op = record_or_uri
     else:
@@ -221,8 +230,19 @@ def classify_mesh_subject(
     if head == "urtl":
         return "urt_local", (LanePriority.P0_ALARM if is_alarm else LanePriority.P2_FACT)
     if head == "urt":
-        lane = "urt_plan" if len(parts) >= 3 and parts[2] == "plan" else "urt_log"
-        return lane, (LanePriority.P0_ALARM if is_alarm else LanePriority.P2_FACT)
+        mode = parts[2] if len(parts) >= 3 else "log"
+        rec_status = str(rec.get("status") or "").lower()
+        if mode == "plan":
+            return "urt_plan", (LanePriority.P0_ALARM if is_alarm else LanePriority.P2_FACT)
+        if mode == "template":
+            return "urt_template", (LanePriority.P0_ALARM if is_alarm else LanePriority.P3_CONTROL)
+        if mode == "trigger":
+            return "urt_trigger", (LanePriority.P0_ALARM if is_alarm else LanePriority.P1_COMMAND)
+        if mode == "sensor":
+            return "urt_sensor", (
+                LanePriority.P0_ALARM if (is_alarm or rec_status in {"alert", "critical"}) else LanePriority.P5_TELEMETRY
+            )
+        return "urt_log", (LanePriority.P0_ALARM if is_alarm else LanePriority.P2_FACT)
     raise ValueError(f"unknown mesh subject lane: {subject!r}")
 
 

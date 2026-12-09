@@ -185,19 +185,21 @@ def test_conformance_checks_all_eighteen_profile_routes_on_a_bare_bus(tmp_path: 
 
 
 def test_conformance_reports_shadowed_route_instead_of_registration_order(tmp_path: Path) -> None:
-    """Two patterns for one canonical route must surface as ambiguity, not silently resolve FIFO."""
+    """Two patterns reaching one canonical route must surface as ambiguity, not resolve FIFO silently."""
     with closing(UrtLogStore(tmp_path / "store")) as store, closing(UriBus(store, register_builtins=False)) as bus:
-        bus.register_handler("proc://uribus/system/ping", lambda _a, _e: {"node": "first"}, allowed_roles=("ops",))
-        bus.register_handler("proc://uribus/system/ping", lambda _a, _e: {"node": "second"}, allowed_roles=("ops",))
+        # Distinct patterns only: ticket-173 refuses an identical re-registration outright,
+        # so cross-pattern ambiguity is what remains observable at the route level.
+        bus.register_handler("proc://uribus/system/*", lambda _a, _e: {"node": "wildcard"}, allowed_roles=("ops",))
+        bus.register_handler("proc://uribus/system/ping", lambda _a, _e: {"node": "exact"}, allowed_roles=("ops",))
 
         report = evaluate_uribus_autonomy_conformance(bus)
         served = bus.call("proc://uribus/system/ping", {}, actor="probe", roles=("ops",))
 
     assert report["shadowed_routes"] == {
-        "proc://uribus/system/ping": ["proc://uribus/system/ping", "proc://uribus/system/ping"]
+        "proc://uribus/system/ping": ["proc://uribus/system/*", "proc://uribus/system/ping"]
     }
     assert report["compliant"] is False
-    assert served["result"] == {"node": "first"}
+    assert served["result"] == {"node": "wildcard"}
 
 
 def test_domain_discover_routes_return_scoped_registry_entries_and_reject_cross_domain(tmp_path: Path) -> None:

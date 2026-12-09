@@ -448,7 +448,7 @@ def test_compute_plan_to_log_metrics_uses_targeted_settlements_without_full_scan
 
     with closing(UrtLogStore(tmp_path / "store")) as store:
         vault = UrnVault(tmp_path / "vault")
-        bus = UriBus(store, vault=vault)
+        bus = UriBus(store, vault=vault, register_builtins=False)
         register_uribus_pilot_handlers(bus)
         bus.register_handler(
             "proc://uribus/demo/echo",
@@ -844,3 +844,30 @@ def test_pilot_metrics_skip_urn_lookup_when_policy_cannot_drop_and_preserve_when
         metrics = compute_plan_to_log_metrics(store, viewer, source="uribus", window_seconds=3600)
         assert lookup_calls > 0
         assert metrics["plans_total"] == 0
+
+
+def test_register_handler_refuses_an_exact_duplicate_pattern(tmp_path: Path) -> None:
+    """A second handler under the same pattern could never run; refuse it explicitly."""
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UriBus(store, register_builtins=False)) as bus:
+        bus.register_handler("proc://uribus/demo/echo", lambda _a, _e: {"node": "first"}, allowed_roles=("ops",))
+
+        with pytest.raises(UriBusConflictError) as refusal:
+            bus.register_handler("proc://uribus/demo/echo", lambda _a, _e: {"node": "second"}, allowed_roles=("ops",))
+
+        served = bus.call("proc://uribus/demo/echo", {}, actor="probe", roles=("ops",))
+
+    assert refusal.value.code == "HANDLER_EXISTS"
+    assert refusal.value.status_http == 409
+    assert served["result"] == {"node": "first"}
+
+
+def test_register_handler_allows_distinct_overlapping_patterns(tmp_path: Path) -> None:
+    """The guard is exact-pattern only; overlap stays legal and keeps first-match dispatch."""
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UriBus(store, register_builtins=False)) as bus:
+        bus.register_handler("proc://uribus/demo/*", lambda _a, _e: {"node": "wildcard"}, allowed_roles=("ops",))
+        bus.register_handler("proc://uribus/demo/echo", lambda _a, _e: {"node": "exact"}, allowed_roles=("ops",))
+
+        served = bus.call("proc://uribus/demo/echo", {}, actor="probe", roles=("ops",))
+
+    assert served["result"] == {"node": "wildcard"}
+

@@ -317,7 +317,19 @@ class UriBus:
         for fn in self._unsubs: fn()
         self._unsubs.clear()
     def register_handler(self, uri_pattern: str, fn: Callable[[dict[str, Any], CommandEnvelope], Any], *, allowed_roles: Iterable[str] | None = None, sensitivity: str = "internal", placement_mode: str = "any", store_result_in_vault: bool = False, reconcile_fn: Callable[[dict[str, Any], CommandEnvelope], tuple[bool, Any]] | None = None, concurrent_io: bool = False, ephemeral_if: Callable[[Any], bool] | None = None) -> None:
-        with self._lock: self._handlers.append({"pattern": uri_pattern, "fn": fn, "roles": None if allowed_roles is None else frozenset(allowed_roles), "sensitivity": sensitivity, "placement_mode": placement_mode, "store_result_in_vault": bool(store_result_in_vault), "reconcile_fn": reconcile_fn, "concurrent_io": bool(concurrent_io), "ephemeral_if": ephemeral_if})
+        """Register a handler pattern on this node; an exact duplicate pattern is refused.
+
+        `_match_handler` resolves a call to the first matching pattern, so a second
+        registration under an identical pattern is unreachable dead code: it cannot take
+        effect and it hides which implementation actually serves the route. Refusing it
+        keeps handler ownership explicit (profile `forbidHandlerShadowing`). Distinct but
+        overlapping patterns stay allowed, because their ambiguity is observable per route
+        in `evaluate_uribus_autonomy_conformance` (`shadowed_routes`) rather than inferred.
+        """
+        with self._lock:
+            if any(handler["pattern"] == uri_pattern for handler in self._handlers):
+                raise UriBusConflictError("HANDLER_EXISTS", f"handler pattern {uri_pattern} is already registered on {self.node_id}")
+            self._handlers.append({"pattern": uri_pattern, "fn": fn, "roles": None if allowed_roles is None else frozenset(allowed_roles), "sensitivity": sensitivity, "placement_mode": placement_mode, "store_result_in_vault": bool(store_result_in_vault), "reconcile_fn": reconcile_fn, "concurrent_io": bool(concurrent_io), "ephemeral_if": ephemeral_if})
 
     def mark_concurrent_io(self, *uri_patterns: str, concurrent_io: bool = True) -> int:
         targets = frozenset(uri_patterns)

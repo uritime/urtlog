@@ -1,0 +1,26 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-178",
+  "summary": "Forbid wildcard roles in handler and service allowlists",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-178/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/service_permissions.py",
+    "src/urtlog/uribus.py",
+    "tests/test_role_allowlist_no_wildcard.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

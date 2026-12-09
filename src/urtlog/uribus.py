@@ -325,11 +325,19 @@ class UriBus:
         keeps handler ownership explicit (profile `forbidHandlerShadowing`). Distinct but
         overlapping patterns stay allowed, because their ambiguity is observable per route
         in `evaluate_uribus_autonomy_conformance` (`shadowed_routes`) rather than inferred.
+
+        A wildcard role is refused for the same reason the profile states
+        `forbidWildcardRoles`: `_authorize_local` treats `"*"` in an allowlist as "every
+        role passes", which is an allowlist nobody wrote. `allowed_roles=None` keeps its
+        existing meaning (no role restriction) and is a separate, recorded gap.
         """
+        roles = None if allowed_roles is None else frozenset(allowed_roles)
         with self._lock:
+            if roles is not None and "*" in roles:
+                raise UriBusError("WILDCARD_ROLE_FORBIDDEN", f"handler pattern {uri_pattern} declares the wildcard role '*'")
             if any(handler["pattern"] == uri_pattern for handler in self._handlers):
                 raise UriBusConflictError("HANDLER_EXISTS", f"handler pattern {uri_pattern} is already registered on {self.node_id}")
-            self._handlers.append({"pattern": uri_pattern, "fn": fn, "roles": None if allowed_roles is None else frozenset(allowed_roles), "sensitivity": sensitivity, "placement_mode": placement_mode, "store_result_in_vault": bool(store_result_in_vault), "reconcile_fn": reconcile_fn, "concurrent_io": bool(concurrent_io), "ephemeral_if": ephemeral_if})
+            self._handlers.append({"pattern": uri_pattern, "fn": fn, "roles": roles, "sensitivity": sensitivity, "placement_mode": placement_mode, "store_result_in_vault": bool(store_result_in_vault), "reconcile_fn": reconcile_fn, "concurrent_io": bool(concurrent_io), "ephemeral_if": ephemeral_if})
 
     def mark_concurrent_io(self, *uri_patterns: str, concurrent_io: bool = True) -> int:
         targets = frozenset(uri_patterns)

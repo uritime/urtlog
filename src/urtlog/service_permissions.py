@@ -164,6 +164,10 @@ class CapabilityGrant:
             raise ValueError(f"invalid placement_mode: {self.placement_mode}")
         if self.approval not in VALID_APPROVAL_MODES:
             raise ValueError(f"invalid approval mode: {self.approval}")
+        if "*" in self.allowed_roles:
+            # `permits_caller` used to treat "*" as "every caller passes", so a grant
+            # nobody widened could authorize anyone (profile `forbidWildcardRoles`).
+            raise ValueError("CapabilityGrant forbids the wildcard role '*' in allowed_roles")
 
     @property
     def effective_placement_mode(self) -> str:
@@ -181,7 +185,7 @@ class CapabilityGrant:
         return fnmatch.fnmatchcase(uri, self.uri_pattern)
 
     def permits_caller(self, ctx: AccessContext, *, owner_principal: str | None = None) -> bool:
-        if (owner_principal and ctx.principal == owner_principal) or "*" in self.allowed_roles:
+        if owner_principal and ctx.principal == owner_principal:
             return True
         return bool(
             ctx.principal in self.allowed_principals

@@ -277,6 +277,34 @@ class SecurityPolicy:
         )
         return ok, action
 
+    def can_view_url(
+        self,
+        url: str,
+        sensitivity: str,
+        ctx: AccessContext,
+        *,
+        owner_principal: str | None = None,
+        url_path: str | None = None,
+        log_type: str | None = None,
+    ) -> tuple[bool, str]:
+        """Return visibility for a URL service entry.
+
+        A URL entry publishes where a service lives, so it is subject to the same deny
+        rules, owner bypass and clearance floor as URI and URN targets. Without this a
+        `secret` endpoint was returned to any caller whose clearance only reached
+        `internal`, because the registry ACL covered `uri` and `urn` kinds only.
+        """
+        ok, action, _ = self._evaluate(
+            target="url",
+            raw_value=url,
+            normalized_path=url_path or url,
+            sensitivity=sensitivity,
+            ctx=ctx,
+            owner_principal=owner_principal,
+            log_type=log_type,
+        )
+        return ok, action
+
     def audit_operation_access(
         self,
         uri: str,

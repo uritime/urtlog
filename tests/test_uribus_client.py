@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from types import SimpleNamespace
@@ -65,8 +66,13 @@ def test_build_record_5_modes_roundtrip_and_secret_redaction(kind):
     assert parsed.uri.raw == "proc://svc/step/run"
 
 
-@pytest.mark.asyncio
-async def test_operation_sync_and_async_plus_sensor_debounce(tmp_path, monkeypatch):
+def test_operation_sync_and_async_plus_sensor_debounce(tmp_path, monkeypatch):
+    """Drive the async operation with asyncio.run so the suite needs no pytest-asyncio plugin.
+
+    The deployed verification command runs pytest with `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`
+    and `-o addopts=`, and the project declares no test plugin, so an `async def` test
+    failed there with "async def functions are not natively supported".
+    """
     monkeypatch.setenv("AUTH_URIBUS_ENABLED", "1")
     monkeypatch.setenv("AUTH_URIBUS_JSONL_DIR", str(tmp_path))
     monkeypatch.delenv("URTLOG_STATE_DIR", raising=False)
@@ -76,9 +82,12 @@ async def test_operation_sync_and_async_plus_sensor_debounce(tmp_path, monkeypat
     with client.operation("proc://maskauth/token/issue", inputs=["urn:maskauth:client:c1"]) as op:
         op.add_output("urn:maskauth:grant:g1")
 
-    with pytest.raises(RuntimeError, match="boom"):
-        async with client.aoperation("proc://maskauth/token/revoke", emit_trigger_on_error=True):
-            raise RuntimeError("boom")
+    async def _revoke() -> None:
+        with pytest.raises(RuntimeError, match="boom"):
+            async with client.aoperation("proc://maskauth/token/revoke", emit_trigger_on_error=True):
+                raise RuntimeError("boom")
+
+    asyncio.run(_revoke())
 
     assert client.sensor("sensor://stacknet/pi1", min_interval_s=60.0) is not None
     assert client.sensor("sensor://stacknet/pi1", min_interval_s=60.0) is None
@@ -104,30 +113,33 @@ async def test_operation_sync_and_async_plus_sensor_debounce(tmp_path, monkeypat
     client.close()
 
 
-@pytest.mark.asyncio
-async def test_asgi_middleware_skips_health_and_normalizes_mutating_paths(tmp_path, monkeypatch):
+def test_asgi_middleware_skips_health_and_normalizes_mutating_paths(tmp_path, monkeypatch):
+    """Run the ASGI exchange under asyncio.run; pytest-asyncio is not a project dependency."""
     monkeypatch.setenv("FLEET_URIBUS_ENABLED", "1")
     monkeypatch.setenv("FLEET_URIBUS_JSONL_DIR", str(tmp_path))
     client = UriBusClient.from_env("fleet", "maskservice/fleet", env_prefix="FLEET")
 
-    async def _dummy_app(scope, receive, send):
-        code = 201 if scope["path"].endswith("12345") else 400
-        await send({"type": "http.response.start", "status": code, "headers": []})
-        await send({"type": "http.response.body", "body": b"{}"})
+    async def _exercise() -> None:
+        async def _dummy_app(scope, receive, send):
+            code = 201 if scope["path"].endswith("12345") else 400
+            await send({"type": "http.response.start", "status": code, "headers": []})
+            await send({"type": "http.response.body", "body": b"{}"})
 
-    wrapped = client.install_asgi(_dummy_app, mutating_only=True)
-    assert isinstance(wrapped, UriBusAsgiMiddleware)
+        wrapped = client.install_asgi(_dummy_app, mutating_only=True)
+        assert isinstance(wrapped, UriBusAsgiMiddleware)
 
-    async def _recv():
-        return {"type": "http.request", "body": b""}
+        async def _recv():
+            return {"type": "http.request", "body": b""}
 
-    async def _send(_msg):
-        return None
+        async def _send(_msg):
+            return None
 
-    await wrapped({"type": "http", "method": "GET", "path": "/health", "headers": []}, _recv, _send)
-    await wrapped({"type": "http", "method": "GET", "path": "/api/v1/nodes", "headers": []}, _recv, _send)
-    await wrapped({"type": "http", "method": "POST", "path": "/api/v1/orders/12345", "headers": [(b"x-connect-role", b"administrator")]}, _recv, _send)
-    await wrapped({"type": "http", "method": "DELETE", "path": "/api/v1/orders/bad", "headers": []}, _recv, _send)
+        await wrapped({"type": "http", "method": "GET", "path": "/health", "headers": []}, _recv, _send)
+        await wrapped({"type": "http", "method": "GET", "path": "/api/v1/nodes", "headers": []}, _recv, _send)
+        await wrapped({"type": "http", "method": "POST", "path": "/api/v1/orders/12345", "headers": [(b"x-connect-role", b"administrator")]}, _recv, _send)
+        await wrapped({"type": "http", "method": "DELETE", "path": "/api/v1/orders/bad", "headers": []}, _recv, _send)
+
+    asyncio.run(_exercise())
 
     rows = [json.loads(line) for line in (tmp_path / "fleet-uribus.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [(r["kind"], r["status"], r["uri"]["raw"]) for r in rows] == [

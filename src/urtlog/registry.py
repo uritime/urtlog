@@ -640,7 +640,7 @@ class UnifiedRegistry:
                 ).lower()
                 if q_lower not in blob:
                     continue
-            # Fail-closed ACL filtering on URI/URN entries
+            # Fail-closed ACL filtering on URI, URL and URN entries
             if item["kind"] == "uri":
                 ok, _ = self.policy.can_view_uri(item["address"], item["sensitivity"], ctx, op_path=item["path_key"])
                 if not ok:
@@ -649,6 +649,13 @@ class UnifiedRegistry:
                 ok, _ = self.policy.can_view_urn(item["address"], item["sensitivity"], ctx, res_path=item["path_key"])
                 if not ok:
                     continue
+            elif item["kind"] == "url":
+                ok, _ = self.policy.can_view_url(item["address"], item["sensitivity"], ctx, url_path=item["path_key"])
+                if not ok:
+                    continue
+            else:
+                # An unknown kind is not evidence of visibility.
+                continue
             out.append(item)
             if len(out) >= limit:
                 break

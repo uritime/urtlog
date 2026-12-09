@@ -27,19 +27,31 @@ REQUIRED_ROUTE_FAMILIES: tuple[str, ...] = (
     "code",
 )
 
+# Mirror of `routeFamilies.canonicalCoreRoutes` in
+# wellmanifest/logs/contracts/uribus-autonomy.profile.v1.json (18 routes, profile order).
+# The profile stays the SSOT; this runtime keeps a literal mirror because it must not import
+# a sibling repository at runtime. Keep the mirror complete: an earlier 12-route subset let
+# `compliant: true` survive the loss of registry/search, registry/poa,
+# delegation/approval/{register,revoke}, eval/scorecard and sandbox/last-check.
 REQUIRED_CORE_ROUTES: tuple[str, ...] = (
     "proc://uribus/system/ping",
     "proc://uribus/permissions/check",
     "proc://uribus/delegation/compile",
     "proc://uribus/delegation/authorize",
+    "proc://uribus/delegation/approval/register",
+    "proc://uribus/delegation/approval/revoke",
+    "proc://uribus/registry/search",
+    "proc://uribus/registry/poa",
     "proc://uribus/task/plan",
     "proc://uribus/task/execute",
     "proc://uribus/task/status",
     "proc://uribus/decision/d1",
     "proc://uribus/eval/record",
     "proc://uribus/eval/circuit-breaker",
+    "proc://uribus/eval/scorecard",
     "proc://uribus/telemetry/reuse-summary",
     "proc://uribus/metrics/plan-to-log",
+    "proc://uribus/sandbox/last-check",
 )
 
 FORBIDDEN_BUS_ROUTES: tuple[str, ...] = ("proc://uribus/brief/get",)
@@ -173,7 +185,20 @@ def verify_proc_device_receipt(
 
 
 def evaluate_uribus_autonomy_conformance(bus: Any) -> dict[str, Any]:
-    """Evaluate live UriBus handlers against wellmanifest.logs/uribus-autonomy-profile/v1."""
+    """Evaluate live UriBus handlers against wellmanifest.logs/uribus-autonomy-profile/v1.
+
+    Every profile route is checked, not the subset owned by one registration module:
+    ``REQUIRED_CORE_ROUTES`` mirrors all 18 ``canonicalCoreRoutes`` and the report states
+    how many were checked. Presence is exact-registration based, so a route served only by a
+    broad pattern is reported missing rather than credited.
+
+    Handler shadowing is evaluated with the dispatcher's own predicate
+    (``_match_handler`` returns the first matching pattern and ``status()`` keeps repeated
+    patterns), so a canonical route reachable through more than one registered pattern is
+    reported as ambiguous instead of resolving silently by registration order.
+    """
+    from .uribus import uri_matches  # sibling module, imported lazily to keep module import order free
+
     handlers = sorted(str(h) for h in bus.status().get("handlers", ()))
     families = {
         h.removeprefix("proc://uribus/").split("/", 1)[0]
@@ -181,18 +206,22 @@ def evaluate_uribus_autonomy_conformance(bus: Any) -> dict[str, Any]:
         if h.startswith("proc://uribus/")
     }
     handler_set = set(handlers)
+    matching = {route: [p for p in handlers if uri_matches(route, (p,))] for route in REQUIRED_CORE_ROUTES}
     missing_families = [f for f in REQUIRED_ROUTE_FAMILIES if f not in families]
     missing_core_routes = [r for r in REQUIRED_CORE_ROUTES if r not in handler_set]
     forbidden_present = [r for r in FORBIDDEN_BUS_ROUTES if r in handler_set]
+    shadowed_routes = {route: patterns for route, patterns in matching.items() if len(patterns) > 1}
     return {
         "schema": "uritime.uribus.autonomy-conformance/v1",
         "profile": URIBUS_AUTONOMY_PROFILE_ID,
-        "compliant": not (missing_families or missing_core_routes or forbidden_present),
+        "compliant": not (missing_families or missing_core_routes or forbidden_present or shadowed_routes),
         "handler_count": len(handlers),
+        "routes_checked": len(REQUIRED_CORE_ROUTES),
         "families_present": sorted(families),
         "missing_families": missing_families,
         "missing_core_routes": missing_core_routes,
         "forbidden_routes_present": forbidden_present,
+        "shadowed_routes": shadowed_routes,
     }
 
 

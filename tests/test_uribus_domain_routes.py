@@ -18,6 +18,7 @@ from urtlog import (
     UrtLogStore,
     UrtServiceFacade,
     UrnVault,
+    UriBus,
     UriBusAuthError,
     UriBusNotFoundError,
     sync_tellmesh_services_and_devices,
@@ -35,6 +36,7 @@ from urtlog.uribus_domain_routes import (
     REQUIRED_CORE_ROUTES,
     REQUIRED_ROUTE_FAMILIES,
     URIBUS_AUTONOMY_PROFILE_ID,
+    evaluate_uribus_autonomy_conformance,
 )
 
 
@@ -163,10 +165,39 @@ def test_uribus_autonomy_profile_conformance_all_12_families_and_25_handlers(
         assert report["missing_families"] == []
         assert report["missing_core_routes"] == []
         assert report["forbidden_routes_present"] == []
+        assert report["routes_checked"] == 18
+        assert report["shadowed_routes"] == {}
 
         with pytest.raises(UriBusNotFoundError) as refusal:
             facade.uribus_call(ctx, {"uri": "proc://uribus/brief/get"})
         assert refusal.value.code == "NO_HANDLER"
+
+
+def test_conformance_checks_all_eighteen_profile_routes_on_a_bare_bus(tmp_path: Path) -> None:
+    """A bus without the facade bridges must fail all 18 checks, not a 12-route subset."""
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UriBus(store, register_builtins=False)) as bus:
+        report = evaluate_uribus_autonomy_conformance(bus)
+
+    assert report["compliant"] is False
+    assert report["routes_checked"] == 18
+    assert report["handler_count"] == 0
+    assert report["missing_core_routes"] == list(REQUIRED_CORE_ROUTES)
+
+
+def test_conformance_reports_shadowed_route_instead_of_registration_order(tmp_path: Path) -> None:
+    """Two patterns for one canonical route must surface as ambiguity, not silently resolve FIFO."""
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UriBus(store, register_builtins=False)) as bus:
+        bus.register_handler("proc://uribus/system/ping", lambda _a, _e: {"node": "first"}, allowed_roles=("ops",))
+        bus.register_handler("proc://uribus/system/ping", lambda _a, _e: {"node": "second"}, allowed_roles=("ops",))
+
+        report = evaluate_uribus_autonomy_conformance(bus)
+        served = bus.call("proc://uribus/system/ping", {}, actor="probe", roles=("ops",))
+
+    assert report["shadowed_routes"] == {
+        "proc://uribus/system/ping": ["proc://uribus/system/ping", "proc://uribus/system/ping"]
+    }
+    assert report["compliant"] is False
+    assert served["result"] == {"node": "first"}
 
 
 def test_domain_discover_routes_return_scoped_registry_entries_and_reject_cross_domain(tmp_path: Path) -> None:

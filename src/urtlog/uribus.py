@@ -426,7 +426,11 @@ class UriBus:
             actor=f"uribus:{self.node_id}",
             sensitivity=eff_sens,
             owner_principal=actor,
-            causation_id=causation_id,
+            # A refusal settles nothing. Settlements are keyed by `causation_id`, so copying
+            # the caller's value here marked another, possibly still-pending plan as failed
+            # and made `recover_unsettled_plans` skip it forever. Lineage is preserved in
+            # metadata instead, outside the settlement key space.
+            causation_id=None,
             run_id=command_id,
             parent_run_id=parent_run_id or command_id,
             summary=f"REFUSED {op_uri.raw} -> {exc.code}",
@@ -435,6 +439,7 @@ class UriBus:
                 "roles": list(roles),
                 "input_digest": input_digest,
                 "placement_mode": eff_place,
+                "requested_causation_id": causation_id,
                 "error": {**exc.as_dict(), "status_http": exc.status_http},
             },
             custody=Custody(commissioned_by=actor, executed_by=f"uribus:{self.node_id}"),

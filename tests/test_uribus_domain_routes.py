@@ -120,13 +120,27 @@ def _seeded_domain_facade(tmp_path: Path, store: UrtLogStore, reg: UnifiedRegist
     return UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg, permission_engine=engine), bindings
 
 
-def test_uribus_autonomy_profile_conformance_all_12_families_and_25_handlers(tmp_path: Path) -> None:
+_PROACTIVE_PILOT_HANDLERS: tuple[str, ...] = (
+    "proc://uribus/template/publish",
+    "proc://uribus/template/instantiate",
+    "proc://uribus/trigger/register",
+    "proc://uribus/sensor/publish",
+    "proc://uribus/proactive/list",
+)
+
+
+def test_uribus_autonomy_profile_conformance_all_12_families_and_25_handlers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LOCKERLESS_TOKEN", raising=False)
     with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
         facade, _ = _seeded_domain_facade(tmp_path, store, reg)
         ctx = _ctx()
         handlers = set(facade.uribus_status(ctx)["handlers"])
         assert set(DOMAIN_URIBUS_HANDLERS) <= handlers
         assert set(REQUIRED_CORE_ROUTES) <= handlers
+        assert set(_PROACTIVE_PILOT_HANDLERS) <= handlers
         assert not (set(FORBIDDEN_BUS_ROUTES) & handlers)
 
         conf = facade.uribus_call(ctx, {"uri": "proc://uribus/profile/conformance", "arguments": {}})
@@ -143,6 +157,7 @@ def test_uribus_autonomy_profile_conformance_all_12_families_and_25_handlers(tmp
             + len(AUTONOMY_STATUS_HANDLERS)
             + len(AUTONOMY_DIAGNOSTICS_HANDLERS)
             + len(FLEET_OBSERVABILITY_HANDLERS)
+            + len(_PROACTIVE_PILOT_HANDLERS)
         )
         assert set(REQUIRED_ROUTE_FAMILIES) <= set(report["families_present"])
         assert report["missing_families"] == []

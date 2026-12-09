@@ -159,6 +159,7 @@ from .uribus import (
     subject_matches,
     uri_matches,
 )
+from .uribus_bridge import DynamicUriBusAsgiMiddleware, UriBusBridge
 from .uribus_client import (
     UriBusAsgiMiddleware,
     UriBusClient,
@@ -315,7 +316,9 @@ __all__ = [
     "sign_approval_receipt",
     "verify_receipt_signature",
     "verify_subactor_apply_grant",
+    "DynamicUriBusAsgiMiddleware",
     "UriBusAsgiMiddleware",
+    "UriBusBridge",
     "UriBusClient",
     "UriBusConfig",
     "build_client_uribus_record",

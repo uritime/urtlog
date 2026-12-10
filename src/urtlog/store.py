@@ -324,6 +324,8 @@ class UrtLogStore:
         self.jsonl_path = self.state_dir / "events.jsonl"
         self.audit_jsonl_path = self.state_dir / "audit.jsonl"
         self.db_path = self.state_dir / "urilog.sqlite3"
+        sqlite_lifecycle.acquire_owner(self.db_path)
+        self._reader_owner = True
         self.policy = policy or SecurityPolicy()
         self.conn = sqlite3.connect(self.db_path, timeout=_SQLITE_TIMEOUT_SECONDS, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
@@ -380,7 +382,15 @@ class UrtLogStore:
             self.policy.audit_sink = self.record_audit
 
     def close(self) -> None:
-        self.conn.close()
+        try:
+            self.conn.close()
+        finally:
+            # Persistent evidence readers outlive the writer connection otherwise
+            # (one per thread that read, pinned to this path). They are shared by
+            # every store on the path, so only the last close releases them.
+            if getattr(self, "_reader_owner", False):
+                self._reader_owner = False
+                sqlite_lifecycle.release_owner(self.db_path)
 
     def __enter__(self) -> "UrtLogStore":
         return self

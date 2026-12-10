@@ -27,6 +27,16 @@ _LOCAL = threading.local()
 # keeps them referenced (never used, never closed) and opens its own (RC5.54).
 _INHERITED: list[dict[tuple[object, ...], sqlite3.Connection]] = []
 
+# Every persistent reader this process opened, by database path, with the thread
+# cache that holds it. A store's ``close()`` uses this to close its readers in all
+# threads; thread-local storage alone cannot reach another thread's cache.
+_OPEN_LOCK = threading.Lock()
+_OPEN: dict[str, list[tuple[int, dict[tuple[object, ...], sqlite3.Connection], tuple[object, ...], sqlite3.Connection]]] = {}
+# Open store objects per path. Several stores may share one path (one per thread
+# is common), and the thread caches are shared between them: only the last close
+# may close the path's readers.
+_OWNERS: dict[str, int] = {}
+
 
 def _open_reader(db_path: object, timeout: float, busy_timeout_ms: int) -> sqlite3.Connection:
     """Open one query-only connection with the shared pragmas."""
@@ -108,6 +118,8 @@ def persistent_reader(
     if reader is None:
         reader = _open_reader(db_path, timeout_value, busy)
         cache[key] = reader
+        with _OPEN_LOCK:
+            _OPEN.setdefault(str(db_path), []).append((os.getpid(), cache, key, reader))
     try:
         yield reader
     finally:
@@ -134,5 +146,74 @@ def close_persistent_readers() -> int:
             closed += 1
         except sqlite3.Error:  # already closed
             closed += 1
+    _forget(lambda entry: entry[1] is cache)
     cache.clear()
+    return closed
+
+
+def _forget(match) -> None:
+    with _OPEN_LOCK:
+        for path in list(_OPEN):
+            kept = [entry for entry in _OPEN[path] if not match(entry)]
+            if kept:
+                _OPEN[path] = kept
+            else:
+                del _OPEN[path]
+
+
+def acquire_owner(db_path: object) -> None:
+    """Record one open store on ``db_path``; pair with :func:`release_owner`."""
+
+    with _OPEN_LOCK:
+        key = str(db_path)
+        _OWNERS[key] = _OWNERS.get(key, 0) + 1
+
+
+def release_owner(db_path: object) -> int:
+    """Release one store on ``db_path``; the last release closes the path's readers.
+
+    Returns the number of readers closed (0 while other stores remain open).
+    """
+
+    key = str(db_path)
+    with _OPEN_LOCK:
+        remaining = _OWNERS.get(key, 0) - 1
+        if remaining > 0:
+            _OWNERS[key] = remaining
+            return 0
+        _OWNERS.pop(key, None)
+        entries = _OPEN.pop(key, [])
+    return _close_entries(entries)
+
+
+def close_readers_for(db_path: object) -> int:
+    """Close every persistent reader of ``db_path`` in all threads of this process.
+
+    Stores call :func:`release_owner` instead, which closes only after the last
+    store on the path. Each reader is evicted from its thread's cache, so a store
+    reopened on the same path gets a fresh connection. No thread may be reading
+    the path when this runs: closing a connection in use in another thread is
+    unsafe. Readers inherited across fork belong to the parent: they are
+    forgotten here, never closed.
+    """
+
+    with _OPEN_LOCK:
+        entries = _OPEN.pop(str(db_path), [])
+    return _close_entries(entries)
+
+
+def _close_entries(entries) -> int:
+    pid = os.getpid()
+    closed = 0
+    for owner, cache, key, reader in entries:
+        if owner != pid:
+            _INHERITED.append({key: reader})
+            continue
+        if cache.get(key) is reader:
+            cache.pop(key, None)
+        try:
+            reader.close()
+        except sqlite3.Error:  # already closed
+            pass
+        closed += 1
     return closed

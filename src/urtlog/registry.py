@@ -152,6 +152,8 @@ class UnifiedRegistry:
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.state_dir / "registry.sqlite3"
+        sqlite_lifecycle.acquire_owner(self.db_path)
+        self._reader_owner = True
         self.policy = policy or SecurityPolicy()
         self.conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
@@ -165,7 +167,12 @@ class UnifiedRegistry:
         self.inline_wal_checkpoint: bool = True
 
     def close(self) -> None:
-        self.conn.close()
+        try:
+            self.conn.close()
+        finally:
+            if getattr(self, "_reader_owner", False):
+                self._reader_owner = False
+                sqlite_lifecycle.release_owner(self.db_path)
 
     @contextmanager
     def _reader_connection(self):

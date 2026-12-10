@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Any, Iterable
 
-from . import chain, event_journal, settlements, uribus_idempotency
+from . import chain, event_journal, settlements, sqlite_lifecycle, uribus_idempotency
 from .dsl import (
     Custody,
     DataRef,
@@ -411,10 +411,11 @@ class UrtLogStore:
         open their own connection and cannot write.
         """
 
-        with closing(sqlite3.connect(self.db_path, timeout=_SQLITE_TIMEOUT_SECONDS)) as reader:
-            reader.row_factory = sqlite3.Row
-            reader.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
-            reader.execute("PRAGMA query_only=ON")
+        with sqlite_lifecycle.reader_connection(
+            self.db_path,
+            timeout=_SQLITE_TIMEOUT_SECONDS,
+            busy_timeout_ms=_SQLITE_BUSY_TIMEOUT_MS,
+        ) as reader:
             yield reader
 
     def checkpoint_wal(self, mode: str = "PASSIVE") -> tuple[int, int, int]:

@@ -1,0 +1,83 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-186",
+  "summary": "Share one SQLite reader lifecycle across evidence stores",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P0",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-186/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/registry.py",
+    "src/urtlog/sqlite_lifecycle.py",
+    "src/urtlog/store.py",
+    "tests/test_sqlite_lifecycle.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "78f78f248cf804f70cce117374b30b620d599edf",
+    "targetBranch": "main",
+    "outcome": "Move the read-connection shape into urtlog.sqlite_lifecycle and make the evidence store and the registry delegate to it, so the two copies cannot drift apart again.",
+    "nonGoals": [
+      "Change writer connections or pragma tuning",
+      "Introduce persistent readers (EVD-089)",
+      "Alter audit or isolation semantics"
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 35,
+    "budgets": {
+      "maxImplementationFiles": 4,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 1,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "One contextmanager owns connection, row factory, busy timeout and query_only; stores keep thin wrappers so their call sites and tests stay meaningful, and the module is imported (not its function) so delegation is observable and testable.",
+      "components": [
+        {
+          "name": "sqlite-reader-lifecycle",
+          "paths": [
+            "src/urtlog/sqlite_lifecycle.py",
+            "src/urtlog/store.py",
+            "src/urtlog/registry.py",
+            "tests/test_sqlite_lifecycle.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "urtlog.sqlite_lifecycle.reader_connection: shared read lifecycle"
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the ticket/186 commit; the two private readers return unchanged in behaviour."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 -m pytest tests/test_sqlite_lifecycle.py tests/test_sqlite_reader_isolation.py -q",
+          "python3 -m pytest tests/test_registry_acl_fail_closed.py tests/test_registry_import.py tests/test_server_registry_query.py -q",
+          "./project/governance-check.sh"
+        ],
+        "evidence": "Lifecycle, isolation and registry suites pass; the audit still reports two setup-probe shared reads."
+      }
+    ]
+  }
+}

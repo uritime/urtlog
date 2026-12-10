@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import urlsplit
 import urllib.request
 
+from . import sqlite_lifecycle
 from .adapters import PolyglotUriCatalog
 from .dsl import OperationUri, format_utc_us, parse_utc_us, prefix_upper_bound, res_prefix_path
 from .poa_catalog import ADVISORY_EFFECTS, ISSUER, fetch_poa_catalog, validate_snapshot
@@ -175,10 +176,9 @@ class UnifiedRegistry:
         write.
         """
 
-        with closing(sqlite3.connect(self.db_path, timeout=10.0)) as reader:
-            reader.row_factory = sqlite3.Row
-            reader.execute("PRAGMA busy_timeout=10000")
-            reader.execute("PRAGMA query_only=ON")
+        with sqlite_lifecycle.reader_connection(
+            self.db_path, timeout=10.0, busy_timeout_ms=10000,
+        ) as reader:
             yield reader
 
     def checkpoint_wal(self, mode: str = "PASSIVE") -> tuple[int, int, int]:
@@ -546,9 +546,7 @@ class UnifiedRegistry:
 
     def sync_from_store_and_vault(self, store: UrtLogStore, vault: UrnVault | None = None, *, limit: int = 500) -> dict[str, int]:
         """Discover observed URIs from `UrtLogStore` and stored URNs from `UrnVault` into the registry."""
-        with closing(sqlite3.connect(store.db_path, timeout=10.0)) as reader:
-            reader.row_factory = sqlite3.Row
-            reader.execute("PRAGMA query_only=ON")
+        with sqlite_lifecycle.reader_connection(store.db_path, timeout=10.0) as reader:
             uri_rows = reader.execute(
                 "SELECT uri_raw, source, repository, count(*) AS cnt FROM events GROUP BY uri_raw ORDER BY cnt DESC LIMIT ?",
                 (int(limit),),

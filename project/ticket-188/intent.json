@@ -1,0 +1,85 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-188",
+  "summary": "Read idempotent replays through isolated query-only readers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-188/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/uribus.py",
+    "src/urtlog/uribus_idempotency.py",
+    "tests/test_uribus_replay_reader_isolation.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "28c1ddde8f2742448a944058a88128e42582ee99",
+    "targetBranch": "main",
+    "outcome": "Idempotent UriBus replays (fast settled replay and the legacy-claim receipt lookup) read through an isolated query-only reader inside one read snapshot instead of the shared writer connection, removing the RC5.52 sqlite3.InterfaceError race (RC5.53 recommendation, implemented natively on sqlite_lifecycle).",
+    "nonGoals": [
+      "Change write durability, claim semantics or retry behaviour",
+      "Adopt the RC5.54 bounded exclusive reader pool (the thread-local pool from ticket-187 stays)",
+      "Re-run or claim the RC5.52/53 stress numbers"
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 3,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Without an explicit connection, UriBusIdempotency._fast_settled_replay and UriBus._existing_settled_receipt lease store._evidence_reader() (the shared sqlite_lifecycle persistent reader), open one BEGIN snapshot for their related reads and drop the _read_lock that serialized access to the writer connection; callers that pass a connection inside a writer transaction are unchanged.",
+      "components": [
+        {
+          "name": "uribus-replay-read-isolation",
+          "paths": [
+            "src/urtlog/uribus.py",
+            "src/urtlog/uribus_idempotency.py",
+            "tests/test_uribus_replay_reader_isolation.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the ticket/188 commit; replays read through the shared writer connection under _read_lock again."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 -m pytest tests/test_uribus_replay_reader_isolation.py -q"
+        ],
+        "evidence": "A replay with a guarded writer connection succeeds without touching it; on main the same replay reads through store.conn."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "python3 -m pytest tests -q",
+          "./project/governance-check.sh"
+        ],
+        "evidence": "Full suite and governance pass."
+      }
+    ]
+  }
+}

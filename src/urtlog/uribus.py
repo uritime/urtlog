@@ -389,15 +389,17 @@ class UriBus:
             if failure := _replayed_typed_error(claim.receipt):
                 raise failure
             return {**claim.receipt, "replayed": True}
-        with self._idempotency._read_lock:
-            prior = _legacy_claim(self.store.conn, idem_id)
+        # Isolated query-only snapshot, never the shared writer connection (RC5.52/53).
+        with self.store._evidence_reader() as reader:
+            reader.execute("BEGIN")
+            prior = _legacy_claim(reader, idem_id)
             if prior is None:
                 return None
             prior_digest, _plan_id, phase, log_event_id = prior
             if prior_digest != input_digest:
                 raise UriBusConflictError("IDEMPOTENCY_CONFLICT", "idempotency key reused with different arguments")
             if phase == "settled" and log_event_id:
-                row = self.store.conn.execute(
+                row = reader.execute(
                     "SELECT record_json FROM events WHERE event_id = ?", (log_event_id,)
                 ).fetchone()
                 if row is not None:

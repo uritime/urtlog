@@ -1,0 +1,73 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-183",
+  "summary": "Bind execution evidence to the ticket that produced it",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P0",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-183/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/ticket_evidence.py",
+    "tests/test_ticket_evidence.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "8594af6a449f5f16daf8e8b2d85fb7f7c850d8f3",
+    "targetBranch": "main",
+    "outcome": "Add a read-only projection that classifies one UrtLog evidence record against an optional ticket and states whether it may count as success, so unbound evidence is never mistaken for delivered work.",
+    "nonGoals": [
+      "Change facts.py, approval_receipts.py or store.py",
+      "Choose or migrate the durable evidence carrier",
+      "Store, rewrite or replay any record"
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 30,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 1,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Deliver the attribution rule as a pure projection rather than editing existing modules: the caller supplies the record it already has, and the status vocabulary stays owned by UrtLog through documented, overridable defaults. The durable carrier decision stays open and unblocked.",
+      "components": [
+        {
+          "name": "ticket-evidence-projection",
+          "paths": ["src/urtlog/ticket_evidence.py", "tests/test_ticket_evidence.py"]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": ["urtlog.ticket_evidence: classify_evidence, evidence_reference, summarise_evidence (read-only)"],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the ticket/183 commit; no record, index or runtime state depends on this module yet."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 -m pytest tests/test_ticket_evidence.py -q",
+          "./project/governance-check.sh"
+        ],
+        "evidence": "Projection contract tests and governance checks pass in the ticket-183 worktree."
+      }
+    ]
+  }
+}

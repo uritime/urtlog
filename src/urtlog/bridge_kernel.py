@@ -132,10 +132,20 @@ def fetch_decision_slice(
     text: str | None = None,
     max_bytes: Any = DEFAULT_MAX_DECISION_SLICE_BYTES,
     principal: str = "heyasa",
+    roles: Iterable[str] = ("assistant",),
+    groups: Iterable[str] = ("ops",),
+    max_sensitivity: str = "internal",
     state_dir: str | Path | None = None,
     limit: int = 32,
 ) -> dict[str, Any] | None:
-    """Query the UnifiedRegistry and return a bounded slice; ``None`` when disabled or on failure."""
+    """Query the UnifiedRegistry and return a bounded slice; ``None`` when disabled or on failure.
+
+    The access context is explicit instead of implied: ``principal`` alone is a label, not an
+    identity, so group membership and clearance are separate arguments. The defaults reproduce
+    the historical advisory identity (``assistant`` role, ``ops`` group, ``internal``
+    clearance) for callers that have not migrated yet, and a caller with its own grant can
+    narrow them — ``groups=()`` stops an ``ops``-gated entry from being returned.
+    """
     target = resolve_state_dir(state_dir)
     if target is None:
         return None
@@ -144,9 +154,9 @@ def fetch_decision_slice(
 
     ctx = AccessContext(
         principal=principal,
-        roles=frozenset({"assistant"}),
-        groups=frozenset({"ops"}),
-        max_sensitivity="internal",
+        roles=frozenset(roles),
+        groups=frozenset(groups),
+        max_sensitivity=max_sensitivity,
     )
     query_kind = "urn" if urn else (kind if kind in {"uri", "url", "urn"} else None)
     try:

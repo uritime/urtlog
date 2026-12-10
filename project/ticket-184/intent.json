@@ -1,0 +1,79 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-184",
+  "summary": "Audit SQLite connection usage across the evidence store",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P0",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-184/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/sqlite_audit.py",
+    "tests/test_sqlite_audit.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "25511f08505853f7f7f38ed287205f0d68476202",
+    "targetBranch": "main",
+    "outcome": "Add an AST-only audit that classifies every SQLite connection site in the evidence store as shared or independent and every statement as read/write/pragma/unknown, with a fail-on-shared-reads gate.",
+    "nonGoals": [
+      "Change any connection behaviour",
+      "Open a database",
+      "Mark EVD-093 done"
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 35,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 1,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Static analysis with ast rather than runtime instrumentation: the audit must work without opening a database, must be deterministic, and must survive deeply nested modules (iterative traversal, pre-pass for local connections).",
+      "components": [
+        {
+          "name": "sqlite-connection-audit",
+          "paths": [
+            "src/urtlog/sqlite_audit.py",
+            "tests/test_sqlite_audit.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "urtlog.sqlite_audit: audit_tree/audit_source/statement_kind plus a read-only CLI"
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the ticket/184 commit; nothing imports the audit yet."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 -m pytest tests/test_sqlite_audit.py -q",
+          "PYTHONPATH=src python3 -m urtlog.sqlite_audit --root src/urtlog",
+          "./project/governance-check.sh"
+        ],
+        "evidence": "Six contract tests pass, the audit reports 5 shared reads on the real tree, and governance passes."
+      }
+    ]
+  }
+}

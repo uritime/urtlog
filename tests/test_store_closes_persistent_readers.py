@@ -74,6 +74,12 @@ def test_other_databases_keep_their_readers(tmp_path):
 
 
 def test_open_close_cycles_leave_no_unclosed_database(tmp_path):
+    # Tests that ran earlier in the same process can leave garbage behind (stores
+    # opened in their own threads, forked children). That garbage is collected by
+    # the gc.collect() below and would then be reported as a leak of *this* test.
+    # Drain it before the capture window opens so the assertion only speaks about
+    # the twenty cycles below.
+    gc.collect()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", ResourceWarning)
         for i in range(20):

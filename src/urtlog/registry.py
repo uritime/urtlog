@@ -176,7 +176,7 @@ class UnifiedRegistry:
         write.
         """
 
-        with sqlite_lifecycle.reader_connection(
+        with sqlite_lifecycle.persistent_reader(
             self.db_path, timeout=10.0, busy_timeout_ms=10000,
         ) as reader:
             yield reader
@@ -546,7 +546,7 @@ class UnifiedRegistry:
 
     def sync_from_store_and_vault(self, store: UrtLogStore, vault: UrnVault | None = None, *, limit: int = 500) -> dict[str, int]:
         """Discover observed URIs from `UrtLogStore` and stored URNs from `UrnVault` into the registry."""
-        with sqlite_lifecycle.reader_connection(store.db_path, timeout=10.0) as reader:
+        with sqlite_lifecycle.persistent_reader(store.db_path, timeout=10.0) as reader:
             uri_rows = reader.execute(
                 "SELECT uri_raw, source, repository, count(*) AS cnt FROM events GROUP BY uri_raw ORDER BY cnt DESC LIMIT ?",
                 (int(limit),),

@@ -7,7 +7,7 @@ Compatible with:
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
@@ -165,6 +165,21 @@ class UnifiedRegistry:
 
     def close(self) -> None:
         self.conn.close()
+
+    @contextmanager
+    def _reader_connection(self):
+        """Open an isolated, query-only connection for registry reads.
+
+        Reading through the shared writer connection races with commits from the
+        ingestion thread; readers therefore get their own connection and cannot
+        write.
+        """
+
+        with closing(sqlite3.connect(self.db_path, timeout=10.0)) as reader:
+            reader.row_factory = sqlite3.Row
+            reader.execute("PRAGMA busy_timeout=10000")
+            reader.execute("PRAGMA query_only=ON")
+            yield reader
 
     def checkpoint_wal(self, mode: str = "PASSIVE") -> tuple[int, int, int]:
         """Run PRAGMA wal_checkpoint on registry.sqlite3 and return (busy, log, checkpointed)."""
@@ -340,9 +355,10 @@ class UnifiedRegistry:
         if catalog is None or limit <= 0:
             return []
         now = _utc_now_us()
-        snapshot = self.conn.execute(
-            "SELECT * FROM poa_current WHERE issued_us <= ? AND expires_us > ?", (now, now),
-        ).fetchone()
+        with self._reader_connection() as reader:
+            snapshot = reader.execute(
+                "SELECT * FROM poa_current WHERE issued_us <= ? AND expires_us > ?", (now, now),
+            ).fetchone()
         if snapshot is None:
             return []
         permitted = ADVISORY_EFFECTS & allowed_effects
@@ -530,15 +546,21 @@ class UnifiedRegistry:
 
     def sync_from_store_and_vault(self, store: UrtLogStore, vault: UrnVault | None = None, *, limit: int = 500) -> dict[str, int]:
         """Discover observed URIs from `UrtLogStore` and stored URNs from `UrnVault` into the registry."""
-        uri_rows = store.conn.execute(
-            "SELECT uri_raw, source, repository, count(*) AS cnt FROM events GROUP BY uri_raw ORDER BY cnt DESC LIMIT ?",
-            (int(limit),),
-        ).fetchall()
+        with closing(sqlite3.connect(store.db_path, timeout=10.0)) as reader:
+            reader.row_factory = sqlite3.Row
+            reader.execute("PRAGMA query_only=ON")
+            uri_rows = reader.execute(
+                "SELECT uri_raw, source, repository, count(*) AS cnt FROM events GROUP BY uri_raw ORDER BY cnt DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        # Snapshot the known addresses once instead of reading the shared writer
+        # connection per row; `uri_rows` is already distinct by uri_raw.
+        with self._reader_connection() as reader:
+            known_addresses = {str(row[0]) for row in reader.execute("SELECT address FROM registry_entries")}
         uris_added = 0
         for row in uri_rows:
             uri = str(row["uri_raw"])
-            existing = self.conn.execute("SELECT 1 FROM registry_entries WHERE address = ?", (uri,)).fetchone()
-            if existing:
+            if uri in known_addresses:
                 continue
             self.upsert(
                 RegistryEntry(

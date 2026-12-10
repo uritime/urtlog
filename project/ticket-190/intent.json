@@ -1,0 +1,78 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-190",
+  "summary": "Benchmark evidence reads across client counts",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P0",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-190/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/benchmark_readers.py",
+    "tests/test_benchmark_readers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "718a89b925f1bc6e7489c56254dca7d92c080d89",
+    "targetBranch": "main",
+    "outcome": "Add an offline, repo-native benchmark of the durable evidence read path across 1-32 clients, reporting ops/s and p50/p95 so the read layer can be measured on main instead of in an external package.",
+    "nonGoals": [
+      "Replace the external RC5.50 Gateway benchmark",
+      "Require an LLM gateway",
+      "Assert throughput thresholds in CI"
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 40,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 1,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Threads with a barrier per client count, latency collected per worker and aggregated once; the harness compares the pooled reader with a connect-per-read baseline so the pool effect stays visible. Tests assert shape and fail-closed codes, never timing thresholds.",
+      "components": [
+        {
+          "name": "evidence-read-benchmark",
+          "paths": [
+            "src/urtlog/benchmark_readers.py",
+            "tests/test_benchmark_readers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "urtlog.benchmark_readers: benchmark_read_path, benchmark_matrix and a CLI"
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the ticket/190 commit; the module is additive and imports nothing else."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 -m pytest tests/test_benchmark_readers.py -q",
+          "./project/governance-check.sh"
+        ],
+        "evidence": "Four contract tests pass and governance passes; no timing threshold is asserted."
+      }
+    ]
+  }
+}

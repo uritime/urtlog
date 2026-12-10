@@ -402,6 +402,21 @@ class UrtLogStore:
             )
             yield conn
 
+    @contextmanager
+    def _evidence_reader(self):
+        """Open an isolated, query-only connection for durable evidence reads.
+
+        The writer keeps its own connection on another thread; reading through it
+        raced with commits (RC5.49 lost 17 of 192 gateway runs). Readers therefore
+        open their own connection and cannot write.
+        """
+
+        with closing(sqlite3.connect(self.db_path, timeout=_SQLITE_TIMEOUT_SECONDS)) as reader:
+            reader.row_factory = sqlite3.Row
+            reader.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+            reader.execute("PRAGMA query_only=ON")
+            yield reader
+
     def checkpoint_wal(self, mode: str = "PASSIVE") -> tuple[int, int, int]:
         """Run PRAGMA wal_checkpoint on the main store connection and return (busy, log, checkpointed)."""
         normalized = mode.strip().upper()
@@ -792,7 +807,8 @@ class UrtLogStore:
         return results
 
     def get_record(self, event_id: str) -> UrtEventRecord | None:
-        row = self.conn.execute("SELECT record_json FROM events WHERE event_id = ?", (event_id,)).fetchone()
+        with self._evidence_reader() as reader:
+            row = reader.execute("SELECT record_json FROM events WHERE event_id = ?", (event_id,)).fetchone()
         if row is None:
             return None
         return _record_from_json(row["record_json"])

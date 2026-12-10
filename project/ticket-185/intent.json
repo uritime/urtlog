@@ -1,0 +1,79 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-185",
+  "summary": "Isolate durable evidence reads behind query-only connections",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P0",
+    "origin": "regression"
+  },
+  "allowedPaths": [
+    "project/ticket-185/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/registry.py",
+    "src/urtlog/store.py",
+    "tests/test_sqlite_reader_isolation.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "d740bf834796ec3721536d32188d22cf591582a0",
+    "targetBranch": "main",
+    "outcome": "Route get_record, decision_candidates and sync_from_store_and_vault reads through isolated query-only connections so durable evidence reads cannot race the shared writer connection.",
+    "nonGoals": [
+      "Change the writer connection or its pragmas",
+      "Introduce persistent readers (EVD-089)",
+      "Unify the connection lifecycle across stores (EVD-095)"
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 45,
+    "budgets": {
+      "maxImplementationFiles": 4,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Reuse the module-local idiom already present (closing(sqlite3.connect(self.db_path, timeout=...))) and add a dedicated query-only reader per class, rather than sharing one connection: the reader cannot write and never observes half-committed state from the writer thread.",
+      "components": [
+        {
+          "name": "evidence-read-isolation",
+          "paths": [
+            "src/urtlog/store.py",
+            "src/urtlog/registry.py",
+            "tests/test_sqlite_reader_isolation.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the ticket/185 commit; the previous shared-connection reads return (and ticket-184 reports five shared reads again)."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 -m pytest tests/test_sqlite_reader_isolation.py -q",
+          "python3 -m pytest tests/test_registry_acl_fail_closed.py tests/test_registry_import.py tests/test_server_registry_query.py -q",
+          "./project/governance-check.sh"
+        ],
+        "evidence": "Isolation tests, registry suites and governance pass; the audit drops from five shared reads to two __init__ probes."
+      }
+    ]
+  }
+}

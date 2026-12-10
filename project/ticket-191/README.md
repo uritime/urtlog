@@ -75,3 +75,28 @@ Initial planned-scope estimate; advisory only, not execution or merge approval.
 
 Diagnostics: RADAR-ACCEPTANCE-MISSING, RADAR-BUDGET-EXCEEDED.
 <!-- ticket-radar:end -->
+
+## Follow-up: CI-order leak attribution (2026-12-10)
+
+The deployed verification runs the whole suite in one process. In that order
+`test_open_close_cycles_leave_no_unclosed_database` failed with two
+`unclosed database` ResourceWarnings while the same test passed in isolation
+(8 passed) and together with the fork-safety tests (11 passed).
+
+Cause: garbage left by *earlier* tests (stores opened in their own threads,
+factored children) was still reachable when the test took its warning capture,
+and the in-window `gc.collect()` collected it, attributing those warnings to the
+twenty cycles under test.
+
+Fix: drain the process garbage with `gc.collect()` **before** opening the
+`catch_warnings` window. The assertion still requires zero `unclosed database`
+warnings for the twenty open/close cycles; it no longer speaks for other tests.
+
+Evidence, same command the CI profile uses (`-o addopts=`):
+
+| Scope | Result |
+| --- | --- |
+| file alone | 8 passed |
+| file + `test_sqlite_reader_fork_safety.py` | 11 passed |
+| full suite before fix | 1 failed, 577 passed |
+| full suite after fix | **578 passed in 49.01s** |

@@ -1,0 +1,85 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-187",
+  "summary": "Reuse persistent query-only readers per thread",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P0",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-187/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/registry.py",
+    "src/urtlog/sqlite_lifecycle.py",
+    "src/urtlog/store.py",
+    "tests/test_sqlite_lifecycle.py",
+    "tests/test_sqlite_persistent_readers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "2440e8cfa0ea03894c923bb388936a27c3887550",
+    "targetBranch": "main",
+    "outcome": "Add a thread-local pool of query-only readers in urtlog.sqlite_lifecycle and lease from it in the evidence store and the registry, removing one connect per read without leaving open read transactions.",
+    "nonGoals": [
+      "Re-run or claim the RC5.50 gateway performance numbers",
+      "Change writer connections or pragma tuning",
+      "Pool connections across processes"
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 40,
+    "budgets": {
+      "maxImplementationFiles": 5,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 1,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Keep the pool thread-local so a connection never crosses threads; every lease ends with a rollback so an open read transaction cannot pin the WAL. The one-shot reader stays for callers that must not hold a connection.",
+      "components": [
+        {
+          "name": "persistent-reader-pool",
+          "paths": [
+            "src/urtlog/sqlite_lifecycle.py",
+            "src/urtlog/store.py",
+            "src/urtlog/registry.py",
+            "tests/test_sqlite_persistent_readers.py",
+            "tests/test_sqlite_lifecycle.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "urtlog.sqlite_lifecycle.persistent_reader and close_persistent_readers"
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the ticket/187 commit; stores fall back to per-call readers from ticket-186."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 -m pytest tests/test_sqlite_persistent_readers.py tests/test_sqlite_lifecycle.py tests/test_sqlite_reader_isolation.py -q",
+          "python3 -m pytest tests/test_registry_acl_fail_closed.py tests/test_registry_import.py tests/test_server_registry_query.py tests/test_uribus_plan_log_parity.py tests/test_uribus_replay_and_fsync.py -q",
+          "./project/governance-check.sh"
+        ],
+        "evidence": "Fourteen lifecycle/isolation tests and thirty-three registry/uribus tests pass; the audit still reports two setup-probe shared reads."
+      }
+    ]
+  }
+}

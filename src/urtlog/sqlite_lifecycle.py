@@ -12,11 +12,24 @@ opens no business transaction and cannot write.
 from __future__ import annotations
 
 import sqlite3
+import threading
 from contextlib import closing, contextmanager
 from typing import Iterator
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
+
+_LOCAL = threading.local()
+
+
+def _open_reader(db_path: object, timeout: float, busy_timeout_ms: int) -> sqlite3.Connection:
+    """Open one query-only connection with the shared pragmas."""
+
+    reader = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
+    reader.row_factory = sqlite3.Row
+    reader.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+    reader.execute("PRAGMA query_only=ON")
+    return reader
 
 
 class SqliteLifecycleError(ValueError):
@@ -51,8 +64,58 @@ def reader_connection(
 
     _positive_number(timeout, "sqlite_lifecycle_timeout_invalid")
     busy = _positive_int(busy_timeout_ms, "sqlite_lifecycle_busy_timeout_invalid")
-    with closing(sqlite3.connect(db_path, timeout=timeout)) as reader:
-        reader.row_factory = sqlite3.Row
-        reader.execute(f"PRAGMA busy_timeout={busy}")
-        reader.execute("PRAGMA query_only=ON")
+    with closing(_open_reader(db_path, float(timeout), busy)) as reader:
         yield reader
+
+def _thread_readers() -> dict[tuple[object, ...], sqlite3.Connection]:
+    readers = getattr(_LOCAL, "readers", None)
+    if readers is None:
+        readers = {}
+        _LOCAL.readers = readers
+    return readers
+
+
+@contextmanager
+def persistent_reader(
+    db_path: object,
+    *,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
+) -> Iterator[sqlite3.Connection]:
+    """Lease this thread's reusable query-only connection.
+
+    Reuse avoids a connect per read (the RC5.33 registry mechanism). The
+    connection never leaves its thread, and every lease ends with a rollback so an
+    open read transaction cannot pin the WAL.
+    """
+
+    timeout_value = _positive_number(timeout, "sqlite_lifecycle_timeout_invalid")
+    busy = _positive_int(busy_timeout_ms, "sqlite_lifecycle_busy_timeout_invalid")
+    key = (str(db_path), timeout_value, busy)
+    cache = _thread_readers()
+    reader = cache.get(key)
+    if reader is None:
+        reader = _open_reader(db_path, timeout_value, busy)
+        cache[key] = reader
+    try:
+        yield reader
+    finally:
+        while reader.in_transaction:
+            reader.rollback()
+
+
+def close_persistent_readers() -> int:
+    """Close this thread's pooled readers and report how many were closed."""
+
+    cache = getattr(_LOCAL, "readers", None)
+    if not cache:
+        return 0
+    closed = 0
+    for reader in cache.values():
+        try:
+            reader.close()
+            closed += 1
+        except sqlite3.Error:  # already closed
+            closed += 1
+    cache.clear()
+    return closed

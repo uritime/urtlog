@@ -57,13 +57,13 @@ def test_reader_connection_rejects_invalid_bounds(tmp_path: Path) -> None:
 
 def test_store_and_registry_delegate_to_the_shared_lifecycle(tmp_path: Path, monkeypatch) -> None:
     calls: list[str] = []
-    real = sqlite_lifecycle.reader_connection
+    real = sqlite_lifecycle.persistent_reader
 
     def recording(db_path, **kwargs):
         calls.append(str(db_path))
         return real(db_path, **kwargs)
 
-    monkeypatch.setattr(sqlite_lifecycle, "reader_connection", recording)
+    monkeypatch.setattr(sqlite_lifecycle, "persistent_reader", recording)
 
     with closing(UrtLogStore(tmp_path / "store")) as store:
         assert store.append(_record("evt-1", 1))
@@ -76,6 +76,7 @@ def test_store_and_registry_delegate_to_the_shared_lifecycle(tmp_path: Path, mon
     assert len(calls) == 2
     assert any("urilog.sqlite3" in call for call in calls)
     assert any("registry.sqlite3" in call for call in calls)
+    sqlite_lifecycle.close_persistent_readers()
 
 
 def test_read_paths_stay_off_shared_connections(tmp_path: Path) -> None:

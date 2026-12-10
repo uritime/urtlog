@@ -411,7 +411,7 @@ class UrtLogStore:
         open their own connection and cannot write.
         """
 
-        with sqlite_lifecycle.reader_connection(
+        with sqlite_lifecycle.persistent_reader(
             self.db_path,
             timeout=_SQLITE_TIMEOUT_SECONDS,
             busy_timeout_ms=_SQLITE_BUSY_TIMEOUT_MS,

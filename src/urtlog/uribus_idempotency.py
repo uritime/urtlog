@@ -1,11 +1,9 @@
 """Durable reservation of URI Bus command keys in the event journal database."""
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass
 import json
 import sqlite3
-import threading
 from typing import Any, Literal, TYPE_CHECKING
 
 from . import event_journal
@@ -75,35 +73,41 @@ def _legacy_claim(conn: sqlite3.Connection, idem_id: str) -> tuple[str, str, str
 class UriBusIdempotency:
     def __init__(self, store: UrtLogStore) -> None:
         self._store = store
-        self._read_lock = threading.Lock()
 
     def _fast_settled_replay(
         self, idem_id: str, input_digest: str, *, conn: sqlite3.Connection | None = None
     ) -> Claim | None:
-        """Serve clean settled idempotent replays without opening a writer transaction."""
-        target = self._store.conn if conn is None else conn
-        guard = self._read_lock if conn is None else nullcontext()
-        with guard:
-            if event_journal.needs_recovery(target):
-                return None
-            prior = target.execute(
-                'SELECT input_digest, plan_event_id, phase, log_event_id FROM uribus_idempotency WHERE idem_id = ?',
-                (idem_id,),
-            ).fetchone()
-            if (
-                prior is None
-                or prior['phase'] != 'settled'
-                or prior['input_digest'] != input_digest
-                or not prior['log_event_id']
-            ):
-                return None
-            row = target.execute(
-                'SELECT record_json FROM events WHERE event_id = ?',
-                (prior['log_event_id'],),
-            ).fetchone()
-            if row is None:
-                return None
-            return Claim('replayed', prior['plan_event_id'], json.loads(row['record_json'])['metadata']['receipt'])
+        """Serve clean settled idempotent replays without opening a writer transaction.
+
+        Without ``conn`` the lookup runs on an isolated query-only reader inside one
+        read transaction, never on the shared writer connection: RC5.52 lost a gateway
+        run to ``sqlite3.InterfaceError`` when this read raced the writer thread.
+        """
+        if conn is None:
+            with self._store._evidence_reader() as reader:
+                reader.execute("BEGIN")  # one snapshot for the journal, claim and event reads
+                return self._fast_settled_replay(idem_id, input_digest, conn=reader)
+        target = conn
+        if event_journal.needs_recovery(target):
+            return None
+        prior = target.execute(
+            'SELECT input_digest, plan_event_id, phase, log_event_id FROM uribus_idempotency WHERE idem_id = ?',
+            (idem_id,),
+        ).fetchone()
+        if (
+            prior is None
+            or prior['phase'] != 'settled'
+            or prior['input_digest'] != input_digest
+            or not prior['log_event_id']
+        ):
+            return None
+        row = target.execute(
+            'SELECT record_json FROM events WHERE event_id = ?',
+            (prior['log_event_id'],),
+        ).fetchone()
+        if row is None:
+            return None
+        return Claim('replayed', prior['plan_event_id'], json.loads(row['record_json'])['metadata']['receipt'])
 
     def _append(self, conn: sqlite3.Connection, record: UrtEventRecord) -> None:
         if not self._store._insert_record_in_tx(conn, record, strict=True):

@@ -11,6 +11,7 @@ opens no business transaction and cannot write.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 from contextlib import closing, contextmanager
@@ -20,6 +21,11 @@ DEFAULT_TIMEOUT_SECONDS = 30.0
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
 
 _LOCAL = threading.local()
+
+# Readers a forked child inherited from its parent. SQLite connections must not be
+# used across fork, and closing one in the child is not safe either, so the child
+# keeps them referenced (never used, never closed) and opens its own (RC5.54).
+_INHERITED: list[dict[tuple[object, ...], sqlite3.Connection]] = []
 
 
 def _open_reader(db_path: object, timeout: float, busy_timeout_ms: int) -> sqlite3.Connection:
@@ -68,10 +74,15 @@ def reader_connection(
         yield reader
 
 def _thread_readers() -> dict[tuple[object, ...], sqlite3.Connection]:
+    pid = os.getpid()
     readers = getattr(_LOCAL, "readers", None)
+    if readers is not None and getattr(_LOCAL, "pid", pid) != pid:
+        _INHERITED.append(readers)
+        readers = None
     if readers is None:
         readers = {}
         _LOCAL.readers = readers
+    _LOCAL.pid = pid
     return readers
 
 
@@ -109,6 +120,12 @@ def close_persistent_readers() -> int:
 
     cache = getattr(_LOCAL, "readers", None)
     if not cache:
+        return 0
+    if getattr(_LOCAL, "pid", os.getpid()) != os.getpid():
+        # Inherited from the parent: forget it here, never close the parent's connections.
+        _INHERITED.append(cache)
+        _LOCAL.readers = {}
+        _LOCAL.pid = os.getpid()
         return 0
     closed = 0
     for reader in cache.values():

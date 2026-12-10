@@ -1,0 +1,82 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-189",
+  "summary": "Never reuse a persistent SQLite reader inherited across fork",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-189/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/sqlite_lifecycle.py",
+    "tests/test_sqlite_reader_fork_safety.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "28c1ddde8f2742448a944058a88128e42582ee99",
+    "targetBranch": "main",
+    "outcome": "A process forked after a thread leased a persistent SQLite reader never uses or closes the inherited connection: the child opens its own reader and close_persistent_readers() in the child leaves the parent's readers alone (RC5.54 fork-safety recommendation on the ticket-187 thread-local pool).",
+    "nonGoals": [
+      "Bound the number of pooled readers across threads (RC5.54 capacity=32; left as a recommendation)",
+      "Change reader pragmas, timeouts or the writer connection"
+    ],
+    "complexity": "XS",
+    "estimatedMinutes": 10,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Record the owning PID with the thread-local reader cache; when the PID differs the inherited cache is parked in a module list (kept referenced, never used, never closed) and a fresh cache is started.",
+      "components": [
+        {
+          "name": "sqlite-reader-lifecycle",
+          "paths": [
+            "src/urtlog/sqlite_lifecycle.py",
+            "tests/test_sqlite_reader_fork_safety.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the ticket/189 commit; a forked child again reuses its parent's pooled reader."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 -m pytest tests/test_sqlite_reader_fork_safety.py tests/test_sqlite_lifecycle.py tests/test_sqlite_persistent_readers.py -q"
+        ],
+        "evidence": "Child gets its own reader and cannot close the parent's; on main the child reuses (same=True) and closes (closed=1) the parent's reader."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "python3 -m pytest tests -q",
+          "./project/governance-check.sh"
+        ],
+        "evidence": "Full suite and governance pass."
+      }
+    ]
+  }
+}

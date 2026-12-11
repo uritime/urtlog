@@ -164,7 +164,10 @@ def _recorded_failure_class(record_json: str | None) -> str | None:
         candidates.append(metadata.get("failure_class"))
     for candidate in candidates:
         text = str(candidate or "").strip().lower()
-        if text in VALID_FAILURE_CLASSES and text not in {"none", "unknown"}:
+        # `unknown` is a class the producer really recorded ("I could not
+        # classify it"). Keeping it separate from "other" (no class at all)
+        # is what makes the blocker view readable.
+        if text in VALID_FAILURE_CLASSES and text != "none":
             return text
     return None
 

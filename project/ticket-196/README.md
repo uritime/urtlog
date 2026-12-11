@@ -28,8 +28,9 @@ write path.
 
 - [x] AC-01: a record with `failure_class=transient_infra` is reported as
   `transient_infra`, not `other`.
-- [x] AC-02: `none`/`unknown`/absent classes fall back to marker matching, and a
-  non-JSON record still yields `other` without raising.
+- [x] AC-02: a recorded `unknown` stays `unknown` (the producer said so), `none`
+  or an absent class falls back to marker matching, and a non-JSON record still
+  yields `other` without raising.
 - [x] AC-03: the existing blocker test (marker `state_corruption`) still passes.
 
 ## Session authorization

@@ -148,6 +148,8 @@ def test_eval_blockers_keep_marker_matching_and_ignore_placeholder_classes() -> 
     marker = json.dumps({"metadata": {"failure_class": "none"}, "detail": "state_corruption in store"})
     assert _classify_eval_failure("failed", marker) == "state_corruption"
     unknown = json.dumps({"metadata": {"failure_class": "unknown"}})
-    assert _classify_eval_failure("failed", unknown) == "other"
+    assert _classify_eval_failure("failed", unknown) == "unknown"
+    success = json.dumps({"metadata": {"failure_class": "none"}})
+    assert _classify_eval_failure("failed", success) == "other"
     assert _classify_eval_failure("failed", None) == "other"
     assert _classify_eval_failure("failed", "not-json") == "other"

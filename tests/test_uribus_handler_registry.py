@@ -53,7 +53,7 @@ def test_concurrent_registration_of_one_pattern_has_exactly_one_winner(bus: UriB
             winners.append(tag)
         except UriBusConflictError as error:
             conflicts.append(error.code)
-        except BaseException as error:  # pragma: no cover - reported below
+        except Exception as error:  # noqa: BLE001 - any thread error is asserted below
             errors.append(error)
 
     threads = [threading.Thread(target=register, args=(f"t{index}",)) for index in range(contenders)]
@@ -103,11 +103,12 @@ def test_handler_info_is_an_immutable_view_without_the_callable(bus: UriBus) -> 
     (info,) = bus.handlers()
     assert isinstance(info, HandlerInfo)
     assert {field.name for field in dataclasses.fields(info)} == {
-        "pattern", "roles", "sensitivity", "placement_mode", "store_result_in_vault", "concurrent_io"}
+        "pattern", "roles", "sensitivity", "placement_mode", "store_result_in_vault", "concurrent_io", "revision"}
     with pytest.raises(dataclasses.FrozenInstanceError):
         info.roles = None  # type: ignore[misc]
     assert info.to_dict() == {"pattern": "proc://bus01/view/run", "roles": ["ops"], "sensitivity": "restricted",
-                              "placement_mode": "any", "store_result_in_vault": False, "concurrent_io": True}
+                              "placement_mode": "any", "store_result_in_vault": False, "concurrent_io": True,
+                              "revision": None}
 
 
 def test_snapshots_do_not_follow_later_registrations(bus: UriBus) -> None:

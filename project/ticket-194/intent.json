@@ -1,0 +1,30 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-194",
+  "summary": "document 12h uribus retention, archive expiry, schedule inventory and host memory remediation",
+  "workstream": "integration",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "regression"
+  },
+  "allowedPaths": [
+    "project/ticket-194/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "docs/FEATURE/SCHEDULE_INVENTORY.md",
+    "docs/FEATURE/URIBUS_RETENTION_ARCHIVE_EXPIRY.md",
+    "docs/README.md",
+    "docs/analysis/uribus-host-memory-2026-12-11.md",
+    "docs/analysis/uribus-host-memory-2026-12-11.report.json",
+    "error/README.md",
+    "error/URTLOG-CHAIN-RECORD-MISSING.md"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

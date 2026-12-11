@@ -9,7 +9,7 @@
   "owner": "uritime/urtlog",
   "scope": "repository",
   "updated": "2026-12-11",
-  "source_revision": "5a78af746fb67f37f730af85ecd7fa9edda159ca",
+  "source_revision": "dce45dc6e813f10a4c66672b5bdae89b31419832",
   "priority": "P1",
   "evidence": [
     "https://github.com/uritime/urtlog/pull/193",
@@ -63,19 +63,20 @@ archiwa starsze niż 3 dni są kasowane, i łańcuch hashy dalej się weryfikuje
   - sama ekspiracja: 22 s, 46 MB.
 - Żywy host, przebieg 2026-12-11 12:40 (stare wydanie, bez ekspiracji):
   stan 2,2 GB → 1,3 GB, SQLite 1,4 GB → 682 MB.
-- Luka: `--archive-keep-days 3` nie działa jeszcze na hoście. Usługa używa
-  wydania `887936f7-pr129`, a drop-in czeka jako
-  `99z-ticket192-archive-expiry.conf.pending`.
+- Aktywacja 2026-12-11 17:52, wydanie `dce45dc6-pr194`:
+  - `--dry-run`: 15 archiwów (297 MB) do wygaśnięcia, brak problemów, 88 MB RSS;
+  - pierwszy przebieg: 64 470 zdarzeń zarchiwizowanych, 15 archiwów wygasłych;
+  - stan 1,8 GB → 771 MB, z czego 195 MB to archiwa z 3 dni.
 
 <!-- docs:section risks -->
 ## Ryzyka i następny krok
 
-- Następny krok (właściciel hosta):
-  1. zbudować wydanie `5a78af74-pr193` w `~/.local/share/uritime/urtlog/releases/`;
-  2. wykonać `--dry-run` na żywym stanie;
-  3. zmienić nazwę drop-inu `.pending` na `.conf`.
-- Wycofanie: usunąć oba drop-iny `99z-ticket192-*` i `50-ticket192-every-12h.conf`,
-  potem `systemctl --user daemon-reload`.
+- Drop-iny usługi: `99zy-release-dce45dc6-pr194.conf` (wydanie) i
+  `99zz-ticket192-archive-expiry.conf`. Ten drugi musi się sortować po
+  `99z-ticket192-retention-12h.conf`, inaczej jego `ExecStart` zostanie nadpisany.
+- VACUUM chwilowo powiększa WAL (stan przejściowo 2,2 GB, cgroup 2,35 GB z cache).
+- Wycofanie: usunąć drop-iny `99zy-*`, `99zz-*`, `99z-ticket192-*` i
+  `50-ticket192-every-12h.conf`, potem `systemctl --user daemon-reload`.
 - Wygasłe archiwa są usuwane nieodwracalnie.
 - Istniejący problem `URTLOG-CHAIN-RECORD-MISSING`: zobacz
   [runbook](../../error/URTLOG-CHAIN-RECORD-MISSING.md).

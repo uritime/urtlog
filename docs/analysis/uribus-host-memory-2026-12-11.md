@@ -10,7 +10,7 @@
   "created": "2026-12-11",
   "updated": "2026-12-11",
   "review_after": "2027-01-11",
-  "source_revision": "5a78af746fb67f37f730af85ecd7fa9edda159ca",
+  "source_revision": "dce45dc6e813f10a4c66672b5bdae89b31419832",
   "scope": "repository",
   "affected_repositories": [
     "uritime/urtlog"
@@ -78,6 +78,8 @@ host przed ponownym zawieszeniem, bez utraty weryfikowalnej historii?
   - 206 s przy priorytecie I/O idle.
 - Żywy host, retencja co 12 h aktywna od 12:40 (bez ekspiracji archiwów):
   stan 2,2 GB → 1,3 GB, szczyt pamięci przebiegu 1,9 GB (stare wydanie).
+- Po aktywacji wydania `dce45dc6-pr194` (17:52): 15 archiwów wygasłych,
+  stan 771 MB, w tym 195 MB archiwów; timer rejestratora działa co 15 min.
 - VM: systemd-oomd zabił proces przy 90% swapu ("Killed
   /user.slice/hog.service … swap used … more than 90.00%"). VM odpowiadała,
   a rollback przywrócił `20 10 0 0`.
@@ -108,7 +110,6 @@ host przed ponownym zawieszeniem, bez utraty weryfikowalnej historii?
 - Artefakty dowodowe leżą lokalnie w ignorowanych `.subactor/recovery/`
   i są identyfikowane tylko skrótem.
 - VM używała systemd 249; host ma 257.
-- Kasowanie archiwów po 3 dniach nie działa jeszcze na hoście (brak wydania #193).
 - Poprawki rollbacku paczki hosta (przywracanie `vm.dirty_*`, odporność na błędy
   `sysctl`) nie są zmergowane. Tickety 023 i 024 w hostguard pozostają IN_PROGRESS.
 - Kopia zapasowa instalacji zawiera ręcznie utworzone wcześniej wersje dwóch plików
@@ -117,9 +118,10 @@ host przed ponownym zawieszeniem, bez utraty weryfikowalnej historii?
 <!-- docs:section recommendations -->
 ## Rekomendacje
 
-1. Zbudować wydanie `5a78af74-pr193`, wykonać `--dry-run`, potem włączyć
-   drop-in `99z-ticket192-archive-expiry`.
-2. Po merge'u #194 zainstalować timer rejestratora.
+1. Wykonane 2026-12-11: wydanie `dce45dc6-pr194`, ekspiracja archiwów
+   i timer rejestratora.
+2. Wdrożyć uncrash z semcod/uncrash#63, który usuwa około 5,5 GiB odczytu
+   co 30 min.
 3. Przy 82% swapu zwolnić pamięć, zanim oomd zabije kartę terminala, na przykład
    stary kontener `subactor-planfile-central-494-20261208`.
 4. Rozliczyć zmergowane tickety hostguard 023 i 024, potem zmergować poprawki

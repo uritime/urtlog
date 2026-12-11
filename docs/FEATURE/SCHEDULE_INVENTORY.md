@@ -5,11 +5,11 @@
   "kind": "feature",
   "version": 1,
   "title": "Podgląd i zapis w uribus procesów cyklicznych i zaplanowanych",
-  "status": "proposed",
+  "status": "accepted",
   "owner": "uritime/urtlog",
   "scope": "repository",
   "updated": "2026-12-11",
-  "source_revision": "b1d7a581fcb815764d271c682d54ab2c4d237251",
+  "source_revision": "dce45dc6e813f10a4c66672b5bdae89b31419832",
   "priority": "P2",
   "evidence": [
     "https://github.com/uritime/urtlog/pull/194",
@@ -63,14 +63,14 @@ przebiegi bez modyfikowania żadnej z obserwowanych jednostek.
 - `record` na kopii stanu: 9 s i 38 MB przy pierwszym przebiegu, 1,5 s przy kolejnych.
 - Wykryto `agent_send_state.service`, który zawodzi przy każdym przebiegu
   (206 razy na godzinę).
-- Luka: rejestrator nie jest jeszcze zainstalowany jako timer na hoście.
-  Czeka na merge #194 i wydanie.
+- Zainstalowany 2026-12-11 z wydania `dce45dc6-pr194`; timer co 15 min.
+  Pierwszy przebieg: 128 timerów, 14 cron, 228 agentów, 91 zdarzeń, 1 s CPU, 58 MB.
 
 <!-- docs:section risks -->
 ## Ryzyka i następny krok
 
-- Następny krok: po merge'u #194 zbudować wydanie i zainstalować wynik
-  `units` w `~/.config/systemd/user`.
+- Jednostki to wynik `units` (plus `PYTHONNOUSERSITE=1`) w `~/.config/systemd/user`.
+  Nowe wydanie wymaga ponownego wygenerowania jednostek.
 - Ograniczenie: krótkie przebiegi nie dostają UNIT_RESOURCES; podsumowanie
   podaje wtedy „no resource report”.
 - Odczyt journala systemowego wymaga grupy `adm`.

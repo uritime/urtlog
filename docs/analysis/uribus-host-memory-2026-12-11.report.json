@@ -13,7 +13,7 @@
   "document": {
     "path": "docs/analysis/uribus-host-memory-2026-12-11.md",
     "index_path": "docs/README.md",
-    "sha256": "f0ef25db867d25b380191020f1b5b79f9bf636fae1bace79f069df565021d03e"
+    "sha256": "08c61d42be097fdfdc33727bcd06148de9fa9cb1deeb698fd9160044f526d145"
   },
   "scope": {
     "repositories": [
@@ -23,20 +23,19 @@
       {
         "id": "urtlog-retention",
         "repository": "uritime/urtlog",
-        "revision": "5a78af746fb67f37f730af85ecd7fa9edda159ca"
+        "revision": "dce45dc6e813f10a4c66672b5bdae89b31419832"
       }
     ],
     "exclusions": [
       "Paczka hosta twinerd/hostguard:infra/linux-host (#27); jej dowody należą do raportu właściciela.",
-      "Sygnały swap/PSI w hostguard i redukcja I/O w uncrash.",
-      "Rejestrator procesów cyklicznych (#194) do czasu merge'u."
+      "Sygnały swap/PSI w hostguard i redukcja I/O w uncrash."
     ]
   },
   "coverage": {
     "state": "partial",
     "unit": "sprawdzenie zakresu urtlog",
     "expected": 3,
-    "observed": 2
+    "observed": 3
   },
   "assessment": "failed",
   "findings": [
@@ -63,12 +62,10 @@
       "evidence_ids": []
     },
     {
-      "id": "enable-expiry",
+      "id": "uncrash-sqlite-io",
       "kind": "recommendation",
-      "text": "Zbudować wydanie 5a78af74-pr193, wykonać dry-run i włączyć drop-in wygasania archiwów.",
-      "evidence_ids": [
-        "retention-run"
-      ]
+      "text": "Wdrożyć semcod/uncrash#63: snapshot co 30 min czyta ponownie 1118 niezmienionych baz Antigravity (około 5,5 GiB).",
+      "evidence_ids": []
     }
   ],
   "evidence": [
@@ -92,6 +89,13 @@
       "subject_id": "urtlog-retention",
       "reference": "artifact:sha256:552c12e153690499f27d5c39a27ad797f4192c3d53f1aef69d2eae76d44e3e7e",
       "sha256": "552c12e153690499f27d5c39a27ad797f4192c3d53f1aef69d2eae76d44e3e7e"
+    },
+    {
+      "id": "live-activation",
+      "kind": "test",
+      "subject_id": "urtlog-retention",
+      "reference": "artifact:sha256:8c5f77826249cd4a953fbdeeba86ba4d2b8306d16d24908bb65616452980d114",
+      "sha256": "8c5f77826249cd4a953fbdeeba86ba4d2b8306d16d24908bb65616452980d114"
     }
   ],
   "checks": [
@@ -107,9 +111,11 @@
     {
       "name": "Archive expiry active on the live host",
       "subject_id": "urtlog-retention",
-      "result": "NOT_RUN",
-      "reason": "Wydanie #193 nie zostało zbudowane, a drop-in czeka jako .pending.",
-      "evidence_ids": []
+      "result": "PASS",
+      "reason": "Wydanie dce45dc6-pr194: 15 archiwów wygasłych (297 MB), brak problemów, stan 771 MB.",
+      "evidence_ids": [
+        "live-activation"
+      ]
     },
     {
       "name": "Live chain verification",
@@ -126,11 +132,6 @@
     "Poprawki rollbacku paczki hosta nie są zmergowane; tickety hostguard 023 i 024 pozostają IN_PROGRESS."
   ],
   "next_actions": [
-    {
-      "description": "Zbudować i aktywować wydanie #193 dla uritime-urtlog-retention z --archive-keep-days 3.",
-      "owner": "uritime/urtlog",
-      "resume_when": "Właściciel hosta zatwierdzi aktywację wydania."
-    },
     {
       "description": "Rozliczyć zmergowane tickety hostguard 023/024 i przenieść poprawki rollbacku.",
       "owner": "twinerd/hostguard",

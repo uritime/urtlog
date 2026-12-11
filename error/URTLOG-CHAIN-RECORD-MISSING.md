@@ -1,4 +1,4 @@
-# URTLOG-CHAIN-RECORD-MISSING: chain link has neither an event row nor an archive
+# URTLOG-CHAIN-RECORD-MISSING: Chain link has neither an event row nor an archive
 
 ## Error DSL
 

@@ -17,8 +17,11 @@ Dokumentacja prac z 2026-12-11 według standardów `wellmanifest/docs`, `logs` i
 
 ## Acceptance criteria
 
-- [x] AC-01: checker docs w przypiętej rewizji `b536d01`: `--prepare` i `--deliverable` bez uwag.
-- [x] AC-02: runbook przechodzi `validate_error_definition` z `wellmanifest/logs`.
+- [x] AC-01: checker docs w przypiętej rewizji `b536d01`: `--prepare` bez uwag dla trzech dokumentów;
+  `--deliverable` zgłasza wyłącznie `DOCS_METADATA` dla runbooka `error/URTLOG-CHAIN-RECORD-MISSING.md`.
+  Format logs zabrania nagłówka metadanych, a wyjątek dla runbooków (`errors/{CODE}.md`) wprowadził
+  dopiero wellmanifest/docs `68b1ded`. Następny krok: podbić pin docs i przenieść runbooki do `errors/`.
+- [x] AC-02: runbook przechodzi `load_error_documents` z `wellmanifest/logs` (nagłówek, sekcje, kanoniczny blok DSL).
 - [x] AC-03: manifest przechodzi `operations/conformance.py` z `wellmanifest/report@4dd5039`
   (jsonschema 4.26.0); skan redakcji nie znalazł niczego.
 

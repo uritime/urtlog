@@ -78,7 +78,7 @@ def test_autonomy_status_handlers_registered_concurrent_and_exported(tmp_path: P
         ctx = _ctx()
         handlers = set(facade.uribus_status(ctx)["handlers"])
         assert set(AUTONOMY_STATUS_HANDLERS) <= handlers
-        concurrent_patterns = {h["pattern"] for h in facade.uribus._handlers if h.get("concurrent_io")}
+        concurrent_patterns = {h.pattern for h in facade.uribus.handlers(concurrent_io=True)}
         assert set(AUTONOMY_STATUS_HANDLERS) <= concurrent_patterns
 
         doc = export_resource_access_catalog(reg, ctx, uribus=facade.uribus)

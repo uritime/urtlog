@@ -531,8 +531,7 @@ def _handle_registry_list(facade: Any, args: dict[str, Any]) -> dict[str, Any]:
     prefix = str(args.get("prefix") or "").strip()
     family = str(args.get("family") or "").strip().lower()
     bus = facade.uribus
-    with bus._lock:
-        all_patterns = sorted(str(h["pattern"]) for h in bus._handlers)
+    all_patterns = list(bus.handler_patterns())
 
     filtered = all_patterns
     if prefix:

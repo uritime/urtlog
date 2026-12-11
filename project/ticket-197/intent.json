@@ -1,0 +1,86 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-197",
+  "summary": "BUS-01 public handler registry API without private access",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P0",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-197/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/server.py",
+    "src/urtlog/uribus.py",
+    "src/urtlog/uribus_fleet_observability.py",
+    "tests/test_server_concurrency.py",
+    "tests/test_uribus_autonomy_status.py",
+    "tests/test_uribus_handler_registry.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "dce45dc6e813f10a4c66672b5bdae89b31419832",
+    "targetBranch": "main",
+    "outcome": "BUS-01: UriBus exposes a public, read-only handler registry API (handler_patterns, handlers, resolve_handler, authorize_handler_roles, HandlerInfo); registration stays atomic with HANDLER_EXISTS collision rejection; no production code reaches into _handlers or _match_handler.",
+    "nonGoals": [
+      "Changing registration semantics or overlapping-pattern policy",
+      "tests/test_uribus_autonomy_diagnostics.py (owned by concurrent ticket-196; listed as a known exception)",
+      "Handler unregistration"
+    ],
+    "complexity": "M",
+    "estimatedMinutes": 60,
+    "budgets": {
+      "maxImplementationFiles": 6,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 1,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Add an immutable HandlerInfo view and lock-snapshot accessors to UriBus; share the role predicate between dispatch and the server preflight; migrate private call sites; guard with a static no-private-access test and concurrency tests.",
+      "components": [
+        {
+          "name": "uribus",
+          "paths": [
+            "src/urtlog/server.py",
+            "src/urtlog/uribus.py",
+            "src/urtlog/uribus_fleet_observability.py",
+            "tests/test_server_concurrency.py",
+            "tests/test_uribus_autonomy_status.py",
+            "tests/test_uribus_handler_registry.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "UriBus.handler_patterns/handlers/resolve_handler/authorize_handler_roles and HandlerInfo"
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the pull request; base dce45dc6e813f10a4c66672b5bdae89b31419832. Dispatch, registration and status output are unchanged."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python -m pytest -q tests/test_uribus_handler_registry.py tests/test_server_concurrency.py tests/test_uribus_autonomy_status.py",
+          "./project/governance-check.sh"
+        ],
+        "evidence": "32 concurrent registrations of one pattern yield one winner and 31 HANDLER_EXISTS; 64 distinct concurrent registrations all land; a duplicate cannot shadow; role preflight equals dispatch; static test finds no private access in src."
+      }
+    ]
+  }
+}

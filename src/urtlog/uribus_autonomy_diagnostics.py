@@ -13,6 +13,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from .evaluation import VALID_FAILURE_CLASSES
+
 AUTONOMY_DIAGNOSTICS_HANDLERS: tuple[str, ...] = (
     "proc://willman/blockers/summary",
     "proc://uribus/eval/blockers",
@@ -141,7 +143,36 @@ def _handle_willman_blockers(args: dict[str, Any]) -> dict[str, Any]:
     return _CACHE.set(cache_key, out, 5.0)
 
 
+def _recorded_failure_class(record_json: str | None) -> str | None:
+    """Return the failure_class the evaluation already recorded, when it is valid.
+
+    The marker list below only knows four classes, so a host-pressure evaluation
+    (`transient_infra`) was bucketed as "other" and the blocker view could not be
+    used to decide what to fix.
+    """
+    if not record_json:
+        return None
+    try:
+        record = json.loads(record_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    metadata = record.get("metadata")
+    candidates = [record.get("failure_class")]
+    if isinstance(metadata, dict):
+        candidates.append(metadata.get("failure_class"))
+    for candidate in candidates:
+        text = str(candidate or "").strip().lower()
+        if text in VALID_FAILURE_CLASSES and text not in {"none", "unknown"}:
+            return text
+    return None
+
+
 def _classify_eval_failure(summary: str | None, record_json: str | None) -> str:
+    recorded = _recorded_failure_class(record_json)
+    if recorded:
+        return recorded
     text = f"{summary or ''} {record_json or ''}".lower()
     for marker in _FAILURE_CLASSES:
         if marker in text:

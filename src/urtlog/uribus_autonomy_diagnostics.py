@@ -143,6 +143,24 @@ def _handle_willman_blockers(args: dict[str, Any]) -> dict[str, Any]:
     return _CACHE.set(cache_key, out, 5.0)
 
 
+def _recorded_reason_code(record_json: str | None) -> str | None:
+    """Return the bounded reason_code of an evaluation record, if any."""
+    if not record_json:
+        return None
+    try:
+        record = json.loads(record_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    metadata = record.get("metadata")
+    raw = record.get("reason_code")
+    if isinstance(metadata, dict):
+        raw = metadata.get("reason_code") or raw
+    text = str(raw or "").strip()
+    return text[:120] or None
+
+
 def _recorded_failure_class(record_json: str | None) -> str | None:
     """Return the failure_class the evaluation already recorded, when it is valid.
 
@@ -208,12 +226,15 @@ def _handle_eval_blockers(facade: Any, args: dict[str, Any]) -> dict[str, Any]:
 
     by_repo: Counter[str] = Counter()
     by_class: Counter[str] = Counter()
+    unclassified_reason: Counter[str] = Counter()
     recent: list[dict[str, Any]] = []
     for event_id, repository, summary, record_json, at_us in rows:
         repo = str(repository or "unknown").strip() or "unknown"
         fclass = _classify_eval_failure(summary, record_json)
         by_repo[repo] += 1
         by_class[fclass] += 1
+        if fclass in {"unknown", "other"}:
+            unclassified_reason[_recorded_reason_code(record_json) or "<no reason_code>"] += 1
         if len(recent) < limit:
             recent.append({
                 "event_id": str(event_id), "repository": repo, "failure_class": fclass,
@@ -225,6 +246,10 @@ def _handle_eval_blockers(facade: Any, args: dict[str, Any]) -> dict[str, Any]:
         "total_failed": len(rows),
         "by_repository": [{"repository": r, "count": c} for r, c in by_repo.most_common(limit)],
         "by_failure_class": [{"failure_class": f, "count": c} for f, c in by_class.most_common(limit)],
+        # A class the producer could not name is still actionable: name the code.
+        "by_unclassified_reason_code": [
+            {"reason_code": rc, "count": c} for rc, c in unclassified_reason.most_common(limit)
+        ],
         "recent": recent,
     }
     return _CACHE.set(cache_key, out, 5.0)

@@ -153,3 +153,16 @@ def test_eval_blockers_keep_marker_matching_and_ignore_placeholder_classes() -> 
     assert _classify_eval_failure("failed", success) == "other"
     assert _classify_eval_failure("failed", None) == "other"
     assert _classify_eval_failure("failed", "not-json") == "other"
+
+
+def test_eval_blockers_name_the_reason_code_of_unclassified_failures() -> None:
+    """`unknown` must stay actionable: the reason_code is what an operator fixes."""
+    from urtlog.uribus_autonomy_diagnostics import _recorded_reason_code
+
+    record = json.dumps({"metadata": {"failure_class": "unknown", "reason_code": "autonomy_degraded"}})
+    assert _recorded_reason_code(record) == "autonomy_degraded"
+    assert _recorded_reason_code(json.dumps({"reason_code": "shs_sensor_failed"})) == "shs_sensor_failed"
+    assert _recorded_reason_code(json.dumps({"metadata": {}})) is None
+    assert _recorded_reason_code(None) is None
+    assert _recorded_reason_code("not-json") is None
+    assert len(_recorded_reason_code(json.dumps({"reason_code": "x" * 400})) or "") == 120

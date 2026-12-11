@@ -32,6 +32,9 @@ write path.
   or an absent class falls back to marker matching, and a non-JSON record still
   yields `other` without raising.
 - [x] AC-03: the existing blocker test (marker `state_corruption`) still passes.
+- [x] AC-04: `by_unclassified_reason_code` names the `reason_code` of every
+  `unknown`/`other` failure (bounded to 120 chars), so an unclassified bucket is
+  still actionable.
 
 ## Session authorization
 

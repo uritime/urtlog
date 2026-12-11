@@ -49,6 +49,30 @@ CREATE TABLE IF NOT EXISTS archived_event_ids (
 CREATE INDEX IF NOT EXISTS archived_event_id_lookup ON archived_event_ids(event_id);
 """
 
+# Applied by SCHEMA for new stores and lazily by expire_archives: existing stores skip SCHEMA.
+EXPIRY_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS event_chain_expired (
+    checkpoint_seq INTEGER PRIMARY KEY,
+    expired_us INTEGER NOT NULL,
+    created_us INTEGER NOT NULL,
+    removed_events INTEGER NOT NULL,
+    first_chain_seq INTEGER,
+    last_chain_seq INTEGER,
+    archive_path TEXT NOT NULL,
+    archive_sha256 TEXT NOT NULL
+)""",
+    # Hash of the last expired link before each retained link, so verify can resume there.
+    "CREATE TABLE IF NOT EXISTS event_chain_anchors (chain_seq INTEGER PRIMARY KEY, chain_hash TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS event_chain_anchor_hash ON event_chain_anchors(chain_hash)",
+)
+SCHEMA += "".join(f"{ddl};\n" for ddl in EXPIRY_SCHEMA)
+
+
+def _has_expiry_tables(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('event_chain_expired','event_chain_anchors')"
+    ).fetchone()[0] == 2
+
 
 def link_hash(prev_hash: str, record_json: str) -> str:
     return hashlib.sha256(f"{prev_hash}\n{record_json}".encode("utf-8")).hexdigest()
@@ -132,60 +156,59 @@ def archive_removed(
 ) -> dict[str, Any] | None:
     """Write removed events with their links to a durable archive and pin it with a checkpoint.
 
-    Must run inside the retention write transaction, before the rows are deleted.
+    Must run inside the retention write transaction, before the rows are deleted. Rows are
+    streamed in chain order into the gzip file, so memory stays bounded by one batch.
     """
     ids = list(removed_ids)
     if not ids:
         return None
-    items: list[dict[str, Any]] = []
-    for offset in range(0, len(ids), 500):
-        batch = ids[offset : offset + 500]
-        placeholders = ",".join("?" for _ in batch)
-        items.extend(
-            {"chain_seq": r[0], "event_id": r[1], "prev_hash": r[2], "chain_hash": r[3], "record_json": r[4]}
-            for r in conn.execute(
-                "SELECT c.chain_seq, c.event_id, c.prev_hash, c.chain_hash, e.record_json "
-                f"FROM event_chain c JOIN events e ON e.event_id = c.event_id WHERE c.event_id IN ({placeholders})",
-                batch,
-            )
-        )
-    items.sort(key=lambda item: item["chain_seq"])
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS retention_removed(event_id TEXT PRIMARY KEY)")
+    conn.execute("DELETE FROM temp.retention_removed")
+    conn.executemany("INSERT OR IGNORE INTO temp.retention_removed VALUES (?)", ((i,) for i in ids))
+    rows = conn.execute(
+        "SELECT c.chain_seq, c.event_id, c.prev_hash, c.chain_hash, e.record_json "
+        "FROM event_chain c JOIN temp.retention_removed r ON r.event_id = c.event_id "
+        "JOIN events e ON e.event_id = c.event_id ORDER BY c.chain_seq"
+    )
+    first = rows.fetchone()
+    first_seq = first[0] if first else 0
     archive_dir = state_dir / "archive"
     archive_dir.mkdir(parents=True, exist_ok=True)
-    path = archive_dir / f"events-{created_us}-{items[0]['chain_seq'] if items else 0}.jsonl.gz"
+    path = archive_dir / f"events-{created_us}-{first_seq}.jsonl.gz"
     if path.is_symlink():
         raise ValueError("Refusing to write a symlinked event archive")
     tmp = path.with_name(path.name + ".tmp")
-    payload = b"".join(
-        json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
-        for item in items
-    )
+    index: list[tuple[str, str]] = []
+    last_seq = None
     with open(tmp, "wb") as handle:
         with gzip.GzipFile(fileobj=handle, mode="wb", mtime=0) as gz:
-            gz.write(payload)
+            for r in ([first] if first else []), rows:
+                for seq, event_id, prev_hash, chain_hash, record_json in r:
+                    item = {"chain_seq": seq, "event_id": event_id, "prev_hash": prev_hash,
+                            "chain_hash": chain_hash, "record_json": record_json}
+                    gz.write(json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n")
+                    index.append((event_id, hashlib.sha256(record_json.encode()).hexdigest()))
+                    last_seq = seq
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(tmp, path)
     _fsync_dir(archive_dir)
-    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as stream:
+        sha = hashlib.file_digest(stream, "sha256").hexdigest()
     checkpoint = conn.execute(
         "INSERT INTO event_chain_checkpoints(created_us, removed_events, first_chain_seq, last_chain_seq, "
         "archive_path, archive_sha256) VALUES (?, ?, ?, ?, ?, ?)",
-        (
-            created_us,
-            len(ids),
-            items[0]["chain_seq"] if items else None,
-            items[-1]["chain_seq"] if items else None,
-            str(path),
-            sha,
-        ),
+        (created_us, len(ids), first_seq if first else None, last_seq, str(path), sha),
     )
-    index_archive(conn, checkpoint.lastrowid, items)
-    for offset in range(0, len(ids), 500):
-        batch = ids[offset : offset + 500]
-        placeholders = ",".join("?" for _ in batch)
-        conn.execute(f"DELETE FROM event_chain WHERE event_id IN ({placeholders})", batch)
-    return {"archive_path": str(path), "archive_sha256": sha, "archived_events": len(items)}
+    conn.executemany(
+        "INSERT INTO archived_event_ids(checkpoint_seq,event_id,record_sha256) VALUES (?,?,?)",
+        ((checkpoint.lastrowid, event_id, digest) for event_id, digest in index),
+    )
+    conn.execute(
+        "DELETE FROM event_chain WHERE event_id IN (SELECT event_id FROM temp.retention_removed)"
+    )
+    conn.execute("DELETE FROM temp.retention_removed")
+    return {"archive_path": str(path), "archive_sha256": sha, "archived_events": len(index)}
 
 
 def verify(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -224,12 +247,20 @@ def verify(conn: sqlite3.Connection) -> dict[str, Any]:
     failed = False
     # Every retention checkpoint is already sorted on chain_seq. A checkpoint
     # can interleave with live rows and other archives when timestamps arrive late.
+    previous_seq = 0
+    anchored = 0
+    expiry_tables = _has_expiry_tables(conn)
     for item in merge(*archived_streams, live, key=lambda entry: entry["chain_seq"]):
         link_count += 1
         archived_count += int("archived" in item)
         if failed:
             continue
         error = _link_error(previous, item)
+        if error == "URTLOG-CHAIN-BROKEN" and expiry_tables and _anchored(conn, item, previous_seq):
+            # Links before this one were expired on purpose; resume from their pinned hash.
+            anchored += 1
+            error = _link_error(item["prev_hash"], item)
+        previous_seq = item["chain_seq"]
         if error:
             problems.append({"code": error, "event_id": item["event_id"], "chain_seq": item["chain_seq"]})
             failed = True
@@ -241,9 +272,109 @@ def verify(conn: sqlite3.Connection) -> dict[str, Any]:
         "links": link_count,
         "archived_links": archived_count,
         "archives": len(archives),
+        "expired_archives": (
+            conn.execute("SELECT count(*) FROM event_chain_expired").fetchone()[0] if expiry_tables else 0
+        ),
+        "anchored_gaps": anchored,
         "head": previous if not problems else None,
         "problems": problems,
     }
+
+
+def _anchored(conn: sqlite3.Connection, item: dict[str, Any], previous_seq: int) -> bool:
+    """True when an expired link between the previous checked link and this one owns its prev_hash."""
+    row = conn.execute(
+        "SELECT 1 FROM event_chain_anchors WHERE chain_hash=? AND chain_seq>? AND chain_seq<? LIMIT 1",
+        (item["prev_hash"], previous_seq, item["chain_seq"]),
+    ).fetchone()
+    return row is not None
+
+
+def expire_archives(
+    conn: sqlite3.Connection, archive_dir: Path, cutoff_us: int, expired_us: int, *, dry_run: bool = False
+) -> dict[str, Any]:
+    """Retire checkpoints created before ``cutoff_us`` so their archive files can be deleted.
+
+    Runs inside the retention write transaction. Each archive is digest-checked and read once:
+    the hash of every expired link followed by a retained one becomes an anchor, the checkpoint
+    row moves to ``event_chain_expired`` and its ID tombstones are dropped. The checkpoint that
+    holds the chain head is never expired. Delete the files with ``delete_expired_files`` after commit.
+    """
+    live_max = conn.execute("SELECT max(chain_seq) FROM event_chain").fetchone()[0] or 0
+    archived_max = conn.execute("SELECT max(last_chain_seq) FROM event_chain_checkpoints").fetchone()[0] or 0
+    rows = conn.execute(
+        "SELECT seq, created_us, removed_events, first_chain_seq, last_chain_seq, archive_path, archive_sha256 "
+        "FROM event_chain_checkpoints WHERE created_us < ? ORDER BY seq",
+        (cutoff_us,),
+    ).fetchall()
+    expired: list[tuple] = []
+    runs: list[list] = []  # [first_seq, last_seq, last_hash] of contiguous expired links
+    problems: list[dict[str, Any]] = []
+    for row in rows:
+        seq, last_seq, name, digest = row[0], row[4], Path(row[5]), row[6]
+        if last_seq is not None and last_seq == archived_max and archived_max > live_max:
+            continue  # holds the chain head; head() still reads it
+        if not name.is_file() or name.is_symlink() or name.parent.resolve() != archive_dir.resolve():
+            problems.append({"code": "URTLOG-CHAIN-ARCHIVE-MISSING", "checkpoint": seq, "path": str(name)})
+            continue
+        with name.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                problems.append({"code": "URTLOG-CHAIN-ARCHIVE-DIGEST", "checkpoint": seq, "path": str(name)})
+                continue
+        for item in _read_archive(name):
+            if runs and runs[-1][1] + 1 == item["chain_seq"]:
+                runs[-1][1:] = [item["chain_seq"], item["chain_hash"]]
+            else:
+                runs.append([item["chain_seq"], item["chain_seq"], item["chain_hash"]])
+        expired.append(row)
+    runs.sort()
+    merged: list[list] = []
+    for run in runs:
+        if merged and merged[-1][1] + 1 >= run[0]:
+            if run[1] > merged[-1][1]:
+                merged[-1][1:] = run[1:]
+        else:
+            merged.append(list(run))
+    report = {
+        "archives_expired": len(expired),
+        "archive_bytes_freed": sum(Path(r[5]).stat().st_size for r in expired),
+        "anchors_added": len(merged),
+        "problems": problems,
+    }
+    if dry_run or not expired:
+        return report
+    for ddl in EXPIRY_SCHEMA:  # not executescript: that would commit the caller's transaction
+        conn.execute(ddl)
+    conn.executemany(
+        "INSERT OR REPLACE INTO event_chain_anchors(chain_seq, chain_hash) VALUES (?, ?)",
+        ((last, digest) for _, last, digest in merged),
+    )
+    # An older anchor directly before a newly expired run no longer precedes a retained link.
+    conn.executemany("DELETE FROM event_chain_anchors WHERE chain_seq=?", ((first - 1,) for first, _, _ in merged))
+    for seq, created, removed, first, last, name, digest in expired:
+        conn.execute(
+            "INSERT INTO event_chain_expired VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (seq, expired_us, created, removed, first, last, name, digest),
+        )
+        conn.execute("DELETE FROM archived_event_ids WHERE checkpoint_seq=?", (seq,))
+        conn.execute("DELETE FROM event_chain_checkpoints WHERE seq=?", (seq,))
+    return report
+
+
+def delete_expired_files(conn: sqlite3.Connection, archive_dir: Path) -> int:
+    """Delete archive files of committed expired checkpoints. Idempotent; returns files removed."""
+    removed = 0
+    if not _has_expiry_tables(conn):
+        return 0
+    root = archive_dir.resolve()
+    for (name,) in conn.execute("SELECT archive_path FROM event_chain_expired").fetchall():
+        path = Path(name)
+        if path.is_file() and not path.is_symlink() and path.parent.resolve() == root:
+            path.unlink()
+            removed += 1
+    if removed:
+        _fsync_dir(archive_dir)
+    return removed
 
 
 def _link_error(previous: str, item: dict[str, Any]) -> str | None:

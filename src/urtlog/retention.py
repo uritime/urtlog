@@ -33,10 +33,16 @@ class RetentionPolicy:
     vacuum: bool = True
     dry_run: bool = False
     now_us: int | None = None
+    archive_keep_days: float | None = None
 
     def __post_init__(self) -> None:
-        if self.keep_days is None and self.max_events is None:
-            raise ValueError("RetentionPolicy requires at least one of keep_days or max_events")
+        if self.keep_days is None and self.max_events is None and self.archive_keep_days is None:
+            raise ValueError("RetentionPolicy requires at least one of keep_days, max_events or archive_keep_days")
+        if self.archive_keep_days is not None:
+            if isinstance(self.archive_keep_days, bool) or not isinstance(self.archive_keep_days, (int, float)):
+                raise ValueError("archive_keep_days must be a positive finite number")
+            if not math.isfinite(self.archive_keep_days) or self.archive_keep_days <= 0:
+                raise ValueError("archive_keep_days must be a positive finite number")
         if self.keep_days is not None:
             if isinstance(self.keep_days, bool) or not isinstance(self.keep_days, (int, float)):
                 raise ValueError("keep_days must be a positive finite number")
@@ -79,6 +85,9 @@ class RetentionReport:
     vault_preserved: bool = True
     archive_path: str | None = None
     archive_sha256: str | None = None
+    archives_expired: int = 0
+    archive_bytes_freed: int = 0
+    archive_problems: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -128,6 +137,7 @@ def compact_store(
     vacuum: bool = True,
     dry_run: bool = False,
     now_us: int | None = None,
+    archive_keep_days: float | None = None,
 ) -> RetentionReport:
     """Prune expired/excess event rows and atomically rewrite events.jsonl + SQLite."""
     policy = RetentionPolicy(
@@ -137,6 +147,7 @@ def compact_store(
         vacuum=vacuum,
         dry_run=dry_run,
         now_us=now_us,
+        archive_keep_days=archive_keep_days,
     )
     if store.db_path.is_symlink() or store.jsonl_path.is_symlink():
         raise ValueError("Refusing to compact symlinked store files")
@@ -191,6 +202,14 @@ def compact_store(
                 conn.execute(f"DELETE FROM events_fts WHERE event_id IN ({placeholders})", batch)
             event_journal.stage_rebuild(conn)
 
+        expiry = {"archives_expired": 0, "archive_bytes_freed": 0, "problems": []}
+        if policy.archive_keep_days is not None:
+            reference_us = policy.now_us if policy.now_us is not None else _now_utc_us()
+            expiry = chain.expire_archives(
+                conn, store.state_dir / "archive", reference_us - int(policy.archive_keep_days * _US_PER_DAY),
+                reference_us, dry_run=policy.dry_run,
+            )
+
     if policy.dry_run:
         return RetentionReport(
             schema="uritime.urtlog.retention-report/v1",
@@ -203,13 +222,19 @@ def compact_store(
             sqlite_bytes_before=sqlite_before,
             sqlite_bytes_after=sqlite_before,
             vacuumed=False,
+            archives_expired=expiry["archives_expired"],
+            archive_bytes_freed=expiry["archive_bytes_freed"],
+            archive_problems=tuple(expiry["problems"]),
         )
+
+    if policy.archive_keep_days is not None:
+        chain.delete_expired_files(store.conn, store.state_dir / "archive")
 
     if removed_ids:
         store._recover_event_journal()
 
     vacuumed = False
-    if policy.vacuum and (removed_ids or _file_size(Path(f"{store.db_path}-wal")) > 0):
+    if policy.vacuum and (removed_ids or expiry["archives_expired"] or _file_size(Path(f"{store.db_path}-wal")) > 0):
         store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         store.conn.execute("VACUUM")
         store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -230,6 +255,9 @@ def compact_store(
         vacuumed=vacuumed,
         archive_path=archived["archive_path"] if archived else None,
         archive_sha256=archived["archive_sha256"] if archived else None,
+        archives_expired=expiry["archives_expired"],
+        archive_bytes_freed=expiry["archive_bytes_freed"],
+        archive_problems=tuple(expiry["problems"]),
     )
 
 
@@ -242,6 +270,7 @@ def compact_state_dir(
     vacuum: bool = True,
     dry_run: bool = False,
     now_us: int | None = None,
+    archive_keep_days: float | None = None,
 ) -> RetentionReport:
     """Open an URTLog state directory and run bounded atomic retention compaction."""
     from .store import UrtLogStore
@@ -255,6 +284,7 @@ def compact_state_dir(
             vacuum=vacuum,
             dry_run=dry_run,
             now_us=now_us,
+            archive_keep_days=archive_keep_days,
         )
 
 
@@ -273,6 +303,12 @@ def main(argv: list[str] | None = None) -> int:
         dest="preserve_sources",
         help="Preserve events from this source before trimming excess events under --max-events",
     )
+    parser.add_argument(
+        "--archive-keep-days",
+        type=float,
+        default=None,
+        help="Delete retention archives created more than N days ago, keeping the chain verifiable",
+    )
     parser.add_argument("--no-vacuum", action="store_true", help="Skip SQLite VACUUM and WAL truncation")
     parser.add_argument("--dry-run", action="store_true", help="Compute retention counts without modifying files")
     args = parser.parse_args(argv)
@@ -283,6 +319,7 @@ def main(argv: list[str] | None = None) -> int:
         preserve_sources=tuple(args.preserve_sources),
         vacuum=not args.no_vacuum,
         dry_run=args.dry_run,
+        archive_keep_days=args.archive_keep_days,
     )
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     return 0

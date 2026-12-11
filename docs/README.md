@@ -5,6 +5,9 @@ Indeks dokumentacji technicznej i analiz operacyjnych repozytorium `uritime/urtl
 ## Zapis i weryfikacja operacji
 
 - [Pochodzenie zdarzeń i adresy wejścia oraz wyjścia](INFORMATION/EVENT_PROVENANCE.md) — jak powiązać obserwację sensora z wykonaniem procesu i odczytać wynik z CLI.
+- [Retencja uribus co 12 h i wygasanie archiwów po 3 dniach](FEATURE/URIBUS_RETENTION_ARCHIVE_EXPIRY.md) — `--archive-keep-days`, kotwice łańcucha i jednostki retencji hosta (2026-12-11).
+- [Podgląd i zapis w uribus procesów cyklicznych i zaplanowanych](FEATURE/SCHEDULE_INVENTORY.md) — `urtlog.schedule_inventory show|record|units` (2026-12-11).
+- [Rozmiar szyny uribus i ochrona pamięci hosta po zawieszeniu 2026-12-11](analysis/uribus-host-memory-2026-12-11.md) — pomiar 2,3 GB → 639 MB, stan wdrożenia i otwarte kroki. [Manifest dowodów](analysis/uribus-host-memory-2026-12-11.report.json).
 - [Test SDK w aplikacji i zadaniu CI](analysis/sdk-reuse.md) — powtarzalny pomiar dwóch producentów i weryfikacji łańcucha. [Manifest dowodów](analysis/sdk-reuse.report.json).
 
 ## Architektura i refaktoryzacja

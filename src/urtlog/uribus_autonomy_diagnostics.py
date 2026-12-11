@@ -22,6 +22,7 @@ AUTONOMY_DIAGNOSTICS_HANDLERS: tuple[str, ...] = (
 )
 _REPO_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _DIAG_CODE_RE = re.compile(r"diagnostic:\s*([^\s;]+)")
+_REASON_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/#-]*$")
 _AHEAD_RE = re.compile(r"\[[^\]]*ahead (\d+)")
 _BEHIND_RE = re.compile(r"\[[^\]]*behind (\d+)")
 _FAILURE_CLASSES = ("state_corruption", "env_drift", "policy_conflict", "run_deterministic_repair")
@@ -158,7 +159,11 @@ def _recorded_reason_code(record_json: str | None) -> str | None:
     if isinstance(metadata, dict):
         raw = metadata.get("reason_code") or raw
     text = str(raw or "").strip()
-    return text[:120] or None
+    if not text:
+        return None
+    # A blocker list is only readable when it holds codes, not sentences: prose
+    # records collapse into the "<no reason_code>" bucket instead.
+    return text[:120] if _REASON_CODE_RE.match(text) else None
 
 
 def _recorded_failure_class(record_json: str | None) -> str | None:

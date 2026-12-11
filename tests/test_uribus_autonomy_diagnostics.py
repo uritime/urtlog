@@ -166,3 +166,5 @@ def test_eval_blockers_name_the_reason_code_of_unclassified_failures() -> None:
     assert _recorded_reason_code(None) is None
     assert _recorded_reason_code("not-json") is None
     assert len(_recorded_reason_code(json.dumps({"reason_code": "x" * 400})) or "") == 120
+    prose = json.dumps({"metadata": {"reason_code": "Project plan adapter exited 1; reconcile"}})
+    assert _recorded_reason_code(prose) is None

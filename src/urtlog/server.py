@@ -55,7 +55,7 @@ from .table_view import (
     render_event_table,
     resolve_terminal_width,
 )
-from .uribus import PayloadTooLargeError, UriBus, UriBusAuthError, UriBusError
+from .uribus import PayloadTooLargeError, UriBus, UriBusError
 from .uribus_autonomy_diagnostics import AUTONOMY_DIAGNOSTICS_HANDLERS
 from .uribus_autonomy_status import AUTONOMY_STATUS_HANDLERS
 from .uribus_device_queue import DEVICE_QUEUE_HANDLERS
@@ -775,7 +775,7 @@ def build_rest_server(
             with replay_lock:
                 return facade.uribus.try_fast_replay(
                     uri, args or {}, actor=ctx.principal, tenant=body.get("tenant"),
-                    idempotency_key=idem_key, conn=replay_conn,
+                    idempotency_key=idem_key, conn=replay_conn, roles=ctx.roles,
                 )
         except sqlite3.Error:
             return None
@@ -786,12 +786,7 @@ def build_rest_server(
         uri = str(body.get("uri") or "").strip()
         if not uri:
             return
-        handler = facade.uribus._match_handler(uri)
-        if handler is None:
-            return
-        allowed, role_set = handler["roles"], set(ctx.roles)
-        if allowed is not None and "*" not in allowed and "system" not in role_set and not (allowed & role_set):
-            raise UriBusAuthError("FORBIDDEN", f"roles {sorted(role_set)} not allowed for {uri}")
+        facade.uribus.authorize_handler_roles(uri, ctx.roles)
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 15.0
@@ -916,9 +911,9 @@ def build_rest_server(
                 if parsed.path == "/v1/decide":
                     return self._send(200, facade.decide_d1(ctx, body, store_lock=req_lock))
                 if parsed.path == "/v1/uribus/call":
+                    _preflight_uribus_rbac(ctx, body)
                     if (fast := _try_fast_uribus_replay(ctx, body)) is not None:
                         return self._send(200, fast)
-                    _preflight_uribus_rbac(ctx, body)
                     return self._send(200, facade.uribus_call(ctx, body))
                 with req_lock:
                     if parsed.path == "/v1/events/dsl":

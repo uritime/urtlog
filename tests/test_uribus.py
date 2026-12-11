@@ -336,6 +336,9 @@ def test_legacy_typed_failure_replays_with_its_builtin_status(tmp_path, code, re
         log = UrtEventRecord(event_id="legacy-log", kind="log", source="uribus", uri=plan.uri, urt=UrtTime(at_us=2),
                              causation_id=plan.event_id, status="failed", metadata={**metadata, "receipt": receipt})
         store.append_many([plan, log])
+        # BUS-02: a replay is re-authorized against the handler registered now, so the
+        # route must exist; the handler itself must never run on a replay.
+        bus.register_handler(uri, lambda _args, _env: pytest.fail("replay must not execute"))
         with pytest.raises(UriBusError) as failed:
             bus.call(uri, idempotency_key="legacy-failure")
         assert failed.value.code == code

@@ -775,7 +775,7 @@ def build_rest_server(
             with replay_lock:
                 return facade.uribus.try_fast_replay(
                     uri, args or {}, actor=ctx.principal, tenant=body.get("tenant"),
-                    idempotency_key=idem_key, conn=replay_conn,
+                    idempotency_key=idem_key, conn=replay_conn, roles=ctx.roles,
                 )
         except sqlite3.Error:
             return None
@@ -911,9 +911,9 @@ def build_rest_server(
                 if parsed.path == "/v1/decide":
                     return self._send(200, facade.decide_d1(ctx, body, store_lock=req_lock))
                 if parsed.path == "/v1/uribus/call":
+                    _preflight_uribus_rbac(ctx, body)
                     if (fast := _try_fast_uribus_replay(ctx, body)) is not None:
                         return self._send(200, fast)
-                    _preflight_uribus_rbac(ctx, body)
                     return self._send(200, facade.uribus_call(ctx, body))
                 with req_lock:
                     if parsed.path == "/v1/events/dsl":

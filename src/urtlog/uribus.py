@@ -37,11 +37,13 @@ class HandlerInfo:
     placement_mode: str
     store_result_in_vault: bool
     concurrent_io: bool
+    revision: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {"pattern": self.pattern, "roles": None if self.roles is None else sorted(self.roles),
                 "sensitivity": self.sensitivity, "placement_mode": self.placement_mode,
-                "store_result_in_vault": self.store_result_in_vault, "concurrent_io": self.concurrent_io}
+                "store_result_in_vault": self.store_result_in_vault, "concurrent_io": self.concurrent_io,
+                "revision": self.revision}
 
 
 def _roles_allow(allowed: frozenset[str] | None, roles: Iterable[str]) -> bool:
@@ -344,7 +346,7 @@ class UriBus:
     def close(self) -> None:
         for fn in self._unsubs: fn()
         self._unsubs.clear()
-    def register_handler(self, uri_pattern: str, fn: Callable[[dict[str, Any], CommandEnvelope], Any], *, allowed_roles: Iterable[str] | None = None, sensitivity: str = "internal", placement_mode: str = "any", store_result_in_vault: bool = False, reconcile_fn: Callable[[dict[str, Any], CommandEnvelope], tuple[bool, Any]] | None = None, concurrent_io: bool = False, ephemeral_if: Callable[[Any], bool] | None = None) -> None:
+    def register_handler(self, uri_pattern: str, fn: Callable[[dict[str, Any], CommandEnvelope], Any], *, allowed_roles: Iterable[str] | None = None, sensitivity: str = "internal", placement_mode: str = "any", store_result_in_vault: bool = False, reconcile_fn: Callable[[dict[str, Any], CommandEnvelope], tuple[bool, Any]] | None = None, concurrent_io: bool = False, ephemeral_if: Callable[[Any], bool] | None = None, revision: str | None = None) -> None:
         """Register a handler pattern on this node; an exact duplicate pattern is refused.
 
         `_match_handler` resolves a call to the first matching pattern, so a second
@@ -358,14 +360,21 @@ class UriBus:
         `forbidWildcardRoles`: `_authorize_local` treats `"*"` in an allowlist as "every
         role passes", which is an allowlist nobody wrote. `allowed_roles=None` keeps its
         existing meaning (no role restriction) and is a separate, recorded gap.
+
+        `revision` names the operation contract this handler implements (BUS-02). It is
+        bound into every idempotency digest, so a key settled under one revision is a
+        conflict, never a replay, under another. `None` keeps the pre-revision digest and
+        therefore every receipt recorded before revisions existed.
         """
         roles = None if allowed_roles is None else frozenset(allowed_roles)
+        if revision is not None and (not isinstance(revision, str) or not revision.strip() or any(ord(ch) < 32 for ch in revision)):
+            raise UriBusError("INVALID_REVISION", f"handler pattern {uri_pattern} has an invalid revision")
         with self._lock:
             if roles is not None and "*" in roles:
                 raise UriBusError("WILDCARD_ROLE_FORBIDDEN", f"handler pattern {uri_pattern} declares the wildcard role '*'")
             if any(handler["pattern"] == uri_pattern for handler in self._handlers):
                 raise UriBusConflictError("HANDLER_EXISTS", f"handler pattern {uri_pattern} is already registered on {self.node_id}")
-            self._handlers.append({"pattern": uri_pattern, "fn": fn, "roles": roles, "sensitivity": sensitivity, "placement_mode": placement_mode, "store_result_in_vault": bool(store_result_in_vault), "reconcile_fn": reconcile_fn, "concurrent_io": bool(concurrent_io), "ephemeral_if": ephemeral_if})
+            self._handlers.append({"pattern": uri_pattern, "fn": fn, "roles": roles, "sensitivity": sensitivity, "placement_mode": placement_mode, "store_result_in_vault": bool(store_result_in_vault), "reconcile_fn": reconcile_fn, "concurrent_io": bool(concurrent_io), "ephemeral_if": ephemeral_if, "revision": revision})
 
     def mark_concurrent_io(self, *uri_patterns: str, concurrent_io: bool = True) -> int:
         targets = frozenset(uri_patterns)
@@ -381,7 +390,7 @@ class UriBus:
         return HandlerInfo(pattern=handler["pattern"], roles=handler["roles"], sensitivity=handler["sensitivity"],
                            placement_mode=handler["placement_mode"],
                            store_result_in_vault=bool(handler["store_result_in_vault"]),
-                           concurrent_io=bool(handler["concurrent_io"]))
+                           concurrent_io=bool(handler["concurrent_io"]), revision=handler.get("revision"))
 
     def handler_patterns(self) -> tuple[str, ...]:
         """Sorted registered patterns; a consistent snapshot taken under the registry lock."""
@@ -410,6 +419,15 @@ class UriBus:
 
     def _match_handler(self, uri_raw: str) -> dict[str, Any] | None:
         with self._lock: return next((h for h in self._handlers if uri_matches(uri_raw, (h["pattern"],))), None)
+    @staticmethod
+    def _input_digest(op_uri: OperationUri, args: dict[str, Any], handler: dict[str, Any] | None) -> str:
+        """Idempotency input digest: URI and arguments, plus the operation revision when declared."""
+        revision = handler.get("revision") if handler is not None else None
+        bound: dict[str, Any] = {"uri": op_uri.raw, "args": args}
+        if revision is not None:
+            bound["revision"] = revision
+        return hashlib.sha256(canonical_bus_bytes(bound)).hexdigest()
+
     def _idem_id(self, tenant: str, actor: str, uri_raw: str, key: str) -> str:
         return hashlib.sha256(f"{tenant}\x00{actor}\x00{uri_raw}\x00{key}".encode("utf-8")).hexdigest()[:24]
     def _idem_lock(self, idem_id: str) -> threading.Lock:
@@ -528,13 +546,22 @@ class UriBus:
     def try_fast_replay(
         self, uri: str | OperationUri, arguments: dict[str, Any] | None = None, *,
         actor: str = "system", tenant: str | None = None, idempotency_key: str | None = None, conn: Any = None,
+        roles: Iterable[str] = (),
     ) -> dict[str, Any] | None:
-        """Serve clean settled idempotent replays without opening a writer transaction."""
+        """Serve clean settled idempotent replays without opening a writer transaction.
+
+        A replay is re-authorized against the handler as registered now (BUS-02): a caller
+        whose role no longer passes gets FORBIDDEN, not the earlier result. Without a local
+        handler there is nothing to authorize against, so the caller takes the full path.
+        """
         if not idempotency_key: return None
         op_uri = uri if isinstance(uri, OperationUri) else OperationUri.parse(uri)
+        handler = self._match_handler(op_uri.raw)
+        if handler is None: return None
+        self._authorize_local(op_uri, handler, roles)
         eff_tenant, args = tenant or self.tenant, dict(arguments or {})
         enforce_inline_payload_limit(args, max_bytes=self.max_args_bytes)
-        input_digest = hashlib.sha256(canonical_bus_bytes({"uri": op_uri.raw, "args": args})).hexdigest()
+        input_digest = self._input_digest(op_uri, args, handler)
         claim = self._idempotency._fast_settled_replay(self._idem_id(eff_tenant, actor, op_uri.raw, idempotency_key), input_digest, conn=conn)
         if claim is None or claim.receipt is None: return None
         if failure := _replayed_typed_error(claim.receipt): raise failure
@@ -555,7 +582,7 @@ class UriBus:
         if eff_sens in {"restricted", "secret"} and not placement_mode and eff_place == "any": eff_place = "local-only"
         if eff_place == "local-only" and self.site == "cloud" and (handler is not None or _remote_hop or self.transport is None or plan_only):
             raise UriBusPlacementError("PLACEMENT_LOCAL_ONLY", f"{op_uri.raw} cannot execute on cloud node")
-        input_digest = hashlib.sha256(canonical_bus_bytes({"uri": op_uri.raw, "args": args})).hexdigest()
+        input_digest = self._input_digest(op_uri, args, handler)
         idem_id = self._idem_id(eff_tenant, actor, op_uri.raw, idempotency_key) if idempotency_key else None
         with (self._idem_lock(idem_id) if idem_id is not None else nullcontext()):
             return self._dispatch_call(
@@ -575,9 +602,8 @@ class UriBus:
         if handler is None and not _remote_hop and self.transport is not None and not plan_only:
             fwd = {"uri": op_uri.raw, "arguments": args, "actor": actor, "roles": list(roles), "tenant": eff_tenant, "idempotency_key": idempotency_key, "sensitivity": sensitivity, "placement_mode": placement_mode, "causation_id": causation_id, "parent_run_id": parent_run_id}
             return self.transport.request(poa_bus_subject(op_uri, eff_tenant), self.signer.sign(fwd) if self.signer else fwd)
-        if idem_id is not None and (replayed := self._existing_settled_receipt(idem_id, input_digest)) is not None:
-            return replayed
         try:
+            # Re-authorize before any replay (BUS-02): a settled receipt is not a standing grant.
             self._authorize_local(op_uri, handler, roles)
         except UriBusError as exc:
             self._record_preflight_refusal(
@@ -593,6 +619,8 @@ class UriBus:
                 parent_run_id=parent_run_id,
             )
             raise
+        if idem_id is not None and (replayed := self._existing_settled_receipt(idem_id, input_digest)) is not None:
+            return replayed
         command_id = uuid.uuid4().hex
         plan_id = f"uribus-plan-{command_id[:16]}"
         plan_rec = UrtEventRecord(event_id=plan_id, kind="intent", source="uribus", urt=UrtTime(at_us=_now_us()), uri=op_uri, status="planned", stage="commissioned", actor=actor, sensitivity=eff_sens, owner_principal=actor, causation_id=causation_id, run_id=command_id, parent_run_id=parent_run_id or command_id, summary=f"PLAN {op_uri.raw}", metadata={"tenant": eff_tenant, "arguments": args, "roles": list(roles), "idempotency_key": idempotency_key, "idem_id": idem_id, "input_digest": input_digest, "placement_mode": eff_place}, custody=Custody(commissioned_by=actor, executed_by=f"uribus:{self.node_id}"))

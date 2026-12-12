@@ -9,7 +9,7 @@ import pytest
 from urtlog import AccessContext, UnifiedRegistry, UrnVault, UrtLogStore, UrtServiceFacade
 from urtlog.resource_access import export_resource_access_catalog
 from urtlog.uribus import UriBusAuthError
-from urtlog.uribus_delivery import DELIVERY_CATALOG, DELIVERY_CLASSIFY, DELIVERY_HANDLERS, DELIVERY_TRIAGE, classify_delivery
+from urtlog.uribus_delivery import DELIVERY_CATALOG, DELIVERY_CLASSIFY, DELIVERY_HANDLERS, DELIVERY_TRIAGE, _catalog, classify_delivery
 
 
 SUBJECT = {"repository": "semcod/planfile", "pull_request": 517, "head_sha": "a" * 40, "base_sha": "b" * 40}
@@ -151,3 +151,55 @@ def test_facade_exports_read_only_procedures_and_groups(tmp_path):
         assert not facade.uribus_call(ctx, {"uri": DELIVERY_TRIAGE, "arguments": {"items": [first, first]}})["ok"]
         with pytest.raises(UriBusAuthError, match="FORBIDDEN"):
             facade.uribus_call(_ctx("viewer"), {"uri": DELIVERY_CLASSIFY, "arguments": first})
+
+
+def test_unrecognized_state_is_quarantined_after_known_blockers():
+    payload = request(github="open", checks="failed", planfile="teleported")
+    result = classify_delivery(payload)
+    findings = {item["source"]: item for item in result["findings"]}
+    assert findings["checks"]["reason_code"] == "required_checks_failed"
+    assert findings["planfile"] == {
+        "source": "planfile", "phase": "observation", "state": "unknown",
+        "reason_code": "delivery_state_unrecognized", "owner": "observer", "next_action": "register_state_alias",
+    }
+    assert result["observations"]["planfile"]["state"] == "teleported"
+    assert result["observations"]["planfile"]["state_unknown"] is True
+    assert result["execution_authorized"] is False
+    assert len(result["catalog_digest"]) == 64
+
+
+def test_unrecognized_state_alone_is_the_primary_finding():
+    result = classify_delivery(request(github="OPEN", planfile="teleported"))
+    assert result["observations"]["github"]["state"] == "open"
+    assert result["primary"]["reason_code"] == "delivery_state_unrecognized"
+    assert result["primary"]["source"] == "planfile"
+    assert result["primary"]["state"] == "unknown"
+
+
+def test_observation_extensions_are_digested_not_echoed():
+    payload = request(github="open")
+    payload["observations"]["github"]["detail"] = {"alias": "x", "attempt": 2}
+    result = classify_delivery(payload)
+    observation = result["observations"]["github"]
+    assert observation["extensions"]["keys"] == ["detail"]
+    assert len(observation["extensions"]["sha256"]) == 64
+    assert "detail" not in observation
+    assert observation["state_unknown"] is False
+
+
+def test_extension_budget_fails_closed():
+    payload = request(github="open")
+    payload["observations"]["github"].update({f"k{index}": "v" for index in range(33)})
+    with pytest.raises(ValueError, match="too many extension fields"):
+        classify_delivery(payload)
+    payload = request(github="open")
+    payload["observations"]["github"]["huge"] = "x" * 4097
+    with pytest.raises(ValueError, match="byte budget"):
+        classify_delivery(payload)
+
+
+def test_catalog_exposes_digest_and_unknown_state_policy():
+    catalog = _catalog({})
+    assert catalog["version"] == "uritime.uribus.delivery-catalog/v1"
+    assert catalog["digest"] == classify_delivery(request(github="open"))["catalog_digest"]
+    assert catalog["extension_fields"]["unknown_state"]["reason_code"] == "delivery_state_unrecognized"

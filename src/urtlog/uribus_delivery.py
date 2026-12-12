@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections import defaultdict
 from dataclasses import asdict, dataclass
@@ -15,6 +17,9 @@ DELIVERY_TRIAGE = "proc://uribus/delivery/triage"
 DELIVERY_HANDLERS = (DELIVERY_CATALOG, DELIVERY_CLASSIFY, DELIVERY_TRIAGE)
 
 _MAX_BATCH = 25
+_MAX_EXTENSION_FIELDS = 32
+_MAX_EXTENSION_BYTES = 4096
+_CATALOG_VERSION = "uritime.uribus.delivery-catalog/v1"
 _REPOSITORY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}")
 _SHA = re.compile(r"[a-f0-9]{40}")
 _EVIDENCE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9:/._#-]{0,255}")
@@ -99,7 +104,8 @@ _MERGE_PROVENANCE = {
 }
 _READINESS = Finding("publication", "ready", "publication_evidence_ready", "validator", "reconcile_publication")
 _INCOMPLETE = Finding("observation", "unknown", "delivery_evidence_incomplete", "observer", "refresh_observations")
-_STATE_ORDER = {"blocked": 0, "running": 1, "waiting": 2}
+_UNKNOWN_STATE = Finding("observation", "unknown", "delivery_state_unrecognized", "observer", "register_state_alias")
+_STATE_ORDER = {"blocked": 0, "running": 1, "waiting": 2, "unknown": 3}
 
 
 def _object(value: Any, required: set[str], optional: set[str], name: str) -> dict[str, Any]:
@@ -122,18 +128,40 @@ def _subject(value: Any) -> dict[str, Any]:
 
 
 def _observation(source: str, raw: Any) -> dict[str, Any]:
-    raw = _object(raw, {"subject", "state", "observed_at"}, {"evidence_ref"}, "observation")
+    if not isinstance(raw, dict) or not {"subject", "state", "observed_at"} <= raw.keys():
+        raise ValueError("invalid observation fields")
+    extras = {key: value for key, value in raw.items()
+              if key not in {"subject", "state", "observed_at", "evidence_ref"}}
+    if len(extras) > _MAX_EXTENSION_FIELDS:
+        raise ValueError("observation has too many extension fields")
+    encoded_extras = json.dumps(extras, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                                default=str).encode("utf-8")
+    if len(encoded_extras) > _MAX_EXTENSION_BYTES:
+        raise ValueError("observation extension fields exceed the byte budget")
     state, observed_at = raw["state"], raw["observed_at"]
-    if not isinstance(state, str) or state not in _RULES[source]:
-        raise ValueError(f"unknown observation state for {source}")
+    if (not isinstance(state, str) or not 1 <= len(state.strip()) <= 120
+            or any(character < " " or character == "\x7f" for character in state)):
+        raise ValueError("observation state must be a bounded printable string")
+    folded = state.strip().casefold()
+    rules = _RULES[source]
+    known = folded in rules
+    state = folded if known else state.strip()
     if not isinstance(observed_at, str) or not 20 <= len(observed_at) <= 35 or not observed_at.endswith("Z"):
         raise ValueError("observed_at must be a UTC timestamp ending in Z")
     datetime.fromisoformat(observed_at)
+    observation: dict[str, Any] = {
+        "subject": _subject(raw["subject"]),
+        "state": state,
+        "observed_at": observed_at,
+        "state_unknown": not known,
+        "extensions": {"keys": sorted(extras), "sha256": hashlib.sha256(encoded_extras).hexdigest()},
+    }
     if "evidence_ref" in raw:
         reference = raw["evidence_ref"]
         if not isinstance(reference, str) or not _EVIDENCE_REF.fullmatch(reference):
             raise ValueError("evidence_ref must be a bounded reference")
-    return {**raw, "subject": _subject(raw["subject"])}
+        observation["evidence_ref"] = reference
+    return observation
 
 
 def classify_delivery(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -171,12 +199,16 @@ def classify_delivery(arguments: dict[str, Any]) -> dict[str, Any]:
         for source, observation in current.items():
             if source == "planfile_queue" and not needs_queue:
                 continue
+            if observation.get("state_unknown"):
+                findings.append((source, _UNKNOWN_STATE))
+                continue
             finding = _RULES[source][observation["state"]]
             if finding is not None:
                 findings.append((source, finding))
         # A draft or conflict must be dealt with before publishing. Otherwise
-        # expose each blocker before reporting running and waiting stages.
-        findings.sort(key=lambda item: (-1 if item[0] == "github" else _STATE_ORDER[item[1].state]))
+        # expose each blocker before reporting running and waiting stages; an
+        # unrecognized producer state is quarantined after known blockers.
+        findings.sort(key=lambda item: (-1 if item[0] == "github" else _STATE_ORDER.get(item[1].state, 3)))
         if github_state is None:
             findings.insert(0, ("classification", _INCOMPLETE))
         elif not findings:
@@ -194,18 +226,40 @@ def classify_delivery(arguments: dict[str, Any]) -> dict[str, Any]:
         "observations": current,
         "stale_observations": stale,
         "publication_mode": _MERGE_PROVENANCE.get(github_state),
+        "catalog_version": _CATALOG_VERSION,
+        "catalog_digest": _catalog_digest(),
         "execution_authorized": False,
     }
+
+
+def _catalog_digest() -> str:
+    payload = {
+        "version": _CATALOG_VERSION,
+        "sources": {
+            source: {state: asdict(finding) if finding else None for state, finding in rules.items()}
+            for source, rules in _RULES.items()
+        },
+        "merge_provenance": dict(_MERGE_PROVENANCE),
+        "unknown_state": asdict(_UNKNOWN_STATE),
+        "max_extension_fields": _MAX_EXTENSION_FIELDS,
+        "max_extension_bytes": _MAX_EXTENSION_BYTES,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _catalog(arguments: dict[str, Any]) -> dict[str, Any]:
     _object(arguments, set(), set(), "catalog request")
     return {
         "schema": "uritime.uribus.delivery-catalog/v1",
+        "version": _CATALOG_VERSION,
+        "digest": _catalog_digest(),
         "procedures": list(DELIVERY_HANDLERS),
         "subject_fields": ["repository", "pull_request", "head_sha", "base_sha"],
         "observation_fields": ["subject", "state", "observed_at"],
         "optional_observation_fields": ["evidence_ref"],
+        "extension_fields": {"max_fields": _MAX_EXTENSION_FIELDS, "max_bytes": _MAX_EXTENSION_BYTES,
+                             "unknown_state": asdict(_UNKNOWN_STATE)},
         "sources": {
             source: {state: asdict(finding) if finding else None for state, finding in rules.items()}
             for source, rules in _RULES.items()

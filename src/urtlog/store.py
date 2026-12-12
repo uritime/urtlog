@@ -386,10 +386,7 @@ class UrtLogStore:
         # Persistent evidence readers outlive the writer connection otherwise
         # (one per thread that read, pinned to this path). They are shared by
         # every store on the path, so only the last close releases them.
-        reader_owner = bool(getattr(self, "_reader_owner", False))
-        if reader_owner:
-            self._reader_owner = False
-        sqlite_lifecycle.close_connection(self.conn, db_path=self.db_path, reader_owner=reader_owner)
+        sqlite_lifecycle.close_store(self)
 
     def __enter__(self) -> "UrtLogStore":
         return self

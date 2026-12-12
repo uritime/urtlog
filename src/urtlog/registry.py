@@ -167,10 +167,7 @@ class UnifiedRegistry:
         self.inline_wal_checkpoint: bool = True
 
     def close(self) -> None:
-        reader_owner = bool(getattr(self, "_reader_owner", False))
-        if reader_owner:
-            self._reader_owner = False
-        sqlite_lifecycle.close_connection(self.conn, db_path=self.db_path, reader_owner=reader_owner)
+        sqlite_lifecycle.close_store(self)
 
     @contextmanager
     def _reader_connection(self):

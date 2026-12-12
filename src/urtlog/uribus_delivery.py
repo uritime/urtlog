@@ -10,6 +10,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
 
+from .uribus_validation import require_object as _object
+
 
 DELIVERY_CATALOG = "proc://uribus/delivery/catalog"
 DELIVERY_CLASSIFY = "proc://uribus/delivery/classify"
@@ -135,12 +137,6 @@ _READINESS = Finding("publication", "ready", "publication_evidence_ready", "vali
 _INCOMPLETE = Finding("observation", "unknown", "delivery_evidence_incomplete", "observer", "refresh_observations")
 _UNKNOWN_STATE = Finding("observation", "unknown", "delivery_state_unrecognized", "observer", "register_state_alias")
 _STATE_ORDER = {"blocked": 0, "running": 1, "waiting": 2, "unknown": 3}
-
-
-def _object(value: Any, required: set[str], optional: set[str], name: str) -> dict[str, Any]:
-    if not isinstance(value, dict) or not required <= value.keys() or value.keys() - required - optional:
-        raise ValueError(f"invalid {name} fields")
-    return value
 
 
 def _subject(value: Any) -> dict[str, Any]:

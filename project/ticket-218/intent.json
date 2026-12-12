@@ -1,0 +1,33 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-218",
+  "summary": "Clean the deep reDUP micro-duplicates",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P3",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-218/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/benchmark_readers.py",
+    "src/urtlog/sqlite_lifecycle.py",
+    "src/urtlog/uribus_client.py",
+    "src/urtlog/uribus_delivery.py",
+    "src/urtlog/uribus_validation.py",
+    "src/urtlog/uribus_vocabulary.py",
+    "src/urtlog/values.py",
+    "tests/test_sqlite_reader_isolation.py",
+    "src/urtlog/registry.py",
+    "src/urtlog/store.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

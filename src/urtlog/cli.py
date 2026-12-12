@@ -637,7 +637,8 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 res = advisor.decide_next_operation(ctx, args.goal, repository=args.repo, op_prefix=args.op_prefix)
                 if args.explain_candidates:
-                    res["candidate_diagnostics"] = res_diag
+                    res["candidate_diagnostics"] = res_diag.get("counts", res_diag)
+                    res["candidate_samples"] = res_diag.get("samples", {})
                 print(json.dumps(res, indent=2, ensure_ascii=False))
                 return 0
         if args.cmd == "serve-rest":

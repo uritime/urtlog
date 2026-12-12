@@ -26,6 +26,7 @@ from .dsl import (
     res_prefix_path,
 )
 from .security import AccessAuditEntry, AccessContext, SecurityPolicy
+from .page_cursor import CursorError, decode_cursor, encode_cursor
 
 _SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -711,7 +712,122 @@ class UrtLogStore:
         limit: int = 100,
         order_asc: bool = False,
     ) -> list[dict[str, Any]]:
-        """Query events using O(log N) B-tree prefix ranges and multi-dimensional filters under caller ACLs."""
+        """Query events using O(log N) B-tree prefix ranges and multi-dimensional filters under caller ACLs.
+
+        ACL filtering happens before the limit (BUS-03): rows the caller cannot see never
+        consume the page, so an accessible record is never hidden behind inaccessible ones.
+        """
+        filters = {name: value for name, value in (
+            ("kind", kind),
+            ("source", source),
+            ("repository", repository),
+            ("uri_scheme", uri_scheme),
+            ("uri_service", uri_service),
+            ("uri_process", uri_process),
+            ("uri_action", uri_action),
+            ("op_prefix", op_prefix),
+            ("res_prefix", res_prefix),
+            ("time_prefix", time_prefix),
+            ("call_prefix", call_prefix),
+            ("stage", stage),
+            ("log_type", log_type),
+            ("run_id", run_id),
+            ("commissioned_by", commissioned_by),
+            ("status", status),
+            ("outcomes_only", outcomes_only),
+            ("input_urn", input_urn),
+            ("output_urn", output_urn),
+            ("since_us", since_us),
+            ("until_us", until_us),
+            ("text_query", text_query),
+        )}
+        items, _ = self._query_scan(ctx, filters, limit=limit, order_asc=order_asc, after=None)
+        return items
+
+    QUERY_FILTERS = frozenset((
+        "kind",
+        "source",
+        "repository",
+        "uri_scheme",
+        "uri_service",
+        "uri_process",
+        "uri_action",
+        "op_prefix",
+        "res_prefix",
+        "time_prefix",
+        "call_prefix",
+        "stage",
+        "log_type",
+        "run_id",
+        "commissioned_by",
+        "status",
+        "outcomes_only",
+        "input_urn",
+        "output_urn",
+        "since_us",
+        "until_us",
+        "text_query",
+    ))
+
+    @staticmethod
+    def _normalized_filters(filters: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in sorted(filters.items()) if v is not None and v is not False and v != ""}
+
+    def query_page(
+        self, ctx: AccessContext, *, cursor: str | None = None, limit: int = 100, order_asc: bool = False,
+        **filters: Any,
+    ) -> dict[str, Any]:
+        """One ACL-filtered page plus an opaque `next_cursor` (None when the listing is exhausted).
+
+        The cursor is bound to these filters, the sort order and the caller's grant; see
+        `urtlog.page_cursor`. Keyset order is (at_us, seq), so pages never repeat or skip a
+        record that existed when the first page was read.
+        """
+        unknown = set(filters) - self.QUERY_FILTERS
+        if unknown:
+            raise TypeError(f"unknown query filters: {sorted(unknown)}")
+        bound = {"order": "asc" if order_asc else "desc", **self._normalized_filters(filters)}
+        after = None
+        if cursor:
+            position = decode_cursor(cursor, "urtlog.events", bound, ctx, arity=2)
+            if not all(isinstance(v, int) and not isinstance(v, bool) for v in position):
+                raise CursorError("cursor position is malformed")
+            after = (position[0], position[1])
+        items, last = self._query_scan(ctx, filters, limit=limit, order_asc=order_asc, after=after)
+        next_cursor = encode_cursor("urtlog.events", bound, ctx, list(last)) if last is not None else None
+        return {"schema": "urtlog.events.page/v1", "count": len(items), "items": items, "next_cursor": next_cursor}
+
+    def _query_scan(
+        self, ctx: AccessContext, filters: dict[str, Any], *, limit: int, order_asc: bool,
+        after: tuple[int, int] | None,
+    ) -> tuple[list[dict[str, Any]], tuple[int, int] | None]:
+        """Scan in keyset batches until `limit` visible records or the end; return them and the resume key.
+
+        The resume key is the position of the last *returned* record, and only when more rows
+        may follow, so it never points at a record the caller cannot see.
+        """
+        kind = filters.get("kind")
+        source = filters.get("source")
+        repository = filters.get("repository")
+        uri_scheme = filters.get("uri_scheme")
+        uri_service = filters.get("uri_service")
+        uri_process = filters.get("uri_process")
+        uri_action = filters.get("uri_action")
+        op_prefix = filters.get("op_prefix")
+        res_prefix = filters.get("res_prefix")
+        time_prefix = filters.get("time_prefix")
+        call_prefix = filters.get("call_prefix")
+        stage = filters.get("stage")
+        log_type = filters.get("log_type")
+        run_id = filters.get("run_id")
+        commissioned_by = filters.get("commissioned_by")
+        status = filters.get("status")
+        outcomes_only = filters.get("outcomes_only")
+        input_urn = filters.get("input_urn")
+        output_urn = filters.get("output_urn")
+        since_us = filters.get("since_us")
+        until_us = filters.get("until_us")
+        text_query = filters.get("text_query")
         clauses: list[str] = []
         params: list[Any] = []
         joins: list[str] = []
@@ -789,33 +905,66 @@ class UrtLogStore:
             params.append(f'"{term}"' if re.fullmatch(r"\w+(?:-\w+)+", term) else text_query)
 
         order_dir = "ASC" if order_asc else "DESC"
+        cmp = ">" if order_asc else "<"
         select_prefix = "SELECT DISTINCT" if joins else "SELECT"
-        sql = f"{select_prefix} e.record_json, e.at_us, e.seq FROM events e " + " ".join(joins)
-        if clauses:
-            sql += " WHERE " + " AND ".join(clauses)
-        sql += f" ORDER BY e.at_us {order_dir}, e.seq {order_dir} LIMIT ?"
-        params.append(max(1, min(2000, int(limit))))
-
+        base_sql = f"{select_prefix} e.record_json, e.at_us, e.seq FROM events e " + " ".join(joins)
+        want = max(1, min(2000, int(limit)))
+        batch = max(64, min(2000, want * 4))
+        position = after
         results: list[dict[str, Any]] = []
-        for row in self.conn.execute(sql, params).fetchall():
-            rec = _record_from_json(row["record_json"])
-            projected = self.policy.project_record(rec, ctx)
-            if projected is not None:
-                if text_query and "uri" in (projected.get("redacted_fields") or ()):
-                    continue
-                if op_prefix and "uri" in (projected.get("redacted_fields") or ()):
-                    continue
-                if input_urn and not any(r.get("urn") == input_urn for r in projected["inputs"]):
-                    continue
-                if output_urn and not any(r.get("urn") == output_urn for r in projected["outputs"]):
-                    continue
-                if res_prefix and not any(
-                    (r.get("res_path") or "").startswith(res_prefix)
-                    for r in (*projected["inputs"], *projected["outputs"])
-                ):
+        last_returned: tuple[int, int] | None = None
+        exhausted = False
+        while len(results) < want:
+            page_clauses, page_params = list(clauses), list(params)
+            if position is not None:
+                page_clauses.append(f"(e.at_us, e.seq) {cmp} (?, ?)")
+                page_params.extend(position)
+            sql = base_sql
+            if page_clauses:
+                sql += " WHERE " + " AND ".join(page_clauses)
+            sql += f" ORDER BY e.at_us {order_dir}, e.seq {order_dir} LIMIT ?"
+            page_params.append(batch)
+            rows = self.conn.execute(sql, page_params).fetchall()
+            for index, row in enumerate(rows):
+                position = (int(row["at_us"]), int(row["seq"]))
+                projected = self._visible_projection(row, ctx, text_query=text_query, op_prefix=op_prefix,
+                                                     input_urn=input_urn, output_urn=output_urn,
+                                                     res_prefix=res_prefix)
+                if projected is None:
                     continue
                 results.append(projected)
-        return results
+                last_returned = position
+                if len(results) >= want:
+                    exhausted = index == len(rows) - 1 and len(rows) < batch
+                    break
+            else:
+                if len(rows) < batch:
+                    exhausted = True
+                    break
+        return results, (None if exhausted or len(results) < want else last_returned)
+
+    def _visible_projection(
+        self, row: Any, ctx: AccessContext, *, text_query: str | None, op_prefix: str | None,
+        input_urn: str | None, output_urn: str | None, res_prefix: str | None,
+    ) -> dict[str, Any] | None:
+        rec = _record_from_json(row["record_json"])
+        projected = self.policy.project_record(rec, ctx)
+        if projected is None:
+            return None
+        if text_query and "uri" in (projected.get("redacted_fields") or ()):
+            return None
+        if op_prefix and "uri" in (projected.get("redacted_fields") or ()):
+            return None
+        if input_urn and not any(r.get("urn") == input_urn for r in projected["inputs"]):
+            return None
+        if output_urn and not any(r.get("urn") == output_urn for r in projected["outputs"]):
+            return None
+        if res_prefix and not any(
+            (r.get("res_path") or "").startswith(res_prefix)
+            for r in (*projected["inputs"], *projected["outputs"])
+        ):
+            return None
+        return projected
 
     def get_record(self, event_id: str) -> UrtEventRecord | None:
         with self._evidence_reader() as reader:

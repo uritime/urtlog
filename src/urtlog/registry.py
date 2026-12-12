@@ -24,6 +24,7 @@ from .adapters import PolyglotUriCatalog
 from .dsl import OperationUri, format_utc_us, parse_utc_us, prefix_upper_bound, res_prefix_path
 from .poa_catalog import ADVISORY_EFFECTS, ISSUER, fetch_poa_catalog, validate_snapshot
 from .security import AccessContext, SecurityPolicy, UrnVault
+from .page_cursor import CursorError, decode_cursor, encode_cursor
 from .store import (
     _VALID_WAL_CHECKPOINT_MODES,
     UrtLogStore,
@@ -616,7 +617,44 @@ class UnifiedRegistry:
         text: str | None = None,
         limit: int = 64,
     ) -> list[dict[str, Any]]:
-        """ACL-filtered, O(log N) prefix-tree search across URI processes, URL services, and URN resources."""
+        """ACL-filtered, O(log N) prefix-tree search across URI processes, URL services, and URN resources.
+
+        Filters and ACLs apply before the limit (BUS-03), identically for URI, URL and URN
+        entries, so a visible entry is never hidden behind filtered or inaccessible ones.
+        """
+        filters = {"kind": kind, "prefix": prefix, "system": system, "effect": effect,
+                   "only_available": only_available, "only_canonical": only_canonical,
+                   "exclude_observed": exclude_observed, "text": text}
+        items, _ = self._search_scan(ctx, filters, limit=limit, after=None)
+        return items
+
+    SEARCH_FILTERS = frozenset({"kind", "prefix", "system", "effect", "only_available", "only_canonical",
+                                "exclude_observed", "text"})
+
+    def search_page(self, ctx: AccessContext, *, cursor: str | None = None, limit: int = 64,
+                    **filters: Any) -> dict[str, Any]:
+        """One ACL-filtered registry page plus an opaque `next_cursor`; keyset (kind, path_key, entry_id)."""
+        unknown = set(filters) - self.SEARCH_FILTERS
+        if unknown:
+            raise TypeError(f"unknown registry filters: {sorted(unknown)}")
+        bound = {k: v for k, v in sorted(filters.items()) if v is not None and v is not False and v != ""}
+        after = None
+        if cursor:
+            position = decode_cursor(cursor, "urtlog.registry", bound, ctx, arity=3)
+            if not all(isinstance(v, str) for v in position):
+                raise CursorError("cursor position is malformed")
+            after = (position[0], position[1], position[2])
+        items, last = self._search_scan(ctx, filters, limit=limit, after=after)
+        next_cursor = encode_cursor("urtlog.registry", bound, ctx, list(last)) if last is not None else None
+        return {"schema": "urtlog.registry.page/v1", "count": len(items), "items": items, "next_cursor": next_cursor}
+
+    def _search_scan(
+        self, ctx: AccessContext, filters: dict[str, Any], *, limit: int, after: tuple[str, str, str] | None,
+    ) -> tuple[list[dict[str, Any]], tuple[str, str, str] | None]:
+        kind, prefix, system = filters.get("kind"), filters.get("prefix"), filters.get("system")
+        effect, text = filters.get("effect"), filters.get("text")
+        only_available, only_canonical = bool(filters.get("only_available")), bool(filters.get("only_canonical"))
+        exclude_observed = bool(filters.get("exclude_observed"))
         clauses: list[str] = []
         params: list[Any] = []
         if kind:
@@ -634,59 +672,78 @@ class UnifiedRegistry:
             clauses.append("kind != 'uri' AND canonical = 1")
         if exclude_observed:
             clauses.append("revision != 'observed' AND entry_id NOT LIKE 'observed:%'")
-        sql = "SELECT entry_json FROM registry_entries"
-        if clauses:
-            sql += " WHERE " + " AND ".join(clauses)
-        sql += " ORDER BY kind ASC, path_key ASC LIMIT ?"
-        params.append(max(1, min(3072, int(limit) * 3)))
 
+        want = max(1, min(3072, int(limit)))
+        batch = max(64, min(3072, want * 3))
         q_lower = text.strip().lower() if text else None
         now = _utc_now_us()
+        position = after
         out: list[dict[str, Any]] = []
-        for row in self.conn.execute(sql, params).fetchall():
-            item = json.loads(row["entry_json"])
-            if item["kind"] == "uri":
-                item["available"] = item["canonical"] = False
-            if only_available and item.get("expires_at") is not None:
-                try:
-                    if parse_utc_us(item["expires_at"]) <= now:
-                        continue
-                except (ValueError, TypeError, AttributeError):
+        last_returned: tuple[str, str, str] | None = None
+        exhausted = False
+        while len(out) < want:
+            page_clauses, page_params = list(clauses), list(params)
+            if position is not None:
+                page_clauses.append("(kind, path_key, entry_id) > (?, ?, ?)")
+                page_params.extend(position)
+            sql = "SELECT entry_id, kind, path_key, entry_json FROM registry_entries"
+            if page_clauses:
+                sql += " WHERE " + " AND ".join(page_clauses)
+            sql += " ORDER BY kind ASC, path_key ASC, entry_id ASC LIMIT ?"
+            page_params.append(batch)
+            rows = self.conn.execute(sql, page_params).fetchall()
+            for index, row in enumerate(rows):
+                position = (str(row["kind"]), str(row["path_key"]), str(row["entry_id"]))
+                item = self._visible_entry(row["entry_json"], ctx, only_available=only_available,
+                                           effect=effect, q_lower=q_lower, now=now)
+                if item is None:
                     continue
-            if effect and effect.lower() not in [e.lower() for e in item.get("effects") or ()]:
-                continue
-            if q_lower:
-                blob = " ".join(
-                    [
-                        item["address"],
-                        item["path_key"],
-                        item.get("description", ""),
-                        item.get("system", ""),
-                        " ".join(item.get("triggers") or ()),
-                    ]
-                ).lower()
-                if q_lower not in blob:
-                    continue
-            # Fail-closed ACL filtering on URI, URL and URN entries
-            if item["kind"] == "uri":
-                ok, _ = self.policy.can_view_uri(item["address"], item["sensitivity"], ctx, op_path=item["path_key"])
-                if not ok:
-                    continue
-            elif item["kind"] == "urn":
-                ok, _ = self.policy.can_view_urn(item["address"], item["sensitivity"], ctx, res_path=item["path_key"])
-                if not ok:
-                    continue
-            elif item["kind"] == "url":
-                ok, _ = self.policy.can_view_url(item["address"], item["sensitivity"], ctx, url_path=item["path_key"])
-                if not ok:
-                    continue
+                out.append(item)
+                last_returned = position
+                if len(out) >= want:
+                    exhausted = index == len(rows) - 1 and len(rows) < batch
+                    break
             else:
-                # An unknown kind is not evidence of visibility.
-                continue
-            out.append(item)
-            if len(out) >= limit:
-                break
-        return out
+                if len(rows) < batch:
+                    exhausted = True
+                    break
+        return out, (None if exhausted or len(out) < want else last_returned)
+
+    def _visible_entry(self, entry_json: str, ctx: AccessContext, *, only_available: bool, effect: str | None,
+                       q_lower: str | None, now: int) -> dict[str, Any] | None:
+        item = json.loads(entry_json)
+        if item["kind"] == "uri":
+            item["available"] = item["canonical"] = False
+        if only_available and item.get("expires_at") is not None:
+            try:
+                if parse_utc_us(item["expires_at"]) <= now:
+                    return None
+            except (ValueError, TypeError, AttributeError):
+                return None
+        if effect and effect.lower() not in [e.lower() for e in item.get("effects") or ()]:
+            return None
+        if q_lower:
+            blob = " ".join(
+                [
+                    item["address"],
+                    item["path_key"],
+                    item.get("description", ""),
+                    item.get("system", ""),
+                    " ".join(item.get("triggers") or ()),
+                ]
+            ).lower()
+            if q_lower not in blob:
+                return None
+        # Fail-closed ACL filtering, with the same rule shape for URI, URL and URN entries.
+        if item["kind"] == "uri":
+            ok, _ = self.policy.can_view_uri(item["address"], item["sensitivity"], ctx, op_path=item["path_key"])
+        elif item["kind"] == "urn":
+            ok, _ = self.policy.can_view_urn(item["address"], item["sensitivity"], ctx, res_path=item["path_key"])
+        elif item["kind"] == "url":
+            ok, _ = self.policy.can_view_url(item["address"], item["sensitivity"], ctx, url_path=item["path_key"])
+        else:
+            return None  # An unknown kind is not evidence of visibility.
+        return item if ok else None
 
     def export_poa_registry(
         self, ctx: AccessContext, *, catalog: PolyglotUriCatalog | None = None,

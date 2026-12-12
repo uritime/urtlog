@@ -422,8 +422,9 @@ class UrtServiceFacade:
                 limit=int(params.get("limit", 256)),
             )
         raw_avail = params["only_available"] if "only_available" in params else params.get("available_only")
-        items = self.registry.search(
+        page = self.registry.search_page(
             ctx,
+            cursor=params.get("cursor") or None,
             kind=params.get("kind"),
             prefix=params.get("prefix"),
             system=params.get("system"),
@@ -433,7 +434,8 @@ class UrtServiceFacade:
             text=params.get("query") or params.get("text"),
             limit=int(params.get("limit", 32)),
         )
-        return {"schema": "wellmanifest.mcp/search-result/v1", "count": len(items), "items": items}
+        return {"schema": "wellmanifest.mcp/search-result/v1", "count": page["count"], "items": page["items"],
+                "next_cursor": page["next_cursor"]}
 
     def task_plan(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
         dsl = str(params.get("dsl") or "").strip()
@@ -654,8 +656,9 @@ class UrtServiceFacade:
     def events_query(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
         since_raw = params.get("since")
         until_raw = params.get("until")
-        rows = self.store.query(
+        page = self.store.query_page(
             ctx,
+            cursor=params.get("cursor") or None,
             kind=params.get("kind"),
             source=params.get("source"),
             repository=params.get("repository") or params.get("repo"),
@@ -673,7 +676,7 @@ class UrtServiceFacade:
             text_query=params.get("text") or params.get("text_query"),
             limit=int(params.get("limit", 100)),
         )
-        return {"count": len(rows), "events": rows}
+        return {"count": page["count"], "events": page["items"], "next_cursor": page["next_cursor"]}
 
     def events_table(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
         since_raw = params.get("since")

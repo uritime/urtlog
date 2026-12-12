@@ -7,6 +7,7 @@ import subprocess
 
 import pytest
 
+from urtlog.deployment_plan import build_deployment_plan, machine_binding_digest
 from urtlog.release import main, stage_release
 
 
@@ -146,3 +147,65 @@ def test_canary_fails_if_staged_package_cannot_start(source, tmp_path, capsys):
     assert exc.value.code == 1
     assert capsys.readouterr().out == ""
     assert not list(tmp_path.glob(".urtlog-smoke-*"))
+
+
+@pytest.fixture
+def deployment_case(source, tmp_path):
+    repository, active_revision = source
+    definition = json.loads((Path(__file__).resolve().parents[1] / "deployment.json").read_text())
+    _git(repository, "remote", "add", "origin", definition["source"]["repository"])
+    rollback = tmp_path / "rollback"
+    stage_release(repository, active_revision, rollback)
+    (repository / "VERSION").write_text("0.4.2\n")
+    revision = _commit(repository)
+    _git(repository, "update-ref", "refs/remotes/origin/main", revision)
+    candidate = tmp_path / "candidate"
+    stage_release(repository, revision, candidate)
+    nodes = [
+        {**node, "machineDigest": machine_binding_digest(f"{index:032x}"), "unit": "uritime-urtlog-api.service"}
+        for index, node in enumerate(definition["automation"]["fleetTargets"], start=1)
+    ]
+    inventory = {"bindingRef": definition["target"]["bindingRef"], "nodes": nodes}
+    encoded = json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode()
+    return {
+        "repository": repository, "definition": definition, "inventory": inventory,
+        "trusted_digest": "sha256:" + hashlib.sha256(encoded).hexdigest(),
+        "node_ref": nodes[0]["nodeRef"], "machine_digest": nodes[0]["machineDigest"],
+        "revision": revision, "candidate": candidate, "active_revision": active_revision, "rollback": rollback,
+    }
+
+
+def test_deployment_plan_binds_verified_source_target_and_rollback(deployment_case):
+    plan = build_deployment_plan(**deployment_case)
+    assert plan["source"]["revision"] == deployment_case["revision"]
+    assert plan["source"]["entrypoint"] == "src/urtlog/cli.py"
+    assert plan["version"] == "0.4.2"
+    candidate_receipt = (deployment_case["candidate"] / "release.json").read_bytes()
+    assert plan["source"]["artifactDigest"] == "sha256:" + hashlib.sha256(candidate_receipt).hexdigest()
+    assert plan["target"]["bindingDigest"] == deployment_case["trusted_digest"]
+    assert plan["expectedActive"]["revision"] == deployment_case["active_revision"]
+    assert plan["execution_authorized"] is False
+    assert plan == build_deployment_plan(**deployment_case)
+
+    deployment_case["definition"]["strategy"]["minimumHealthySeconds"] += 1
+    updated = build_deployment_plan(**deployment_case)
+    assert updated["inputHash"] != plan["inputHash"]
+    assert updated["planHash"] != plan["planHash"]
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("trusted_digest", "Trusted binding digest"),
+        ("machine_digest", "does not match this host"),
+        ("rollback", "Release file differs from Git"),
+    ],
+)
+def test_deployment_plan_rejects_mismatched_inputs(deployment_case, field, message):
+    if field == "rollback":
+        (deployment_case["rollback"] / "src/urtlog/cli.py").write_text("modified")
+    else:
+        deployment_case[field] = "sha256:" + "0" * 64
+
+    with pytest.raises(ValueError, match=message):
+        build_deployment_plan(**deployment_case)

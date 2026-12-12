@@ -1,0 +1,85 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-198",
+  "summary": "BUS-02 revision-bound idempotency and reauthorized replay",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P0",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-198/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/server.py",
+    "src/urtlog/uribus.py",
+    "tests/test_uribus_handler_registry.py",
+    "tests/test_uribus_replay_reauthorization.py",
+    "tests/test_uribus.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "59530816a233de7364d2d818a71dbc7a431f8992",
+    "targetBranch": "main",
+    "outcome": "BUS-02: idempotency binds tenant, actor, operation revision and arguments; every replay (bus, fast path, HTTP) is re-authorized against the handler registered now; crash between PLAN and LOG is never re-executed silently.",
+    "nonGoals": [
+      "Uncertain-outcome receipts and circuit breakers (BUS-04)",
+      "External grant service integration (authority-lifecycle evaluator is a separate pack)",
+      "Re-signing or migrating stored receipts"
+    ],
+    "complexity": "M",
+    "estimatedMinutes": 90,
+    "budgets": {
+      "maxImplementationFiles": 6,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 2,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Authorize before replay in _dispatch_call, try_fast_replay(roles=) and the HTTP route; optional handler revision folded into the input digest only when declared, keeping legacy digests replayable.",
+      "components": [
+        {
+          "name": "uribus",
+          "paths": [
+            "src/urtlog/server.py",
+            "src/urtlog/uribus.py",
+            "tests/test_uribus_handler_registry.py",
+            "tests/test_uribus_replay_reauthorization.py",
+            "tests/test_uribus.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "register_handler(revision=) and HandlerInfo.revision",
+        "try_fast_replay(roles=) re-authorizes; replay without a current grant raises FORBIDDEN/NO_HANDLER"
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the pull request; base 59530816a233de7364d2d818a71dbc7a431f8992. Stored claims and receipts are unchanged; unversioned handlers use the pre-existing digest."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python -m pytest -q tests/test_uribus_replay_reauthorization.py tests/test_uribus.py tests/test_uribus_handler_registry.py",
+          "./project/governance-check.sh"
+        ],
+        "evidence": "Revoked role and narrowed handler refuse replay on bus and fast path; conflicting payload and changed revision give IDEMPOTENCY_CONFLICT; a subprocess crashing inside the handler leaves IN_PROGRESS, recovery skips it, the handler never re-runs; a persisted plan is recovered only by a caller holding the role."
+      }
+    ]
+  }
+}

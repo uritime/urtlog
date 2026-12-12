@@ -16,6 +16,7 @@ import threading
 from typing import Any, TextIO
 from urllib.parse import parse_qs, urlsplit
 
+from . import sqlite_lifecycle
 from .adapters import PolyglotUriCatalog
 from .approval_receipts import ApprovalReceiptRegistry
 from .decision import UrtDecisionAdvisor
@@ -55,7 +56,7 @@ from .table_view import (
     render_event_table,
     resolve_terminal_width,
 )
-from .uribus import PayloadTooLargeError, UriBus, UriBusAuthError, UriBusError
+from .uribus import PayloadTooLargeError, UriBus, UriBusError
 from .uribus_autonomy_diagnostics import AUTONOMY_DIAGNOSTICS_HANDLERS
 from .uribus_autonomy_status import AUTONOMY_STATUS_HANDLERS
 from .uribus_device_queue import DEVICE_QUEUE_HANDLERS
@@ -422,8 +423,9 @@ class UrtServiceFacade:
                 limit=int(params.get("limit", 256)),
             )
         raw_avail = params["only_available"] if "only_available" in params else params.get("available_only")
-        items = self.registry.search(
+        page = self.registry.search_page(
             ctx,
+            cursor=params.get("cursor") or None,
             kind=params.get("kind"),
             prefix=params.get("prefix"),
             system=params.get("system"),
@@ -433,7 +435,8 @@ class UrtServiceFacade:
             text=params.get("query") or params.get("text"),
             limit=int(params.get("limit", 32)),
         )
-        return {"schema": "wellmanifest.mcp/search-result/v1", "count": len(items), "items": items}
+        return {"schema": "wellmanifest.mcp/search-result/v1", "count": page["count"], "items": page["items"],
+                "next_cursor": page["next_cursor"]}
 
     def task_plan(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
         dsl = str(params.get("dsl") or "").strip()
@@ -654,8 +657,9 @@ class UrtServiceFacade:
     def events_query(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
         since_raw = params.get("since")
         until_raw = params.get("until")
-        rows = self.store.query(
+        page = self.store.query_page(
             ctx,
+            cursor=params.get("cursor") or None,
             kind=params.get("kind"),
             source=params.get("source"),
             repository=params.get("repository") or params.get("repo"),
@@ -673,7 +677,7 @@ class UrtServiceFacade:
             text_query=params.get("text") or params.get("text_query"),
             limit=int(params.get("limit", 100)),
         )
-        return {"count": len(rows), "events": rows}
+        return {"count": page["count"], "events": page["items"], "next_cursor": page["next_cursor"]}
 
     def events_table(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
         since_raw = params.get("since")
@@ -723,6 +727,24 @@ class _LoopbackHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 128
+
+    def process_request_thread(self, request, client_address):
+        """Reclaim this handler thread's persistent SQLite readers on exit.
+
+        ``sqlite_lifecycle.persistent_reader`` caches one reader per thread and
+        keeps a strong reference in its module-level registry. A connection runs
+        on its own thread here, so without this cleanup the reader outlives the
+        thread and every idempotent UriBus request leaks one or two SQLite
+        connections until the process exhausts its file-descriptor limit; the
+        server then busy-spins on failed ``accept`` calls.
+
+        A keep-alive connection still reuses its readers: cleanup runs only when
+        the connection thread ends.
+        """
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            sqlite_lifecycle.close_persistent_readers()
 
 
 def build_rest_server(
@@ -775,7 +797,7 @@ def build_rest_server(
             with replay_lock:
                 return facade.uribus.try_fast_replay(
                     uri, args or {}, actor=ctx.principal, tenant=body.get("tenant"),
-                    idempotency_key=idem_key, conn=replay_conn,
+                    idempotency_key=idem_key, conn=replay_conn, roles=ctx.roles,
                 )
         except sqlite3.Error:
             return None
@@ -786,12 +808,7 @@ def build_rest_server(
         uri = str(body.get("uri") or "").strip()
         if not uri:
             return
-        handler = facade.uribus._match_handler(uri)
-        if handler is None:
-            return
-        allowed, role_set = handler["roles"], set(ctx.roles)
-        if allowed is not None and "*" not in allowed and "system" not in role_set and not (allowed & role_set):
-            raise UriBusAuthError("FORBIDDEN", f"roles {sorted(role_set)} not allowed for {uri}")
+        facade.uribus.authorize_handler_roles(uri, ctx.roles)
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 15.0
@@ -916,9 +933,9 @@ def build_rest_server(
                 if parsed.path == "/v1/decide":
                     return self._send(200, facade.decide_d1(ctx, body, store_lock=req_lock))
                 if parsed.path == "/v1/uribus/call":
+                    _preflight_uribus_rbac(ctx, body)
                     if (fast := _try_fast_uribus_replay(ctx, body)) is not None:
                         return self._send(200, fast)
-                    _preflight_uribus_rbac(ctx, body)
                     return self._send(200, facade.uribus_call(ctx, body))
                 with req_lock:
                     if parsed.path == "/v1/events/dsl":

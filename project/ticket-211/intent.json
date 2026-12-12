@@ -1,0 +1,27 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-211",
+  "summary": "Share SQLite close and WAL checkpoint lifecycle",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-211/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/registry.py",
+    "src/urtlog/sqlite_lifecycle.py",
+    "src/urtlog/store.py",
+    "tests/test_sqlite_lifecycle_shared.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

@@ -13,7 +13,7 @@ SCHEMA = "oqllm.poa.catalog/v1"
 ISSUER = "oqllm/proxy"
 MAX_AGE_US = 300_000_000
 MAX_BYTES = 1024 * 1024
-ADVISORY_EFFECTS = frozenset({"pure", "read", "fs:read", "docker:read"})
+ADVISORY_EFFECTS = frozenset({"pure", "read", "fs:read", "docker:read", "view:render"})
 
 
 @dataclass(frozen=True)

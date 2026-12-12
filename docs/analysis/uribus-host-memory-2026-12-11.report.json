@@ -1,0 +1,158 @@
+{
+  "schema": "wellmanifest.report/manifest/v1",
+  "id": "uribus-host-memory-2026-12-11",
+  "version": 1,
+  "title": "Rozmiar szyny uribus i ochrona pamięci hosta po zawieszeniu 2026-12-11",
+  "owner": "uritime/urtlog",
+  "kind": "analysis",
+  "created": "2026-12-11",
+  "updated": "2026-12-11",
+  "review_after": "2027-01-11",
+  "status": "final",
+  "authority": "none",
+  "document": {
+    "path": "docs/analysis/uribus-host-memory-2026-12-11.md",
+    "index_path": "docs/README.md",
+    "sha256": "08c61d42be097fdfdc33727bcd06148de9fa9cb1deeb698fd9160044f526d145"
+  },
+  "scope": {
+    "repositories": [
+      "uritime/urtlog"
+    ],
+    "subjects": [
+      {
+        "id": "urtlog-retention",
+        "repository": "uritime/urtlog",
+        "revision": "dce45dc6e813f10a4c66672b5bdae89b31419832"
+      }
+    ],
+    "exclusions": [
+      "Paczka hosta twinerd/hostguard:infra/linux-host (#27); jej dowody należą do raportu właściciela.",
+      "Sygnały swap/PSI w hostguard i redukcja I/O w uncrash."
+    ]
+  },
+  "coverage": {
+    "state": "partial",
+    "unit": "sprawdzenie zakresu urtlog",
+    "expected": 3,
+    "observed": 3
+  },
+  "assessment": "failed",
+  "findings": [
+    {
+      "id": "bus-size",
+      "kind": "fact",
+      "text": "Polityka 12 h z wygasaniem archiwów po 3 dniach zmniejszyła kopię stanu z 2,3 GB do 639 MB, a szczytowe RSS z 1,5 GB do 573 MB.",
+      "evidence_ids": [
+        "retention-run"
+      ]
+    },
+    {
+      "id": "chain-record-missing",
+      "kind": "fact",
+      "text": "Weryfikacja żywej bazy kończy się na chain_seq 1 (URTLOG-CHAIN-RECORD-MISSING) przy 19 archiwach; problem jest wcześniejszy niż ta zmiana.",
+      "evidence_ids": [
+        "chain-verify"
+      ]
+    },
+    {
+      "id": "swap-cause",
+      "kind": "hypothesis",
+      "text": "Wzrost swapu wynika z około 250 procesów agentów i ponad 100 kontenerów, a nie z jednego wycieku.",
+      "evidence_ids": []
+    },
+    {
+      "id": "uncrash-sqlite-io",
+      "kind": "recommendation",
+      "text": "Wdrożyć semcod/uncrash#63: snapshot co 30 min czyta ponownie 1118 niezmienionych baz Antigravity (około 5,5 GiB).",
+      "evidence_ids": []
+    }
+  ],
+  "evidence": [
+    {
+      "id": "retention-run",
+      "kind": "test",
+      "subject_id": "urtlog-retention",
+      "reference": "artifact:sha256:e4a26ef6a6a79ac0a158b15aa23845d2a6aa3e2e7e1629a6495b20ae371e6e79",
+      "sha256": "e4a26ef6a6a79ac0a158b15aa23845d2a6aa3e2e7e1629a6495b20ae371e6e79"
+    },
+    {
+      "id": "chain-verify",
+      "kind": "test",
+      "subject_id": "urtlog-retention",
+      "reference": "artifact:sha256:cd749ff7abff5469452a7fb8e58bbabbeb4bbd9b6c7671d0cb71f91376b1702f",
+      "sha256": "cd749ff7abff5469452a7fb8e58bbabbeb4bbd9b6c7671d0cb71f91376b1702f"
+    },
+    {
+      "id": "report-scan",
+      "kind": "redaction",
+      "subject_id": "urtlog-retention",
+      "reference": "artifact:sha256:552c12e153690499f27d5c39a27ad797f4192c3d53f1aef69d2eae76d44e3e7e",
+      "sha256": "552c12e153690499f27d5c39a27ad797f4192c3d53f1aef69d2eae76d44e3e7e"
+    },
+    {
+      "id": "live-activation",
+      "kind": "test",
+      "subject_id": "urtlog-retention",
+      "reference": "artifact:sha256:8c5f77826249cd4a953fbdeeba86ba4d2b8306d16d24908bb65616452980d114",
+      "sha256": "8c5f77826249cd4a953fbdeeba86ba4d2b8306d16d24908bb65616452980d114"
+    }
+  ],
+  "checks": [
+    {
+      "name": "Retention policy on a copy of the live state",
+      "subject_id": "urtlog-retention",
+      "result": "PASS",
+      "reason": "Raport retencji: 163 078 zdarzeń zarchiwizowanych, 15 archiwów wygasłych, brak problemów z archiwami.",
+      "evidence_ids": [
+        "retention-run"
+      ]
+    },
+    {
+      "name": "Archive expiry active on the live host",
+      "subject_id": "urtlog-retention",
+      "result": "PASS",
+      "reason": "Wydanie dce45dc6-pr194: 15 archiwów wygasłych (297 MB), brak problemów, stan 771 MB.",
+      "evidence_ids": [
+        "live-activation"
+      ]
+    },
+    {
+      "name": "Live chain verification",
+      "subject_id": "urtlog-retention",
+      "result": "FAIL",
+      "reason": "Istniejący URTLOG-CHAIN-RECORD-MISSING od chain_seq 1; nie spowodowała go ta zmiana.",
+      "evidence_ids": [
+        "chain-verify"
+      ]
+    }
+  ],
+  "limitations": [
+    "Artefakty dowodowe leżą lokalnie w ignorowanych katalogach .subactor/recovery/ i są identyfikowane tylko skrótem.",
+    "Poprawki rollbacku paczki hosta nie są zmergowane; tickety hostguard 023 i 024 pozostają IN_PROGRESS."
+  ],
+  "next_actions": [
+    {
+      "description": "Rozliczyć zmergowane tickety hostguard 023/024 i przenieść poprawki rollbacku.",
+      "owner": "twinerd/hostguard",
+      "resume_when": "Rezerwacja ticket-024 zostanie zwolniona."
+    },
+    {
+      "description": "Ustalić decyzję naprawczą dla URTLOG-CHAIN-RECORD-MISSING.",
+      "owner": "uritime/urtlog",
+      "resume_when": "Ticket z decyzją kotwicy kompensacyjnej albo nowej epoki łańcucha."
+    }
+  ],
+  "redaction": {
+    "state": "checked",
+    "evidence_ids": [
+      "report-scan"
+    ]
+  },
+  "publication": {
+    "state": "local",
+    "revision": null,
+    "pull_request": null,
+    "evidence_ids": []
+  }
+}

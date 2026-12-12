@@ -1,7 +1,6 @@
 """Phase 1 read-only UriBus status handlers for autonomy pipeline components."""
 from __future__ import annotations
 
-import ipaddress
 import json
 import os
 import threading
@@ -12,6 +11,11 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
+
+from .net_validation import NoRedirect, validate_loopback_url
+
+_NoRedirect = NoRedirect
+_validate_loopback_url = validate_loopback_url
 
 AUTONOMY_STATUS_HANDLERS: tuple[str, ...] = (
     "proc://heyasa/status",
@@ -48,11 +52,6 @@ _COMPONENT_SPECS: dict[str, _ComponentSpec] = {
 }
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
-        return None
-
-
 class _TtlCache:
     """Bounded thread-safe monotonic TTL cache for read-only component health probes."""
 
@@ -87,28 +86,6 @@ class _TtlCache:
 _CACHE = _TtlCache()
 
 
-def _validate_loopback_url(raw_url: str) -> str:
-    candidate = str(raw_url or "").strip().rstrip("/")
-    parsed = urllib.parse.urlparse(candidate)
-    host = (parsed.hostname or "").strip().lower()
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.netloc
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError(f"invalid loopback url: {candidate!r}")
-    if host != "localhost":
-        try:
-            if not ipaddress.ip_address(host).is_loopback:
-                raise ValueError(f"non-loopback url refused: {host!r}")
-        except ValueError as exc:
-            raise ValueError(f"non-loopback url refused: {host!r}") from exc
-    return candidate
-
-
 def _is_healthy_payload(http_status: int, payload: dict[str, Any]) -> bool:
     if http_status != 200 or payload.get("ok") is False or payload.get("ready") is False:
         return False
@@ -120,14 +97,14 @@ def _probe_component(component: str, args: dict[str, Any]) -> dict[str, Any]:
     spec = _COMPONENT_SPECS[component]
     raw_override = args.get("url")
     raw_url = str(raw_override) if raw_override is not None else (os.environ.get(spec.env_var) or spec.default_url)
-    url = _validate_loopback_url(raw_url)
+    url = validate_loopback_url(raw_url)
     timeout_s = max(0.2, min(10.0, float(args.get("timeout_seconds", 3.0))))
     bypass = bool(args.get("bypass_cache", False))
     cache_key = ("component_status", component, url)
     if (cached := _CACHE.get(cache_key, bypass=bypass)) is not None:
         return cached
 
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
     req = urllib.request.Request(f"{url}{spec.health_path}", headers={"Accept": "application/json"}, method="GET")
     started = time.monotonic()
     http_status: int | None = None

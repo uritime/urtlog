@@ -4,7 +4,6 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
-import ipaddress
 import json
 import os
 from pathlib import Path
@@ -17,6 +16,11 @@ from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from .net_validation import NoRedirect, validate_loopback_url
+
+_NoRedirect = NoRedirect
+_validate_loopback_url = validate_loopback_url
 
 FLEET_OBSERVABILITY_HANDLERS: tuple[str, ...] = (
     "proc://uribus/llm/providers/status",
@@ -51,11 +55,6 @@ _LLM_ENDPOINTS: tuple[_LlmEndpointSpec, ...] = (
 )
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
-        return None
-
-
 class _TtlCache:
     """Bounded thread-safe monotonic TTL cache for read-only fleet probes."""
 
@@ -86,28 +85,6 @@ class _TtlCache:
 _CACHE = _TtlCache()
 
 
-def _validate_loopback_url(raw_url: str) -> str:
-    candidate = str(raw_url or "").strip().rstrip("/")
-    parsed = urllib.parse.urlparse(candidate)
-    host = (parsed.hostname or "").strip().lower()
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.netloc
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError(f"invalid loopback url: {candidate!r}")
-    if host != "localhost":
-        try:
-            if not ipaddress.ip_address(host).is_loopback:
-                raise ValueError(f"non-loopback url refused: {host!r}")
-        except ValueError as exc:
-            raise ValueError(f"non-loopback url refused: {host!r}") from exc
-    return candidate
-
-
 def _resolve_bounded_path(raw: Any, default_path: Path, anchor: Path | None = None) -> Path:
     if raw is None or not str(raw).strip():
         resolved = default_path.resolve()
@@ -135,7 +112,7 @@ def _parse_env_allowlist(path: Path, allowed_keys: frozenset[str]) -> dict[str, 
 
 
 def _probe_http_json(url: str, health_path: str, timeout_s: float) -> dict[str, Any]:
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
     req = urllib.request.Request(f"{url}{health_path}", headers={"Accept": "application/json"}, method="GET")
     started = time.monotonic()
     http_status: int | None = None
@@ -189,7 +166,7 @@ def _handle_llm_providers_status(args: dict[str, Any]) -> dict[str, Any]:
         args.get("policy_file"), Path.home() / ".config/subllm/proxy-cache-runtime/policy.toml"
     )
     validated_urls = {
-        spec.name: _validate_loopback_url(
+        spec.name: validate_loopback_url(
             str(raw_urls[spec.name]) if spec.name in raw_urls else (os.environ.get(spec.env_var) or spec.default_url)
         )
         for spec in _LLM_ENDPOINTS
@@ -531,8 +508,7 @@ def _handle_registry_list(facade: Any, args: dict[str, Any]) -> dict[str, Any]:
     prefix = str(args.get("prefix") or "").strip()
     family = str(args.get("family") or "").strip().lower()
     bus = facade.uribus
-    with bus._lock:
-        all_patterns = sorted(str(h["pattern"]) for h in bus._handlers)
+    all_patterns = list(bus.handler_patterns())
 
     filtered = all_patterns
     if prefix:

@@ -1,0 +1,105 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-194",
+  "summary": "document 12h uribus retention, archive expiry, schedule inventory and host memory remediation",
+  "workstream": "integration",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "regression"
+  },
+  "allowedPaths": [
+    "project/ticket-194/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "docs/FEATURE/SCHEDULE_INVENTORY.md",
+    "docs/FEATURE/URIBUS_RETENTION_ARCHIVE_EXPIRY.md",
+    "docs/README.md",
+    "docs/analysis/uribus-host-memory-2026-12-11.md",
+    "docs/analysis/uribus-host-memory-2026-12-11.report.json",
+    "error/README.md",
+    "error/URTLOG-CHAIN-RECORD-MISSING.md"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "a7abc4bbdc98e4f82f3bf1899ae7d92ef24a05a2",
+    "targetBranch": "main",
+    "outcome": "Document the 12 h uribus retention, archive expiry and schedule inventory per wellmanifest/docs, add a wellmanifest/logs runbook for URTLOG-CHAIN-RECORD-MISSING and a wellmanifest/report manifest for the 2026-12-11 analysis.",
+    "nonGoals": [
+      "Change retention or inventory code",
+      "Repair the orphaned chain prefix",
+      "Move runbooks from error/ to errors/ or bump the docs pin"
+    ],
+    "complexity": "M",
+    "estimatedMinutes": 45,
+    "budgets": {
+      "maxImplementationFiles": 7,
+      "maxAffectedComponents": 2,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Documentation only: two compact v2 FEATURE documents, one v1 analysis with a report sidecar, one logs-format runbook beside the existing error/README.md sections, and index entries.",
+      "components": [
+        {
+          "name": "operational-runbooks",
+          "paths": [
+            "error/README.md",
+            "error/URTLOG-CHAIN-RECORD-MISSING.md"
+          ]
+        },
+        {
+          "name": "documentation",
+          "paths": [
+            "docs/README.md",
+            "docs/FEATURE/URIBUS_RETENTION_ARCHIVE_EXPIRY.md",
+            "docs/FEATURE/SCHEDULE_INVENTORY.md",
+            "docs/analysis/uribus-host-memory-2026-12-11.md",
+            "docs/analysis/uribus-host-memory-2026-12-11.report.json"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the ticket/194 commits; nothing executes these files."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 check.py --root . --standard-revision b536d012cde20a27fbc9ff2b3dfc8c80bfc075a0 --prepare (each document)"
+        ],
+        "evidence": "No findings at prepare; deliverable flags only the logs runbook, documented as a pin gap."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "wellmanifest/logs load_error_documents on errors/URTLOG-CHAIN-RECORD-MISSING.md"
+        ],
+        "evidence": "valid runbook"
+      },
+      {
+        "criterion": "AC-03",
+        "commands": [
+          "python3 operations/conformance.py --root . --as-of 2026-12-11 docs/analysis/uribus-host-memory-2026-12-11.report.json",
+          "./project/governance-check.sh"
+        ],
+        "evidence": "conformance PASS, local artifacts verified"
+      }
+    ]
+  }
+}

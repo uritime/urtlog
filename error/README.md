@@ -29,6 +29,10 @@ Katalog `error/` dokumentuje diagnostykę błędów runtime dla magazynu `urtlog
 - **Do not**: Nie przeliczaj ręcznie skrótów `prev_hash` na istniejącym pliku archiwum, ukrywając utratę spójności.
 - **Related rules**: `URTLOG-HASH-CHAIN`, `WELLMANIFEST-LOGS-0.5`.
 
+## `URTLOG-CHAIN-RECORD-MISSING` — ogniwo łańcucha bez rekordu i bez archiwum
+
+Pełny runbook z blokiem `log-error-dsl` (`wellmanifest/logs`): [URTLOG-CHAIN-RECORD-MISSING.md](URTLOG-CHAIN-RECORD-MISSING.md).
+
 ## `URTLOG-CONTRACT-SKEW` / `URTLOG-D1-GATEWAY` — rozjazd wersji kontraktu lub niedostępny doradca `D1`
 
 - **Situation**: Węzeł `mesh_comm` zgłasza niezgodną wersję kontraktu w `MeshControlState` albo wywołanie `decision.py` / `benchmark.py` zawodzi przy starcie lub wywołaniu `oqllm`.

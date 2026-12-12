@@ -254,8 +254,8 @@ def test_device_queue_handlers_are_concurrent_io_and_do_not_hold_store_lock(
 
         facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg, catalog=PolyglotUriCatalog())
         for uri in DEVICE_QUEUE_HANDLERS:
-            handler = facade.uribus._match_handler(uri)
-            assert handler is not None and handler["concurrent_io"] is True, uri
+            handler = facade.uribus.resolve_handler(uri)
+            assert handler is not None and handler.concurrent_io is True, uri
 
         orig_enqueue = DeviceCommandQueue.enqueue
 

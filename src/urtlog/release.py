@@ -84,8 +84,7 @@ def _verify(directory: Path, files: dict[str, tuple[bytes, int]]) -> None:
         raise ValueError("Release is missing expected files")
 
 
-def stage_release(repository: Path, revision: str, destination: Path) -> dict:
-    """Publish a complete staging directory or verify the existing identical release."""
+def _release_contents(repository: Path, revision: str) -> tuple[dict, dict[str, tuple[bytes, int]]]:
     files = _source_files(repository, revision)
     receipt = {
         "schema": "uritime.urtlog.source-release/v1",
@@ -93,6 +92,19 @@ def stage_release(repository: Path, revision: str, destination: Path) -> dict:
         "files": {name: hashlib.sha256(content).hexdigest() for name, (content, _) in files.items()},
     }
     files[RECEIPT] = ((json.dumps(receipt, sort_keys=True, indent=2) + "\n").encode(), 0o644)
+    return receipt, files
+
+
+def verify_release(repository: Path, revision: str, directory: Path) -> str:
+    """Verify an existing release against Git and return its manifest digest without writing."""
+    _, files = _release_contents(repository, revision)
+    _verify(directory, files)
+    return "sha256:" + hashlib.sha256(files[RECEIPT][0]).hexdigest()
+
+
+def stage_release(repository: Path, revision: str, destination: Path) -> dict:
+    """Publish a complete staging directory or verify the existing identical release."""
+    receipt, files = _release_contents(repository, revision)
     if destination.exists() or destination.is_symlink():
         _verify(destination, files)
         return {**receipt, "state": "verified"}

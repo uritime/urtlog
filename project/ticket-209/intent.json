@@ -1,0 +1,30 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-209",
+  "summary": "Extract shared HTTP and loopback validation",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-209/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/cqrs_sink.py",
+    "src/urtlog/net_validation.py",
+    "src/urtlog/tellmesh_events.py",
+    "src/urtlog/tellmesh_resources.py",
+    "src/urtlog/uribus_autonomy_status.py",
+    "src/urtlog/uribus_fleet_observability.py",
+    "tests/test_net_validation.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

@@ -73,6 +73,7 @@ def _add_advisory_catalog_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--refresh-poa-catalog", action="store_true", help="Refresh the trusted local POA snapshot")
     parser.add_argument("--dockuri-registry", type=Path, action="append", default=[], help="Load operator-trusted local bindings")
     parser.add_argument("--advisory-effects", default="pure,read", help="Comma-separated permitted read-only advisory effects")
+    parser.add_argument("--explain-candidates", action="store_true", help="Report why registered declarations did not become decision candidates")
     parser.add_argument(
         "--include-mutating-proposals",
         action="store_true",
@@ -629,7 +630,14 @@ def main(argv: list[str] | None = None) -> int:
                     model=args.model,
                     transport=args.transport, base_url=args.base_url,
                 )
+                if args.explain_candidates:
+                    res_diag = reg.candidate_diagnostics(
+                        ctx, _advisory_catalog(args), allowed_effects=_advisory_effects(args),
+                        include_mutating_proposals=args.include_mutating_proposals, prefix=args.op_prefix,
+                    )
                 res = advisor.decide_next_operation(ctx, args.goal, repository=args.repo, op_prefix=args.op_prefix)
+                if args.explain_candidates:
+                    res["candidate_diagnostics"] = res_diag
                 print(json.dumps(res, indent=2, ensure_ascii=False))
                 return 0
         if args.cmd == "serve-rest":

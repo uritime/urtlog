@@ -7,7 +7,6 @@ Each event renders cleanly in two aligned rows:
 """
 from __future__ import annotations
 
-from .cli_utils import add_configured_subparser
 
 import argparse
 from dataclasses import dataclass
@@ -700,16 +699,6 @@ def configure_table_parser(parser: argparse.ArgumentParser) -> argparse.Argument
     parser.add_argument("--until")
     parser.add_argument("--text")
     return parser
-
-
-def add_table_subparser(subparsers: Any) -> argparse.ArgumentParser:
-    """Register the `table` subcommand on an argparse subparsers object."""
-    return add_configured_subparser(
-        subparsers,
-        "table",
-        "Render a live real-time URTLog event table (Line 1: addresses, Line 2: width-clamped values)",
-        configure_table_parser,
-    )
 
 
 def filter_from_args(args: argparse.Namespace) -> TableFilter:

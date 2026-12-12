@@ -35,9 +35,10 @@ from .poa_refresh import (
 from .registry import UnifiedRegistry
 from .security import AccessContext, UrnVault
 from .server import UrtMcpServer, UrtServiceFacade, build_rest_server
-from .shell import add_shell_subparser, run_shell_command
+from .cli_utils import add_configured_subparser
+from .shell import configure_shell_parser, run_shell_command
 from .store import UrtLogStore
-from .table_view import add_table_subparser, run_table_command
+from .table_view import configure_table_parser, run_table_command
 
 
 def _ctx_from_args(args: argparse.Namespace) -> AccessContext:
@@ -355,8 +356,18 @@ def main(argv: list[str] | None = None) -> int:
     p_ubus.add_argument("--reexecute", action="store_true")
     p_ubus.add_argument("--limit", type=int, default=200)
 
-    add_table_subparser(sub)
-    add_shell_subparser(sub)
+    add_configured_subparser(
+        sub,
+        "table",
+        "Render a live real-time URTLog event table (Line 1: addresses, Line 2: width-clamped values)",
+        configure_table_parser,
+    )
+    add_configured_subparser(
+        sub,
+        "shell",
+        "Start interactive URTLog CLI shell REPL (table, tail, query, tree, custody, registry, ...)",
+        configure_shell_parser,
+    )
 
     args = parser.parse_args(argv)
     ctx = _ctx_from_args(args)

@@ -82,6 +82,43 @@ def _declarations() -> list[dict[str, object]]:
     ]
 
 
+@pytest.mark.parametrize(
+    ("binding_effects", "available", "visible", "reason"),
+    [
+        (("read",), True, True, "admissible"),
+        (("pure",), True, True, "binding_effects_mismatch"),
+        (("read",), False, True, "binding_unavailable"),
+        (("read",), True, False, "uri_not_visible"),
+    ],
+)
+def test_candidate_diagnostics_match_d1_selection(
+    tmp_path: Path, binding_effects: tuple[str, ...], available: bool, visible: bool, reason: str,
+) -> None:
+    uri = "proc://heyasa/backlog/observe/v1"
+    ctx = AccessContext("heyasa", roles=frozenset({"assistant"}), groups=frozenset({"ops"}))
+    rules = () if visible else (AclRule(target="uri", pattern=uri, denied_principals=frozenset({ctx.principal})),)
+    catalog = PolyglotUriCatalog()
+    catalog.register(ResolvedCapability(
+        uri=uri,
+        runtime="python",
+        language="python",
+        target=str(tmp_path / "observe.py"),
+        entrypoint=tmp_path / "observe.py",
+        effects=binding_effects,
+        handler=(lambda _args, _inputs: {"ok": True}) if available else None,
+    ))
+
+    with UrtClient(tmp_path / "state", policy=SecurityPolicy(rules=rules), source="fixture") as client:
+        _seed_snapshot(client, _declarations()[:1])
+        diagnostics = client.registry.candidate_diagnostics(ctx, catalog)
+        candidates = client.registry.decision_candidates(ctx, catalog)
+
+    assert diagnostics["counts"]["admissible"] == len(candidates)
+    assert diagnostics["counts"][reason] == 1
+    assert sum(diagnostics["counts"].values()) == 1
+    assert diagnostics["samples"][reason] == ([uri] if visible else [])
+
+
 def test_mutating_proposals_excluded_by_default_and_require_effect_allowlist(tmp_path: Path) -> None:
     desc = _write_descriptor(
         tmp_path,

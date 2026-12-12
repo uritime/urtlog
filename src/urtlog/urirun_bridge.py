@@ -8,6 +8,9 @@ from typing import Any, Callable, Iterable, Mapping
 from .registry import RegistryEntry, UnifiedRegistry
 from .security_acl import AccessContext
 from .uribus import UriBusAuthError
+from .values import as_number
+
+_as_float = as_number
 
 URIRUN_BRIDGE_SCHEMA = "uritime.urtlog.urirun-bridge/v1"
 DEFAULT_DEVICE_SCHEMES = frozenset(
@@ -44,13 +47,6 @@ def infer_urirun_subject_kind(uri: str) -> str:
     return "service"
 
 
-def _as_float(value: Any) -> float | None:
-    if isinstance(value, bool):
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _normalize_contract_dict(raw: Any) -> dict[str, Any]:

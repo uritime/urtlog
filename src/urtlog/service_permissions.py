@@ -24,18 +24,15 @@ DEFAULT_DEVICE_SCHEMES = frozenset(
 )
 DEFAULT_CODE_SERVICE_SCHEMES = frozenset({"code", "pack", "sandbox", "worker", "fn"})
 
+from .values import as_number
+
+_as_number = as_number
+
 
 def _now_us() -> int:
     return int(datetime.now(timezone.utc).timestamp() * 1_000_000)
 
 
-def _as_number(value: Any) -> float | None:
-    if isinstance(value, bool):
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _parse_uri_parts(uri: str) -> tuple[str, str]:

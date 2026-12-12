@@ -1,26 +1,26 @@
 {
   "$schema": "https://wellmanifest.dev/schemas/deployment/v1",
   "schema": "wellmanifest.deployment/v1",
-  "id": "uritime-urtlog-3node-mesh",
-  "version": "0.4.0",
-  "description": "URTLog audit & telemetry bridge deployed across nvidia-212, willmos-70, and Jetson Orin .13.",
+  "id": "uritime-urtlog-mesh",
+  "version": "0.4.2",
+  "description": "URTLog runs on nvidia-212; the willmos and Orin mesh ports relay to its origin.",
   "environment": "production",
   "source": {
     "ref": "urtlog-main",
     "repository": "https://github.com/uritime/urtlog",
-    "revision": "5d98f6d61909fd725048a0832aa04453032e67a0",
-    "artifactDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-    "entrypoint": "urtlog/cli.py"
+    "revision": "8fa3056eda8f60947b3d9ca1089696aca0e34086",
+    "artifactDigest": "sha256:e8db76ca69e1d8c9f5ccb56ec6c838723099d25f198b26f7935db7c1b6af90ff",
+    "entrypoint": "src/urtlog/cli.py"
   },
   "target": {
-    "bindingRef": "fleet:urtlog-3node-mesh",
+    "bindingRef": "binding:urtlog-nvidia",
     "bindingDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
   },
   "strategy": {
     "type": "rolling",
     "releaseMode": "immutable-release",
     "minimumHealthySeconds": 20,
-    "maxUnavailablePercent": 34,
+    "maxUnavailablePercent": 100,
     "onFailure": "rollback"
   },
   "preflight": {
@@ -85,8 +85,13 @@
     ],
     "public": [
       {
-        "id": "mesh-telemetry-health",
-        "endpointRef": "binding:public",
+        "id": "willmos-urtlog-relay",
+        "endpointRef": "binding:urtlog-mini-relay",
+        "assertion": "healthy"
+      },
+      {
+        "id": "orin-urtlog-relay",
+        "endpointRef": "binding:urtlog-orin-relay",
         "assertion": "healthy"
       }
     ],
@@ -143,16 +148,6 @@
         "nodeRef": "nvidia-212",
         "runtime": "systemd",
         "bindingRef": "binding:urtlog-nvidia"
-      },
-      {
-        "nodeRef": "willmos-70",
-        "runtime": "systemd",
-        "bindingRef": "binding:urtlog-mini"
-      },
-      {
-        "nodeRef": "orin-13",
-        "runtime": "systemd",
-        "bindingRef": "binding:urtlog-orin"
       }
     ],
     "guards": {

@@ -1,7 +1,7 @@
 # Ticket 196: eval/blockers: honour the recorded failure_class instead of bucketing every pressure failure as other
 
 - **ID**: ticket-196
-- **Owner**: unresolved:human
+- **Owner**: agent:opencode
 - **Status**: IN_PROGRESS
 - **Workflow state**: EDIT
 - **Created**: 2026-12-11
@@ -37,6 +37,8 @@ write path.
   still actionable.
 
 ## Session authorization
+
+TAKEOVER: taken over from the idle `cline` allocation on 2026-12-12 by `agent:opencode`; the four ACs were verified and the full suite passes (682 tests).
 
 SESSION_EXECUTION_AUTHORIZATION: on 2026-12-11 the user asked ("wykonaj i
 przetestuj, zbadaj co pokazuje uribus i czy poprawnie i czy z tego wynika co

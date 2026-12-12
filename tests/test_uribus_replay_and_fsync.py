@@ -11,7 +11,12 @@ from urtlog import UnifiedRegistry, UrtLogStore, UrnVault
 from urtlog.dsl import OperationUri, UrtEventRecord, UrtTime
 from urtlog.server import UrtServiceFacade, build_rest_server
 
+from functools import partial
+from tests.support import log_record
+
 STATUS_URI = OperationUri.parse("proc://example/service/status")
+
+_log_record = partial(log_record, uri=STATUS_URI)
 
 
 def _post_json(url: str, body: dict, *, timeout: float = 5.0) -> tuple[int, dict]:
@@ -23,17 +28,6 @@ def _post_json(url: str, body: dict, *, timeout: float = 5.0) -> tuple[int, dict
     )
     with urlopen(req, timeout=timeout) as resp:
         return resp.status, json.loads(resp.read().decode("utf-8"))
-
-
-def _log_record(event_id: str, at_us: int) -> UrtEventRecord:
-    return UrtEventRecord(
-        event_id=event_id,
-        kind="log",
-        source="uribus",
-        uri=STATUS_URI,
-        urt=UrtTime(at_us=at_us),
-        status="succeeded",
-    )
 
 
 def test_event_journal_fsync_default_on_and_opt_out(tmp_path, monkeypatch):

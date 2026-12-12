@@ -23,6 +23,11 @@ from urtlog import (
     UriBusNotFoundError,
     sync_tellmesh_services_and_devices,
 )
+
+from functools import partial
+from tests.support import access_context
+
+_ctx = partial(access_context, roles=frozenset({"ops", "coder"}))
 from urtlog.tellmesh_resources import register_resources
 from urtlog.approval_receipts import ApprovalReceipt, ApprovalReceiptRegistry, hash_command_payload, sign_approval_receipt
 from urtlog.uribus_autonomy_diagnostics import AUTONOMY_DIAGNOSTICS_HANDLERS
@@ -40,15 +45,6 @@ from urtlog.uribus_domain_routes import (
     URIBUS_AUTONOMY_PROFILE_ID,
     evaluate_uribus_autonomy_conformance,
 )
-
-
-def _ctx(
-    principal: str = "coder-1",
-    *,
-    roles: frozenset[str] = frozenset({"ops", "coder"}),
-    groups: frozenset[str] = frozenset({"tellmesh"}),
-) -> AccessContext:
-    return AccessContext(principal=principal, roles=roles, groups=groups, max_sensitivity="secret")
 
 
 def _seeded_domain_facade(tmp_path: Path, store: UrtLogStore, reg: UnifiedRegistry) -> tuple[UrtServiceFacade, list[dict[str, object]]]:

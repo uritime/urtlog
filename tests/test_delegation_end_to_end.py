@@ -34,20 +34,10 @@ from urtlog import (
     sync_tellmesh_services_and_devices,
 )
 
+from functools import partial
+from tests.support import access_context
 
-def _ctx(
-    principal: str = "coder-e2e",
-    *,
-    roles: frozenset[str] = frozenset({"coder", "ops"}),
-    groups: frozenset[str] = frozenset({"tellmesh"}),
-    max_sensitivity: str = "secret",
-) -> AccessContext:
-    return AccessContext(
-        principal=principal,
-        roles=roles,
-        groups=groups,
-        max_sensitivity=max_sensitivity,
-    )
+_ctx = partial(access_context, principal="coder-e2e")
 
 
 def test_top_level_exports_and_stage1_to_stage3_closed_loop(tmp_path: Path) -> None:

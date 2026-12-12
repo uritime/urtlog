@@ -14,6 +14,8 @@ import pytest
 from urtlog import PolyglotUriCatalog, UnifiedRegistry, UrtLogStore, UrnVault, decision
 from urtlog.server import UrtServiceFacade, build_rest_server
 
+from tests.support import slow_post_handler
+
 
 def _get_json(url: str, *, timeout: float = 2.0) -> tuple[int, dict]:
     with urllib.request.urlopen(url, timeout=timeout) as resp:
@@ -49,12 +51,7 @@ def test_slow_d1_decide_does_not_block_health_uribus_or_events(
     entered = threading.Event()
     release = threading.Event()
 
-    def slow_post(_origin: str, _path: str, payload: dict, _timeout: float) -> dict:
-        entered.set()
-        release.wait(timeout=2.0)
-        options = list(payload["questions"][0]["options"])
-        probs = {k: (1.0 if k == "NO_MATCH" else 0.0) for k in options}
-        return {"probabilities": {"selected_operation": probs}}
+    slow_post = slow_post_handler(entered, release, timeout=2.0)
 
     monkeypatch.setattr(decision, "_post_loopback_json", slow_post)
 
@@ -120,12 +117,7 @@ def test_slow_uribus_call_decision_d1_does_not_block_metrics_sandbox_or_events(
     entered = threading.Event()
     release = threading.Event()
 
-    def slow_post(_origin: str, _path: str, payload: dict, _timeout: float) -> dict:
-        entered.set()
-        assert release.wait(timeout=3.0)
-        options = list(payload["questions"][0]["options"])
-        probs = {k: (1.0 if k == "NO_MATCH" else 0.0) for k in options}
-        return {"probabilities": {"selected_operation": probs}}
+    slow_post = slow_post_handler(entered, release, timeout=3.0, require_release=True)
 
     def get_with_status(url: str, *, timeout: float = 1.5) -> tuple[int, dict]:
         try:
@@ -225,12 +217,7 @@ def test_device_queue_handlers_are_concurrent_io_and_do_not_hold_store_lock(
     entered = threading.Event()
     release = threading.Event()
 
-    def slow_post(_origin: str, _path: str, payload: dict, _timeout: float) -> dict:
-        entered.set()
-        assert release.wait(timeout=3.0)
-        options = list(payload["questions"][0]["options"])
-        probs = {k: (1.0 if k == "NO_MATCH" else 0.0) for k in options}
-        return {"probabilities": {"selected_operation": probs}}
+    slow_post = slow_post_handler(entered, release, timeout=3.0, require_release=True)
 
     monkeypatch.setattr(decision, "_post_loopback_json", slow_post)
 

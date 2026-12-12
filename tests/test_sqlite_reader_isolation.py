@@ -16,7 +16,12 @@ import pytest
 from urtlog import UnifiedRegistry, UrtLogStore
 from urtlog.dsl import OperationUri, UrtEventRecord, UrtTime
 
+from functools import partial
+from tests.support import log_record
+
 STATUS_URI = OperationUri.parse("proc://twinpilot/agent/run")
+
+_log_record = partial(log_record, uri=STATUS_URI)
 
 
 class _ExplodingConnection:
@@ -30,17 +35,6 @@ class _ExplodingConnection:
 
     def executescript(self, *_args, **_kwargs):  # pragma: no cover - always raises
         raise AssertionError(f"shared connection script used: {self.label}")
-
-
-def _log_record(event_id: str, at_us: int) -> UrtEventRecord:
-    return UrtEventRecord(
-        event_id=event_id,
-        kind="log",
-        source="uribus",
-        uri=STATUS_URI,
-        urt=UrtTime(at_us=at_us),
-        status="succeeded",
-    )
 
 
 def test_get_record_reads_committed_events_without_the_shared_connection(tmp_path) -> None:

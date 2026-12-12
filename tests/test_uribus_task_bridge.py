@@ -20,16 +20,11 @@ from urtlog import (
     grants_from_tellmesh_routes,
     sync_tellmesh_services_and_devices,
 )
+
+from tests.support import access_context
+
+_ctx = access_context
 from urtlog.uribus_task_bridge import FACADE_URIBUS_HANDLERS, _resolve_caller_ctx
-
-
-def _ctx(
-    principal: str = "coder-1",
-    *,
-    roles: frozenset[str] = frozenset({"coder", "ops"}),
-    groups: frozenset[str] = frozenset({"tellmesh"}),
-) -> AccessContext:
-    return AccessContext(principal=principal, roles=roles, groups=groups, max_sensitivity="secret")
 
 
 def _seeded_facade(tmp_path: Path, store: UrtLogStore, reg: UnifiedRegistry) -> tuple[UrtServiceFacade, list[dict[str, object]]]:

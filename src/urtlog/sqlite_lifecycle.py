@@ -19,6 +19,7 @@ from typing import Iterator
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
+VALID_WAL_CHECKPOINT_MODES = frozenset({"PASSIVE", "FULL", "RESTART", "TRUNCATE"})
 
 _LOCAL = threading.local()
 
@@ -217,3 +218,23 @@ def _close_entries(entries) -> int:
             pass
         closed += 1
     return closed
+
+
+def close_connection(conn: sqlite3.Connection, *, db_path: str | Path, reader_owner: bool) -> None:
+    """Close one store connection and release shared readers when this store owns them."""
+    try:
+        conn.close()
+    finally:
+        if reader_owner:
+            release_owner(db_path)
+
+
+def checkpoint_wal(conn: sqlite3.Connection, mode: str = "PASSIVE") -> tuple[int, int, int]:
+    """Run PRAGMA wal_checkpoint on a writer connection and return (busy, log, checkpointed)."""
+    normalized = mode.strip().upper()
+    if normalized not in VALID_WAL_CHECKPOINT_MODES:
+        raise ValueError(f"Unsupported WAL checkpoint mode: {mode!r}")
+    row = conn.execute(f"PRAGMA wal_checkpoint({normalized})").fetchone()
+    if row is None:
+        return (0, 0, 0)
+    return (int(row[0]), int(row[1]), int(row[2]))

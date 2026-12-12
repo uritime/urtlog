@@ -127,3 +127,44 @@ def test_repo_audit_reports_dirty_and_rejects_invalid_names(tmp_path: Path, monk
 
         bad = facade.uribus_call(ctx, {"uri": "proc://subactor/repo/audit", "arguments": {"repositories": ["../etc"]}})
         assert bad["ok"] is False
+
+
+def test_eval_blockers_honour_a_recorded_transient_infra_class(tmp_path: Path) -> None:
+    """Host pressure is `transient_infra`; it must not be bucketed as "other"."""
+    from urtlog.uribus_autonomy_diagnostics import _classify_eval_failure
+
+    record = json.dumps({
+        "event_id": "eval-1",
+        "status": "failed",
+        "summary": "failed score=0 next=retry",
+        "metadata": {"failure_class": "transient_infra", "reason_code": "HOSTGUARD_MEMORY_PRESSURE"},
+    })
+    assert _classify_eval_failure("failed score=0 next=retry", record) == "transient_infra"
+
+
+def test_eval_blockers_keep_marker_matching_and_ignore_placeholder_classes() -> None:
+    from urtlog.uribus_autonomy_diagnostics import _classify_eval_failure
+
+    marker = json.dumps({"metadata": {"failure_class": "none"}, "detail": "state_corruption in store"})
+    assert _classify_eval_failure("failed", marker) == "state_corruption"
+    unknown = json.dumps({"metadata": {"failure_class": "unknown"}})
+    assert _classify_eval_failure("failed", unknown) == "unknown"
+    success = json.dumps({"metadata": {"failure_class": "none"}})
+    assert _classify_eval_failure("failed", success) == "other"
+    assert _classify_eval_failure("failed", None) == "other"
+    assert _classify_eval_failure("failed", "not-json") == "other"
+
+
+def test_eval_blockers_name_the_reason_code_of_unclassified_failures() -> None:
+    """`unknown` must stay actionable: the reason_code is what an operator fixes."""
+    from urtlog.uribus_autonomy_diagnostics import _recorded_reason_code
+
+    record = json.dumps({"metadata": {"failure_class": "unknown", "reason_code": "autonomy_degraded"}})
+    assert _recorded_reason_code(record) == "autonomy_degraded"
+    assert _recorded_reason_code(json.dumps({"reason_code": "shs_sensor_failed"})) == "shs_sensor_failed"
+    assert _recorded_reason_code(json.dumps({"metadata": {}})) is None
+    assert _recorded_reason_code(None) is None
+    assert _recorded_reason_code("not-json") is None
+    assert len(_recorded_reason_code(json.dumps({"reason_code": "x" * 400})) or "") == 120
+    prose = json.dumps({"metadata": {"reason_code": "Project plan adapter exited 1; reconcile"}})
+    assert _recorded_reason_code(prose) is None

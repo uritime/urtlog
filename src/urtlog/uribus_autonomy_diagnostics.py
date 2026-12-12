@@ -13,6 +13,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from .evaluation import VALID_FAILURE_CLASSES
+
 AUTONOMY_DIAGNOSTICS_HANDLERS: tuple[str, ...] = (
     "proc://willman/blockers/summary",
     "proc://uribus/eval/blockers",
@@ -20,6 +22,7 @@ AUTONOMY_DIAGNOSTICS_HANDLERS: tuple[str, ...] = (
 )
 _REPO_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _DIAG_CODE_RE = re.compile(r"diagnostic:\s*([^\s;]+)")
+_REASON_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/#-]*$")
 _AHEAD_RE = re.compile(r"\[[^\]]*ahead (\d+)")
 _BEHIND_RE = re.compile(r"\[[^\]]*behind (\d+)")
 _FAILURE_CLASSES = ("state_corruption", "env_drift", "policy_conflict", "run_deterministic_repair")
@@ -141,7 +144,61 @@ def _handle_willman_blockers(args: dict[str, Any]) -> dict[str, Any]:
     return _CACHE.set(cache_key, out, 5.0)
 
 
+def _recorded_reason_code(record_json: str | None) -> str | None:
+    """Return the bounded reason_code of an evaluation record, if any."""
+    if not record_json:
+        return None
+    try:
+        record = json.loads(record_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    metadata = record.get("metadata")
+    raw = record.get("reason_code")
+    if isinstance(metadata, dict):
+        raw = metadata.get("reason_code") or raw
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    # A blocker list is only readable when it holds codes, not sentences: prose
+    # records collapse into the "<no reason_code>" bucket instead.
+    return text[:120] if _REASON_CODE_RE.match(text) else None
+
+
+def _recorded_failure_class(record_json: str | None) -> str | None:
+    """Return the failure_class the evaluation already recorded, when it is valid.
+
+    The marker list below only knows four classes, so a host-pressure evaluation
+    (`transient_infra`) was bucketed as "other" and the blocker view could not be
+    used to decide what to fix.
+    """
+    if not record_json:
+        return None
+    try:
+        record = json.loads(record_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    metadata = record.get("metadata")
+    candidates = [record.get("failure_class")]
+    if isinstance(metadata, dict):
+        candidates.append(metadata.get("failure_class"))
+    for candidate in candidates:
+        text = str(candidate or "").strip().lower()
+        # `unknown` is a class the producer really recorded ("I could not
+        # classify it"). Keeping it separate from "other" (no class at all)
+        # is what makes the blocker view readable.
+        if text in VALID_FAILURE_CLASSES and text != "none":
+            return text
+    return None
+
+
 def _classify_eval_failure(summary: str | None, record_json: str | None) -> str:
+    recorded = _recorded_failure_class(record_json)
+    if recorded:
+        return recorded
     text = f"{summary or ''} {record_json or ''}".lower()
     for marker in _FAILURE_CLASSES:
         if marker in text:
@@ -174,12 +231,15 @@ def _handle_eval_blockers(facade: Any, args: dict[str, Any]) -> dict[str, Any]:
 
     by_repo: Counter[str] = Counter()
     by_class: Counter[str] = Counter()
+    unclassified_reason: Counter[str] = Counter()
     recent: list[dict[str, Any]] = []
     for event_id, repository, summary, record_json, at_us in rows:
         repo = str(repository or "unknown").strip() or "unknown"
         fclass = _classify_eval_failure(summary, record_json)
         by_repo[repo] += 1
         by_class[fclass] += 1
+        if fclass in {"unknown", "other"}:
+            unclassified_reason[_recorded_reason_code(record_json) or "<no reason_code>"] += 1
         if len(recent) < limit:
             recent.append({
                 "event_id": str(event_id), "repository": repo, "failure_class": fclass,
@@ -191,6 +251,10 @@ def _handle_eval_blockers(facade: Any, args: dict[str, Any]) -> dict[str, Any]:
         "total_failed": len(rows),
         "by_repository": [{"repository": r, "count": c} for r, c in by_repo.most_common(limit)],
         "by_failure_class": [{"failure_class": f, "count": c} for f, c in by_class.most_common(limit)],
+        # A class the producer could not name is still actionable: name the code.
+        "by_unclassified_reason_code": [
+            {"reason_code": rc, "count": c} for rc, c in unclassified_reason.most_common(limit)
+        ],
         "recent": recent,
     }
     return _CACHE.set(cache_key, out, 5.0)

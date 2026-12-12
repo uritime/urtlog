@@ -196,6 +196,7 @@ The native allocator maintains this ticket index.
 | **ticket-193** | [`README.md`](./ticket-193/README.md) | - | - | - | - | - |
 | **ticket-194** | [`README.md`](./ticket-194/README.md) | - | - | - | - | - |
 | **ticket-195** | [`README.md`](./ticket-195/README.md) | - | - | - | - | - |
+| **ticket-196** | [`README.md`](./ticket-196/README.md) | - | - | - | - | - |
 | **ticket-197** | [`README.md`](./ticket-197/README.md) | - | - | - | - | - |
 | **ticket-198** | [`README.md`](./ticket-198/README.md) | - | - | - | - | - |
 | **ticket-199** | [`README.md`](./ticket-199/README.md) | - | - | - | - | - |

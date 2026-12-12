@@ -26,7 +26,6 @@ from .poa_catalog import ADVISORY_EFFECTS, ISSUER, fetch_poa_catalog, validate_s
 from .security import AccessContext, SecurityPolicy, UrnVault
 from .page_cursor import CursorError, decode_cursor, encode_cursor
 from .store import (
-    _VALID_WAL_CHECKPOINT_MODES,
     UrtLogStore,
     _sqlite_journal_size_limit,
     _wal_checkpoint_interval_seconds,
@@ -168,12 +167,10 @@ class UnifiedRegistry:
         self.inline_wal_checkpoint: bool = True
 
     def close(self) -> None:
-        try:
-            self.conn.close()
-        finally:
-            if getattr(self, "_reader_owner", False):
-                self._reader_owner = False
-                sqlite_lifecycle.release_owner(self.db_path)
+        reader_owner = bool(getattr(self, "_reader_owner", False))
+        if reader_owner:
+            self._reader_owner = False
+        sqlite_lifecycle.close_connection(self.conn, db_path=self.db_path, reader_owner=reader_owner)
 
     @contextmanager
     def _reader_connection(self):
@@ -191,13 +188,7 @@ class UnifiedRegistry:
 
     def checkpoint_wal(self, mode: str = "PASSIVE") -> tuple[int, int, int]:
         """Run PRAGMA wal_checkpoint on registry.sqlite3 and return (busy, log, checkpointed)."""
-        normalized = mode.strip().upper()
-        if normalized not in _VALID_WAL_CHECKPOINT_MODES:
-            raise ValueError(f"Unsupported WAL checkpoint mode: {mode!r}")
-        row = self.conn.execute(f"PRAGMA wal_checkpoint({normalized})").fetchone()
-        if row is None:
-            return (0, 0, 0)
-        return (int(row[0]), int(row[1]), int(row[2]))
+        return sqlite_lifecycle.checkpoint_wal(self.conn, mode)
 
     def _maybe_passive_wal_checkpoint(self) -> None:
         if not getattr(self, "inline_wal_checkpoint", True):

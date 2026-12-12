@@ -262,7 +262,7 @@ _REQUIRED_EVENT_INDEXES: dict[str, str] = {
 
 _DEFAULT_JOURNAL_SIZE_LIMIT_BYTES = 32 * 1024 * 1024
 _DEFAULT_WAL_CHECKPOINT_INTERVAL_SECONDS = 300.0
-_VALID_WAL_CHECKPOINT_MODES = frozenset({"PASSIVE", "FULL", "RESTART", "TRUNCATE"})
+_VALID_WAL_CHECKPOINT_MODES = sqlite_lifecycle.VALID_WAL_CHECKPOINT_MODES
 
 
 def _event_connection_synchronous() -> str:
@@ -383,15 +383,13 @@ class UrtLogStore:
             self.policy.audit_sink = self.record_audit
 
     def close(self) -> None:
-        try:
-            self.conn.close()
-        finally:
-            # Persistent evidence readers outlive the writer connection otherwise
-            # (one per thread that read, pinned to this path). They are shared by
-            # every store on the path, so only the last close releases them.
-            if getattr(self, "_reader_owner", False):
-                self._reader_owner = False
-                sqlite_lifecycle.release_owner(self.db_path)
+        # Persistent evidence readers outlive the writer connection otherwise
+        # (one per thread that read, pinned to this path). They are shared by
+        # every store on the path, so only the last close releases them.
+        reader_owner = bool(getattr(self, "_reader_owner", False))
+        if reader_owner:
+            self._reader_owner = False
+        sqlite_lifecycle.close_connection(self.conn, db_path=self.db_path, reader_owner=reader_owner)
 
     def __enter__(self) -> "UrtLogStore":
         return self
@@ -431,13 +429,7 @@ class UrtLogStore:
 
     def checkpoint_wal(self, mode: str = "PASSIVE") -> tuple[int, int, int]:
         """Run PRAGMA wal_checkpoint on the main store connection and return (busy, log, checkpointed)."""
-        normalized = mode.strip().upper()
-        if normalized not in _VALID_WAL_CHECKPOINT_MODES:
-            raise ValueError(f"Unsupported WAL checkpoint mode: {mode!r}")
-        row = self.conn.execute(f"PRAGMA wal_checkpoint({normalized})").fetchone()
-        if row is None:
-            return (0, 0, 0)
-        return (int(row[0]), int(row[1]), int(row[2]))
+        return sqlite_lifecycle.checkpoint_wal(self.conn, mode)
 
     def _maybe_passive_wal_checkpoint(self, conn: sqlite3.Connection) -> None:
         if not getattr(self, "inline_wal_checkpoint", True):

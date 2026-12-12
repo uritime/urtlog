@@ -20,6 +20,8 @@ from urtlog.security import AccessContext, AclRule, SecurityPolicy, UrnVault
 from urtlog.server import UrtServiceFacade
 from urtlog.store import UrtLogStore
 
+from tests.support import write_advisory_descriptor as _write_descriptor
+
 
 def _signed_snapshot(declarations: list[dict[str, object]]) -> dict[str, object]:
     now = datetime.now(timezone.utc)
@@ -37,24 +39,6 @@ def _seed_snapshot(client: UrtClient, declarations: list[dict[str, object]]) -> 
     payload = _signed_snapshot(declarations)
     with mock.patch("urtlog.registry.fetch_poa_catalog", return_value=payload):
         return client.registry.refresh_poa_catalog()
-
-
-def _write_descriptor(tmp_path: Path, entry_name: str, operations: list[dict[str, object]]) -> Path:
-    entry = tmp_path / entry_name
-    entry.write_text("def run():\n    return {'ok': True}\n", encoding="utf-8")
-    desc = tmp_path / f"{entry_name}.json"
-    desc.write_text(
-        json.dumps(
-            {
-                "schema": "uritime.urtlog.advisory-bindings/v1",
-                "operations": [
-                    {**op, "entry": entry.name} if "entry" not in op else op for op in operations
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    return desc
 
 
 def _declarations() -> list[dict[str, object]]:

@@ -17,31 +17,14 @@ from urtlog import (
     UrtServiceFacade,
     UrnVault,
 )
+
+from functools import partial
+from tests.support import uribus_access_context, uribus_facade
+
+_ctx = uribus_access_context
+_facade = partial(uribus_facade, grant_id="grant-autonomy-diag")
 from urtlog.resource_access import export_resource_access_catalog
 from urtlog.uribus_autonomy_diagnostics import AUTONOMY_DIAGNOSTICS_HANDLERS, _CACHE
-
-
-def _ctx(role: str = "assistant") -> AccessContext:
-    return AccessContext(
-        principal="heyasa-orchestrator",
-        roles=frozenset({role}),
-        groups=frozenset({"ops"}),
-        max_sensitivity="internal",
-    )
-
-
-def _facade(tmp_path: Path, store: UrtLogStore, reg: UnifiedRegistry) -> UrtServiceFacade:
-    grants = (
-        CapabilityGrant(
-            grant_id="grant-autonomy-diag",
-            subject_kind="service",
-            uri_pattern="proc://**",
-            allowed_effects=frozenset({"read", "write", "exec"}),
-            allowed_roles=frozenset({"ops", "admin", "system", "assistant", "node"}),
-        ),
-    )
-    engine = ServicePermissionEngine(grants, store=store)
-    return UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg, permission_engine=engine)
 
 
 def test_diagnostics_handlers_registered_concurrent_and_exported(tmp_path: Path) -> None:

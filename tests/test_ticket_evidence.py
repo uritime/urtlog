@@ -52,20 +52,16 @@ def test_success_without_ticket_is_never_counted() -> None:
     assert row["reason"] == "success_without_ticket"
 
 
-def test_terminal_failure_is_not_success() -> None:
-    row = classify_evidence(_event(status="failed"), ticket_id="PLF-087")
+@pytest.mark.parametrize(
+    "status,terminal,reason",
+    [("failed", True, "terminal_not_success"), ("running", False, "not_terminal")],
+)
+def test_terminal_status_classification(status: str, terminal: bool, reason: str) -> None:
+    row = classify_evidence(_event(status=status), ticket_id="PLF-087")
 
-    assert row["terminal"] is True
+    assert row["terminal"] is terminal
     assert row["counts_as_success"] is False
-    assert row["reason"] == "terminal_not_success"
-
-
-def test_non_terminal_status_is_reported_as_running() -> None:
-    row = classify_evidence(_event(status="running"), ticket_id="PLF-087")
-
-    assert row["terminal"] is False
-    assert row["counts_as_success"] is False
-    assert row["reason"] == "not_terminal"
+    assert row["reason"] == reason
 
 
 def test_caller_can_supply_urtlogs_own_status_vocabulary() -> None:

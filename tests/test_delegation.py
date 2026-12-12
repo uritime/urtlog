@@ -34,24 +34,14 @@ from urtlog import (
     record_operation_evaluation,
 )
 
+from functools import partial
+from tests.support import access_context
+
+_ctx = partial(access_context, max_sensitivity="restricted")
+
 _ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _URI_RE = re.compile(r"^[a-z][a-z0-9+.-]*://[^\s?#]+$")
 _CONTRACTS_PATH = Path("/home/tom/github/wellmanifest/mcp/src/wellmanifest_mcp/schemas/contracts.json")
-
-
-def _ctx(
-    principal: str = "coder-1",
-    *,
-    roles: frozenset[str] = frozenset({"coder", "ops"}),
-    groups: frozenset[str] = frozenset({"tellmesh"}),
-    max_sensitivity: str = "restricted",
-) -> AccessContext:
-    return AccessContext(
-        principal=principal,
-        roles=roles,
-        groups=groups,
-        max_sensitivity=max_sensitivity,
-    )
 
 
 def _assert_no_refs(node: object) -> None:

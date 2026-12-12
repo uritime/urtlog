@@ -20,31 +20,14 @@ from urtlog import (
     UrtServiceFacade,
     UrnVault,
 )
+
+from functools import partial
+from tests.support import uribus_access_context, uribus_facade
+
+_ctx = partial(uribus_access_context, "ops")
+_facade = partial(uribus_facade, grant_id="grant-autonomy-status")
 from urtlog.resource_access import export_resource_access_catalog
 from urtlog.uribus_autonomy_status import AUTONOMY_STATUS_HANDLERS, _CACHE
-
-
-def _ctx() -> AccessContext:
-    return AccessContext(
-        principal="heyasa-orchestrator",
-        roles=frozenset({"ops"}),
-        groups=frozenset({"ops"}),
-        max_sensitivity="internal",
-    )
-
-
-def _facade(tmp_path: Path, store: UrtLogStore, reg: UnifiedRegistry) -> UrtServiceFacade:
-    grants = (
-        CapabilityGrant(
-            grant_id="grant-autonomy-status",
-            subject_kind="service",
-            uri_pattern="proc://**",
-            allowed_effects=frozenset({"read", "write", "exec"}),
-            allowed_roles=frozenset({"ops", "admin", "system", "assistant", "node"}),
-        ),
-    )
-    engine = ServicePermissionEngine(grants, store=store)
-    return UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg, permission_engine=engine)
 
 
 def _serve_health(handler_fn: Any) -> tuple[ThreadingHTTPServer, str]:

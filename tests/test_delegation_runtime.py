@@ -17,6 +17,10 @@ from urtlog import (
     UnifiedRegistry,
     UrtLogStore,
 )
+
+from tests.support import access_context
+
+_ctx = access_context
 from urtlog.delegation_runtime import (
     ArgumentConstraintError,
     DELEGATION_RUNTIME_SCHEMA,
@@ -37,21 +41,6 @@ from urtlog.delegation_runtime import (
 
 def _canonical_json(obj: object) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-
-
-def _ctx(
-    principal: str = "coder-1",
-    *,
-    roles: frozenset[str] = frozenset({"coder", "ops"}),
-    groups: frozenset[str] = frozenset({"tellmesh"}),
-    max_sensitivity: str = "secret",
-) -> AccessContext:
-    return AccessContext(
-        principal=principal,
-        roles=roles,
-        groups=groups,
-        max_sensitivity=max_sensitivity,
-    )
 
 
 def _sample_mcp_registry(*, expires_at: str = "2099-01-01T00:05:00Z") -> dict[str, object]:

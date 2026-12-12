@@ -10,7 +10,7 @@
 
 Declare the observed production topology. The API runs on nvidia-212. The willmos and Orin loopback endpoints are SSH relays to that API and have no local URTLog unit. An update of the sole origin may briefly interrupt both relay endpoints, so the declared rolling budget accounts for that single origin and requires both relay checks after activation.
 
-Resolve the source to the staged release from PR #211. Host enrollment remains a controller action. Its binding digest is populated in the deployment plan when the controller supplies and independently pins that inventory.
+Pin the verified active release from PR #213, which includes the POA repair from PR #211. Host enrollment remains a controller action. Its binding digest is populated in the deployment plan when the controller supplies and independently pins that inventory.
 
 ## Acceptance criteria
 

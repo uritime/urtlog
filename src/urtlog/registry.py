@@ -367,6 +367,12 @@ class UnifiedRegistry:
         reasons: dict[str, int] = {"admissible": 0, "no_snapshot": 0, "prefix_mismatch": 0,
                                    "no_effects": 0, "effects_not_allowed": 0, "no_binding": 0,
                                    "permission_denied": 0, "proposal_not_admitted": 0}
+        samples: dict[str, list[str]] = {key: [] for key in reasons}
+
+        def skip(reason: str, uri: str) -> None:
+            reasons[reason] += 1
+            if len(samples[reason]) < 3:
+                samples[reason].append(uri)
         if catalog is None:
             reasons["no_snapshot"] += 1
             return reasons
@@ -383,34 +389,34 @@ class UnifiedRegistry:
             uri = declaration["uri"]
             path = OperationUri.parse(uri).op_path
             if prefix and not path.startswith(prefix):
-                reasons["prefix_mismatch"] += 1
+                skip("prefix_mismatch", uri)
                 continue
             effects = frozenset(declaration["effects"])
             if not effects:
-                reasons["no_effects"] += 1
+                skip("no_effects", uri)
                 continue
             is_advisory_read = effects <= ADVISORY_EFFECTS
             if is_advisory_read and not effects <= permitted:
-                reasons["effects_not_allowed"] += 1
+                skip("effects_not_allowed", uri)
                 continue
             if not is_advisory_read and not (include_mutating_proposals and effects <= allowed_effects):
-                reasons["effects_not_allowed"] += 1
+                skip("effects_not_allowed", uri)
                 continue
             cap = catalog.advisory_binding(uri)
             if cap is None:
-                reasons["no_binding"] += 1
+                skip("no_binding", uri)
                 continue
             if is_advisory_read:
                 if not set(cap.advisory_permissions or cap.required_permissions) <= ctx.all_memberships:
-                    reasons["permission_denied"] += 1
+                    skip("permission_denied", uri)
                     continue
-                reasons["admissible"] += 1
+                skip("admissible", uri)
                 continue
             if cap.proposal_only is not True:
-                reasons["proposal_not_admitted"] += 1
+                skip("proposal_not_admitted", uri)
                 continue
-            reasons["admissible"] += 1
-        return reasons
+            skip("admissible", uri)
+        return {"counts": reasons, "samples": samples}
 
     def decision_candidates(
         self,

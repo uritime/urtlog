@@ -72,7 +72,7 @@ def _advisory_effects(args: argparse.Namespace) -> frozenset[str]:
 def _add_advisory_catalog_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--refresh-poa-catalog", action="store_true", help="Refresh the trusted local POA snapshot")
     parser.add_argument("--dockuri-registry", type=Path, action="append", default=[], help="Load operator-trusted local bindings")
-    parser.add_argument("--advisory-effects", default="pure,read", help="Comma-separated permitted read-only advisory effects")
+    parser.add_argument("--advisory-effects", default="pure,read,fs:read,docker:read,view:render", help="Comma-separated permitted read-only advisory effects")
     parser.add_argument("--explain-candidates", action="store_true", help="Report why registered declarations did not become decision candidates")
     parser.add_argument(
         "--include-mutating-proposals",

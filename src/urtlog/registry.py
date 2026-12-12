@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 import urllib.request
 
 from . import sqlite_lifecycle
-from .adapters import PolyglotUriCatalog
+from .adapters import PolyglotUriCatalog, ResolvedCapability
 from .dsl import OperationUri, format_utc_us, parse_utc_us, prefix_upper_bound, res_prefix_path
 from .poa_catalog import ADVISORY_EFFECTS, ISSUER, fetch_poa_catalog, validate_snapshot
 from .security import AccessContext, SecurityPolicy, UrnVault
@@ -349,73 +349,91 @@ class UnifiedRegistry:
             )
         return snapshot.revision
 
+    def _current_poa_snapshot(self) -> sqlite3.Row | None:
+        now = _utc_now_us()
+        with self._reader_connection() as reader:
+            return reader.execute(
+                "SELECT * FROM poa_current WHERE issued_us <= ? AND expires_us > ?", (now, now),
+            ).fetchone()
+
+    def _qualify_decision_candidate(
+        self,
+        declaration: dict[str, Any],
+        ctx: AccessContext,
+        catalog: PolyglotUriCatalog,
+        allowed_effects: frozenset[str],
+        include_mutating_proposals: bool,
+        prefix: str | None,
+    ) -> tuple[str, ResolvedCapability | None]:
+        uri = declaration["uri"]
+        path = OperationUri.parse(uri).op_path
+        if not self.policy.can_view_uri(uri, "internal", ctx, op_path=path)[0]:
+            return "uri_not_visible", None
+        if prefix and not path.startswith(prefix):
+            return "prefix_mismatch", None
+
+        effects = frozenset(declaration["effects"])
+        if not effects:
+            return "no_effects", None
+        is_advisory_read = effects <= ADVISORY_EFFECTS
+        if not effects <= allowed_effects or (not is_advisory_read and not include_mutating_proposals):
+            return "effects_not_allowed", None
+
+        cap = catalog.advisory_binding(uri)
+        if cap is None:
+            return "no_binding", None
+        if frozenset(cap.effects) != effects:
+            return "binding_effects_mismatch", None
+        if (
+            cap.metadata.get("status") in ("disabled", "revoked", "unavailable")
+            or (cap.handler is None and (cap.entrypoint is None or not cap.entrypoint.is_file()))
+        ):
+            return "binding_unavailable", None
+        if is_advisory_read:
+            permissions = cap.advisory_permissions or cap.required_permissions
+        else:
+            if (
+                cap.proposal_only is not True
+                or not isinstance(cap.admission_owner, str)
+                or not cap.admission_owner.strip()
+                or not cap.advisory_permissions
+            ):
+                return "proposal_not_admitted", None
+            permissions = cap.advisory_permissions
+        if not set(permissions) <= ctx.all_memberships:
+            return "permission_denied", None
+        return "admissible", cap
+
     def candidate_diagnostics(
         self,
         ctx: AccessContext,
-        catalog: "PolyglotUriCatalog | None",
+        catalog: PolyglotUriCatalog | None,
         *,
         allowed_effects: frozenset[str] = frozenset({"pure", "read"}),
         include_mutating_proposals: bool = False,
         prefix: str | None = None,
-    ) -> dict[str, int]:
-        """Explain why registered declarations do not become decision candidates.
-
-        An empty candidate list is indistinguishable from an empty registry unless the skip reasons
-        are reported. This returns counts per reason so an operator can tell "nothing registered"
-        from "everything lacks a binding", which are different repairs.
-        """
-        reasons: dict[str, int] = {"admissible": 0, "no_snapshot": 0, "prefix_mismatch": 0,
-                                   "no_effects": 0, "effects_not_allowed": 0, "no_binding": 0,
-                                   "permission_denied": 0, "proposal_not_admitted": 0}
-        samples: dict[str, list[str]] = {key: [] for key in reasons}
-
-        def skip(reason: str, uri: str) -> None:
-            reasons[reason] += 1
-            if len(samples[reason]) < 3:
-                samples[reason].append(uri)
+    ) -> dict[str, Any]:
+        """Report D1 qualification counts before the candidate limit, with visible URI samples."""
+        reasons = dict.fromkeys((
+            "admissible", "no_snapshot", "prefix_mismatch", "no_effects", "effects_not_allowed",
+            "no_binding", "binding_effects_mismatch", "binding_unavailable", "permission_denied",
+            "proposal_not_admitted", "uri_not_visible",
+        ), 0)
         if catalog is None:
             reasons["no_snapshot"] += 1
             return reasons
-        now = _utc_now_us()
-        with self._reader_connection() as reader:
-            snapshot = reader.execute(
-                "SELECT * FROM poa_current WHERE issued_us <= ? AND expires_us > ?", (now, now),
-            ).fetchone()
+        snapshot = self._current_poa_snapshot()
         if snapshot is None:
             reasons["no_snapshot"] += 1
             return reasons
-        permitted = ADVISORY_EFFECTS & allowed_effects
+        samples: dict[str, list[str]] = {key: [] for key in reasons}
         for declaration in json.loads(snapshot["declarations_json"]):
-            uri = declaration["uri"]
-            path = OperationUri.parse(uri).op_path
-            if prefix and not path.startswith(prefix):
-                skip("prefix_mismatch", uri)
-                continue
-            effects = frozenset(declaration["effects"])
-            if not effects:
-                skip("no_effects", uri)
-                continue
-            is_advisory_read = effects <= ADVISORY_EFFECTS
-            if is_advisory_read and not effects <= permitted:
-                skip("effects_not_allowed", uri)
-                continue
-            if not is_advisory_read and not (include_mutating_proposals and effects <= allowed_effects):
-                skip("effects_not_allowed", uri)
-                continue
-            cap = catalog.advisory_binding(uri)
-            if cap is None:
-                skip("no_binding", uri)
-                continue
-            if is_advisory_read:
-                if not set(cap.advisory_permissions or cap.required_permissions) <= ctx.all_memberships:
-                    skip("permission_denied", uri)
-                    continue
-                skip("admissible", uri)
-                continue
-            if cap.proposal_only is not True:
-                skip("proposal_not_admitted", uri)
-                continue
-            skip("admissible", uri)
+            reason, _ = self._qualify_decision_candidate(
+                declaration, ctx, catalog, allowed_effects, include_mutating_proposals, prefix,
+            )
+            reasons[reason] += 1
+            if reason != "uri_not_visible" and len(samples[reason]) < 3:
+                samples[reason].append(declaration["uri"])
         return {"counts": reasons, "samples": samples}
 
     def decision_candidates(
@@ -431,50 +449,18 @@ class UnifiedRegistry:
         """Return fresh declarations with an exact, permitted local binding."""
         if catalog is None or limit <= 0:
             return []
-        now = _utc_now_us()
-        with self._reader_connection() as reader:
-            snapshot = reader.execute(
-                "SELECT * FROM poa_current WHERE issued_us <= ? AND expires_us > ?", (now, now),
-            ).fetchone()
+        snapshot = self._current_poa_snapshot()
         if snapshot is None:
             return []
-        permitted = ADVISORY_EFFECTS & allowed_effects
         out: list[dict[str, Any]] = []
         for declaration in json.loads(snapshot["declarations_json"]):
+            _, cap = self._qualify_decision_candidate(
+                declaration, ctx, catalog, allowed_effects, include_mutating_proposals, prefix,
+            )
+            if cap is None:
+                continue
             uri = declaration["uri"]
-            path = OperationUri.parse(uri).op_path
-            if prefix and not path.startswith(prefix):
-                continue
-            effects = frozenset(declaration["effects"])
-            if not effects:
-                continue
-            is_advisory_read = effects <= ADVISORY_EFFECTS
-            if is_advisory_read:
-                if not effects <= permitted:
-                    continue
-            elif not (include_mutating_proposals and effects <= allowed_effects):
-                continue
-            cap = catalog.advisory_binding(uri)
-            if (
-                cap is None or frozenset(cap.effects) != effects
-                or cap.metadata.get("status") in ("disabled", "revoked", "unavailable")
-                or (cap.handler is None and (cap.entrypoint is None or not cap.entrypoint.is_file()))
-            ):
-                continue
-            if is_advisory_read:
-                if not set(cap.advisory_permissions or cap.required_permissions) <= ctx.all_memberships:
-                    continue
-            else:
-                if (
-                    cap.proposal_only is not True
-                    or not isinstance(cap.admission_owner, str)
-                    or not cap.admission_owner.strip()
-                    or not cap.advisory_permissions
-                    or not set(cap.advisory_permissions) <= ctx.all_memberships
-                ):
-                    continue
-            if not self.policy.can_view_uri(uri, "internal", ctx, op_path=path)[0]:
-                continue
+            is_advisory_read = set(cap.effects) <= ADVISORY_EFFECTS
             urn = declaration.get("urn")
             if urn and not self.policy.can_view_urn(urn, "internal", ctx)[0]:
                 urn = None

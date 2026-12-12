@@ -16,6 +16,7 @@ import threading
 from typing import Any, TextIO
 from urllib.parse import parse_qs, urlsplit
 
+from . import sqlite_lifecycle
 from .adapters import PolyglotUriCatalog
 from .approval_receipts import ApprovalReceiptRegistry
 from .decision import UrtDecisionAdvisor
@@ -726,6 +727,24 @@ class _LoopbackHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 128
+
+    def process_request_thread(self, request, client_address):
+        """Reclaim this handler thread's persistent SQLite readers on exit.
+
+        ``sqlite_lifecycle.persistent_reader`` caches one reader per thread and
+        keeps a strong reference in its module-level registry. A connection runs
+        on its own thread here, so without this cleanup the reader outlives the
+        thread and every idempotent UriBus request leaks one or two SQLite
+        connections until the process exhausts its file-descriptor limit; the
+        server then busy-spins on failed ``accept`` calls.
+
+        A keep-alive connection still reuses its readers: cleanup runs only when
+        the connection thread ends.
+        """
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            sqlite_lifecycle.close_persistent_readers()
 
 
 def build_rest_server(

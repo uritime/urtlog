@@ -21,6 +21,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from .dsl import parse_utc_us
+from .uribus_delivery import DELIVERY_HANDLERS
 
 if TYPE_CHECKING:  # pragma: no cover
     from .adapters import PolyglotUriCatalog
@@ -85,6 +86,7 @@ _URIBUS_HANDLER_EFFECTS: dict[str, str] = {
     "proc://uribus/wellman/fleet/conformance": "observe",
     "proc://uribus/deployment/drift": "observe",
     "proc://uribus/registry/list": "observe",
+    **dict.fromkeys(DELIVERY_HANDLERS, "observe"),
 }
 _LOCATOR = re.compile(r"\A[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9._~:/@%+-]{1,287}\Z")
 _IDENT_BAD = re.compile(r"[^a-z0-9._-]+")

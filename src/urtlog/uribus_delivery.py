@@ -58,9 +58,14 @@ _RULES: dict[str, dict[str, Finding | None]] = {
         "ready": Finding("execution", "waiting", "repair_ready", "coding-agent", "wait_for_claim"),
         "claimed": Finding("execution", "waiting", "repair_claimed", "coding-agent", "wait_for_execution_start"),
         "running": Finding("execution", "running", "repair_running", "coding-agent", "wait_for_execution_result"),
+        "pending": Finding("execution", "waiting", "repair_pending", "coding-agent", "wait_for_claim"),
         "failed": Finding("execution", "blocked", "repair_failed", "coding-agent", "diagnose_execution_failure"),
         "canceled": Finding("execution", "blocked", "repair_canceled", "coding-agent", "reconcile_canceled_repair"),
+        "blocked": Finding("execution", "blocked", "repair_blocked", "coding-agent", "diagnose_blocked_repair"),
+        "waiting_input": Finding("execution", "waiting", "repair_waiting_input", "owner", "provide_input"),
+        "done": None,
         "finished": None,
+        "skipped": None,
     },
     "willman": {
         "available": None,
@@ -97,6 +102,30 @@ _RULES: dict[str, dict[str, Finding | None]] = {
         "publication_blocked": Finding("publication", "blocked", "publication_blocked", "validator", "diagnose_publication_blocker"),
     },
 }
+_STATE_ALIASES: dict[str, dict[str, str]] = {
+    "planfile": {
+        "in_progress": "running",
+        "in-progress": "running",
+        "active": "running",
+        "working": "running",
+        "assigned": "claimed",
+        "queued": "ready",
+        "complete": "done",
+        "completed": "done",
+        "success": "done",
+        "succeeded": "done",
+        "cancelled": "canceled",
+        "error": "failed",
+        "waiting-for-input": "waiting_input",
+        "waiting_for_input": "waiting_input",
+        "waiting-for-dependency": "waiting_dependency",
+        "waiting_for_dependency": "waiting_dependency",
+    },
+    "onedev": {"in-progress": "running", "in_progress": "running", "pending": "queued"},
+    "checks": {"in-progress": "pending", "in_progress": "pending", "error": "failed"},
+    "github": {"merged": "merged_unverified"},
+}
+
 _TERMINAL_GITHUB = frozenset({"closed", "merged_by_validator", "merged_by_owner", "merged_unverified"})
 _MERGE_PROVENANCE = {
     "merged_by_validator": "autonomous-validator-proof",
@@ -143,6 +172,9 @@ def _observation(source: str, raw: Any) -> dict[str, Any]:
             or any(character < " " or character == "\x7f" for character in state)):
         raise ValueError("observation state must be a bounded printable string")
     folded = state.strip().casefold()
+    alias = _STATE_ALIASES.get(source, {}).get(folded)
+    if alias is not None:
+        folded = alias
     rules = _RULES[source]
     known = folded in rules
     state = folded if known else state.strip()
@@ -241,6 +273,7 @@ def _catalog_digest() -> str:
         },
         "merge_provenance": dict(_MERGE_PROVENANCE),
         "unknown_state": asdict(_UNKNOWN_STATE),
+        "state_aliases": {source: dict(aliases) for source, aliases in sorted(_STATE_ALIASES.items())},
         "max_extension_fields": _MAX_EXTENSION_FIELDS,
         "max_extension_bytes": _MAX_EXTENSION_BYTES,
     }
@@ -260,6 +293,7 @@ def _catalog(arguments: dict[str, Any]) -> dict[str, Any]:
         "optional_observation_fields": ["evidence_ref"],
         "extension_fields": {"max_fields": _MAX_EXTENSION_FIELDS, "max_bytes": _MAX_EXTENSION_BYTES,
                              "unknown_state": asdict(_UNKNOWN_STATE)},
+        "state_aliases": {source: dict(aliases) for source, aliases in sorted(_STATE_ALIASES.items())},
         "sources": {
             source: {state: asdict(finding) if finding else None for state, finding in rules.items()}
             for source, rules in _RULES.items()

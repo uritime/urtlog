@@ -203,3 +203,52 @@ def test_catalog_exposes_digest_and_unknown_state_policy():
     assert catalog["version"] == "uritime.uribus.delivery-catalog/v1"
     assert catalog["digest"] == classify_delivery(request(github="open"))["catalog_digest"]
     assert catalog["extension_fields"]["unknown_state"]["reason_code"] == "delivery_state_unrecognized"
+
+
+def test_planfile_state_aliases_resolve_to_canonical_findings():
+    cases = [
+        ("in-progress", "repair_running", "running", "running"),
+        ("in_progress", "repair_running", "running", "running"),
+        ("pending", "repair_pending", "waiting", "pending"),
+        ("waiting_input", "repair_waiting_input", "waiting", "waiting_input"),
+        ("blocked", "repair_blocked", "blocked", "blocked"),
+        ("cancelled", "repair_canceled", "blocked", "canceled"),
+        ("error", "repair_failed", "blocked", "failed"),
+    ]
+    for raw, reason, finding_state, canonical_state in cases:
+        result = classify_delivery(request(github="open", planfile=raw))
+        assert result["primary"]["reason_code"] == reason
+        assert result["primary"]["state"] == finding_state
+        assert result["observations"]["planfile"]["state"] == canonical_state
+        assert result["observations"]["planfile"]["state_unknown"] is False
+        assert all(item["reason_code"] != "delivery_state_unrecognized" for item in result["findings"])
+
+
+def test_done_and_succeeded_planfile_states_are_terminal_positive():
+    for raw, canonical in (("done", "done"), ("succeeded", "done"), ("success", "done"), ("finished", "finished")):
+        result = classify_delivery(request(github="open", planfile=raw))
+        assert result["observations"]["planfile"]["state"] == canonical
+        assert result["observations"]["planfile"]["state_unknown"] is False
+        assert result["primary"]["reason_code"] == "delivery_evidence_incomplete"
+        assert all(item["reason_code"] != "delivery_state_unrecognized" for item in result["findings"])
+
+
+def test_other_source_aliases_resolve_without_quarantine():
+    merged = classify_delivery(request(github="merged"))
+    assert merged["primary"]["reason_code"] == "merge_actor_unverified"
+    assert merged["observations"]["github"]["state"] == "merged_unverified"
+
+    onedev = classify_delivery(request(github="open", onedev="in-progress"))
+    assert onedev["primary"]["reason_code"] == "onedev_running"
+    assert onedev["observations"]["onedev"]["state"] == "running"
+
+    checks = classify_delivery(request(github="open", checks="in_progress"))
+    assert checks["primary"]["reason_code"] == "required_checks_pending"
+    assert checks["observations"]["checks"]["state"] == "pending"
+
+
+def test_catalog_exposes_state_aliases():
+    catalog = _catalog({})
+    assert catalog["state_aliases"]["planfile"]["in_progress"] == "running"
+    assert catalog["state_aliases"]["github"]["merged"] == "merged_unverified"
+    assert catalog["digest"] == classify_delivery(request(github="open"))["catalog_digest"]

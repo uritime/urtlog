@@ -349,6 +349,69 @@ class UnifiedRegistry:
             )
         return snapshot.revision
 
+    def candidate_diagnostics(
+        self,
+        ctx: AccessContext,
+        catalog: "PolyglotUriCatalog | None",
+        *,
+        allowed_effects: frozenset[str] = frozenset({"pure", "read"}),
+        include_mutating_proposals: bool = False,
+        prefix: str | None = None,
+    ) -> dict[str, int]:
+        """Explain why registered declarations do not become decision candidates.
+
+        An empty candidate list is indistinguishable from an empty registry unless the skip reasons
+        are reported. This returns counts per reason so an operator can tell "nothing registered"
+        from "everything lacks a binding", which are different repairs.
+        """
+        reasons: dict[str, int] = {"admissible": 0, "no_snapshot": 0, "prefix_mismatch": 0,
+                                   "no_effects": 0, "effects_not_allowed": 0, "no_binding": 0,
+                                   "permission_denied": 0, "proposal_not_admitted": 0}
+        if catalog is None:
+            reasons["no_snapshot"] += 1
+            return reasons
+        now = _utc_now_us()
+        with self._reader_connection() as reader:
+            snapshot = reader.execute(
+                "SELECT * FROM poa_current WHERE issued_us <= ? AND expires_us > ?", (now, now),
+            ).fetchone()
+        if snapshot is None:
+            reasons["no_snapshot"] += 1
+            return reasons
+        permitted = ADVISORY_EFFECTS & allowed_effects
+        for declaration in json.loads(snapshot["declarations_json"]):
+            uri = declaration["uri"]
+            path = OperationUri.parse(uri).op_path
+            if prefix and not path.startswith(prefix):
+                reasons["prefix_mismatch"] += 1
+                continue
+            effects = frozenset(declaration["effects"])
+            if not effects:
+                reasons["no_effects"] += 1
+                continue
+            is_advisory_read = effects <= ADVISORY_EFFECTS
+            if is_advisory_read and not effects <= permitted:
+                reasons["effects_not_allowed"] += 1
+                continue
+            if not is_advisory_read and not (include_mutating_proposals and effects <= allowed_effects):
+                reasons["effects_not_allowed"] += 1
+                continue
+            cap = catalog.advisory_binding(uri)
+            if cap is None:
+                reasons["no_binding"] += 1
+                continue
+            if is_advisory_read:
+                if not set(cap.advisory_permissions or cap.required_permissions) <= ctx.all_memberships:
+                    reasons["permission_denied"] += 1
+                    continue
+                reasons["admissible"] += 1
+                continue
+            if cap.proposal_only is not True:
+                reasons["proposal_not_admitted"] += 1
+                continue
+            reasons["admissible"] += 1
+        return reasons
+
     def decision_candidates(
         self,
         ctx: AccessContext,

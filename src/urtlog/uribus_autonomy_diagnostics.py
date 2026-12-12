@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .evaluation import VALID_FAILURE_CLASSES
+from .probe_cache import TtlCache
 
 AUTONOMY_DIAGNOSTICS_HANDLERS: tuple[str, ...] = (
     "proc://willman/blockers/summary",
@@ -28,38 +29,7 @@ _BEHIND_RE = re.compile(r"\[[^\]]*behind (\d+)")
 _FAILURE_CLASSES = ("state_corruption", "env_drift", "policy_conflict", "run_deterministic_repair")
 
 
-class _TtlCache:
-    """Bounded thread-safe monotonic TTL cache for read-only diagnostics."""
-
-    def __init__(self, max_entries: int = 32) -> None:
-        self._max = max(8, max_entries)
-        self._lock = threading.Lock()
-        self._data: dict[tuple[Any, ...], tuple[float, Any]] = {}
-
-    def get(self, key: tuple[Any, ...], *, bypass: bool = False) -> Any:
-        if bypass:
-            return None
-        now = time.monotonic()
-        with self._lock:
-            hit = self._data.get(key)
-            if hit and hit[0] > now:
-                return hit[1]
-            self._data.pop(key, None)
-            return None
-
-    def set(self, key: tuple[Any, ...], value: Any, ttl_seconds: float) -> Any:
-        with self._lock:
-            if len(self._data) >= self._max:
-                self._data.pop(next(iter(self._data)))
-            self._data[key] = (time.monotonic() + ttl_seconds, value)
-        return value
-
-    def clear(self) -> None:
-        with self._lock:
-            self._data.clear()
-
-
-_CACHE = _TtlCache()
+_CACHE = TtlCache()
 
 
 def _default_projects_db() -> Path:

@@ -15,7 +15,6 @@ from .dsl import parse_dsl_line, parse_utc_us
 from .registry import UnifiedRegistry
 from .security import AccessContext, UrnVault
 from .store import UrtLogStore
-from .cli_utils import add_configured_subparser
 from .table_view import TableFilter, configure_table_parser, filter_from_args, resolve_terminal_width, stream_event_table
 
 
@@ -552,16 +551,6 @@ def configure_shell_parser(parser: argparse.ArgumentParser) -> argparse.Argument
     parser.add_argument("--ascii", action="store_true", help="Default to ASCII borders")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI color output")
     return parser
-
-
-def add_shell_subparser(subparsers: Any) -> argparse.ArgumentParser:
-    """Register the `shell` subcommand on an argparse subparsers object."""
-    return add_configured_subparser(
-        subparsers,
-        "shell",
-        "Start interactive URTLog CLI shell REPL (table, tail, query, tree, custody, registry, ...)",
-        configure_shell_parser,
-    )
 
 
 def run_shell_command(

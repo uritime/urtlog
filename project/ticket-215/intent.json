@@ -1,0 +1,29 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-215",
+  "summary": "Extract the shared probe TTL cache",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-215/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/probe_cache.py",
+    "src/urtlog/uribus_autonomy_diagnostics.py",
+    "src/urtlog/uribus_autonomy_status.py",
+    "src/urtlog/uribus_fleet_observability.py",
+    "src/urtlog/uribus_observability.py",
+    "tests/test_probe_cache.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

@@ -15,6 +15,7 @@ from .dsl import parse_dsl_line, parse_utc_us
 from .registry import UnifiedRegistry
 from .security import AccessContext, UrnVault
 from .store import UrtLogStore
+from .cli_utils import add_configured_subparser
 from .table_view import TableFilter, configure_table_parser, filter_from_args, resolve_terminal_width, stream_event_table
 
 
@@ -555,11 +556,12 @@ def configure_shell_parser(parser: argparse.ArgumentParser) -> argparse.Argument
 
 def add_shell_subparser(subparsers: Any) -> argparse.ArgumentParser:
     """Register the `shell` subcommand on an argparse subparsers object."""
-    parser = subparsers.add_parser(
+    return add_configured_subparser(
+        subparsers,
         "shell",
-        help="Start interactive URTLog CLI shell REPL (table, tail, query, tree, custody, registry, ...)",
+        "Start interactive URTLog CLI shell REPL (table, tail, query, tree, custody, registry, ...)",
+        configure_shell_parser,
     )
-    return configure_shell_parser(parser)
 
 
 def run_shell_command(

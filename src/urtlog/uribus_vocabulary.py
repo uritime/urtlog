@@ -19,6 +19,8 @@ import json
 import re
 from typing import Any
 
+from .uribus_validation import require_object as _object
+
 
 VOCABULARY_CATALOG = "proc://uribus/vocabulary/catalog"
 VOCABULARY_CLASSIFY = "proc://uribus/vocabulary/classify"
@@ -176,12 +178,6 @@ def catalog_digest() -> str:
     payload = json.dumps({"version": VOCABULARY_VERSION, "domains": _DOMAINS},
                          sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
-
-
-def _object(value: Any, required: set[str], optional: set[str], name: str) -> dict[str, Any]:
-    if not isinstance(value, dict) or not required <= value.keys() or value.keys() - required - optional:
-        raise ValueError(f"invalid {name} fields")
-    return value
 
 
 def _clean(value: Any, name: str, limit: int) -> str:

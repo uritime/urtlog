@@ -12,10 +12,13 @@ opens no business transaction and cannot write.
 from __future__ import annotations
 
 import os
+from functools import partial
 import sqlite3
 import threading
 from contextlib import closing, contextmanager
 from typing import Iterator
+
+from .values import positive_int
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
@@ -57,17 +60,13 @@ class SqliteLifecycleError(ValueError):
         self.code = code
         self.detail = detail
 
+_positive_int = partial(positive_int, error=SqliteLifecycleError)
+
 
 def _positive_number(value: object, code: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
         raise SqliteLifecycleError(code, repr(value))
     return float(value)
-
-
-def _positive_int(value: object, code: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise SqliteLifecycleError(code, repr(value))
-    return value
 
 
 @contextmanager
@@ -238,3 +237,11 @@ def checkpoint_wal(conn: sqlite3.Connection, mode: str = "PASSIVE") -> tuple[int
     if row is None:
         return (0, 0, 0)
     return (int(row[0]), int(row[1]), int(row[2]))
+
+
+def close_store(store: object) -> None:
+    """Close a store's writer connection and release its shared readers once."""
+    reader_owner = bool(getattr(store, "_reader_owner", False))
+    if reader_owner:
+        store._reader_owner = False
+    close_connection(store.conn, db_path=store.db_path, reader_owner=reader_owner)

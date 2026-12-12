@@ -13,3 +13,9 @@ def as_number(value: Any) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def positive_int(value: Any, code: str, error: type[Exception]) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise error(code, repr(value))
+    return value

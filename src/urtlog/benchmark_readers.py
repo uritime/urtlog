@@ -20,6 +20,9 @@ import threading
 import time
 from contextlib import closing
 from pathlib import Path
+from functools import partial
+
+from .values import positive_int
 from typing import Any, Iterable, Sequence
 
 from . import sqlite_lifecycle
@@ -38,11 +41,7 @@ class BenchmarkError(ValueError):
         self.code = code
         self.detail = detail
 
-
-def _positive_int(value: object, code: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise BenchmarkError(code, repr(value))
-    return value
+_positive_int = partial(positive_int, error=BenchmarkError)
 
 
 def _percentile(sorted_values: Sequence[float], fraction: float) -> float:

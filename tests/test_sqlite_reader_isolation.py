@@ -57,18 +57,18 @@ def test_get_record_returns_none_for_unknown_ids(tmp_path) -> None:
         assert store.get_record("absent") is None
 
 
-def test_store_evidence_reader_is_query_only(tmp_path) -> None:
-    with closing(UrtLogStore(tmp_path / "store")) as store:
-        with pytest.raises(sqlite3.OperationalError):
-            with store._evidence_reader() as reader:
-                reader.execute("INSERT INTO events (event_id) VALUES ('nope')")
-
-
-def test_registry_reader_is_query_only(tmp_path) -> None:
-    with closing(UnifiedRegistry(tmp_path / "registry")) as registry:
-        with pytest.raises(sqlite3.OperationalError):
-            with registry._reader_connection() as reader:
-                reader.execute("INSERT INTO registry_entries (entry_id) VALUES ('nope')")
+@pytest.mark.parametrize("kind", ["store", "registry"])
+def test_reader_is_query_only(kind: str, tmp_path) -> None:
+    if kind == "store":
+        with closing(UrtLogStore(tmp_path / "store")) as store:
+            with pytest.raises(sqlite3.OperationalError):
+                with store._evidence_reader() as reader:
+                    reader.execute("INSERT INTO events (event_id) VALUES ('nope')")
+    else:
+        with closing(UnifiedRegistry(tmp_path / "registry")) as registry:
+            with pytest.raises(sqlite3.OperationalError):
+                with registry._reader_connection() as reader:
+                    reader.execute("INSERT INTO registry_entries (entry_id) VALUES ('nope')")
 
 
 def test_audit_reports_only_setup_probes_as_shared_reads():

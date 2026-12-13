@@ -140,3 +140,91 @@ class OpsIngestAndChainAnchorTest(unittest.TestCase):
             ])
             self.assertEqual(records[0].metadata.get("raw_status"), "warning")
             self.assertEqual(records[1].metadata.get("raw_status"), "failed")
+
+    def test_supervisor_ingest_idempotent_handles_receipts_and_tail_limit(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sup_file = root / "supervisor-events.jsonl"
+            lines = [
+                json.dumps({
+                    "schema": "uritime.urtlog.record/v2",
+                    "kind": "log",
+                    "stage": "completed",
+                    "status": "succeeded",
+                    "actor": "subactor:supervisor",
+                    "action": "supervisor.subactor.observed",
+                    "uri": "proc://subactor/supervisor/event/subactor.observed",
+                    "timestamp": "2026-12-13T10:00:00Z",
+                    "host": "nvidia",
+                    "details": {"eventId": "evt-1", "type": "subactor.observed", "source": "subactor-supervisor", "project": "local-project"},
+                }),
+                json.dumps({
+                    "schema": "uritime.urtlog.record/v2",
+                    "kind": "log",
+                    "stage": "completed",
+                    "status": "succeeded",
+                    "actor": "subactor:supervisor",
+                    "action": "supervisor.supervisor.assessed",
+                    "uri": "proc://subactor/supervisor/event/supervisor.assessed",
+                    "timestamp": "2026-12-13T10:01:00Z",
+                    "host": "nvidia",
+                    "details": {"eventId": "evt-2", "type": "supervisor.assessed", "source": "subactor-supervisor", "project": "local-project"},
+                }),
+                json.dumps({
+                    "schema": "wellmanifest.service-update-receipt/v1",
+                    "kind": "log",
+                    "actor": "subactor:supervisor",
+                    "serviceId": "subactor.supervisor",
+                    "status": "promoted",
+                    "unit": "subactor-supervisor.service",
+                    "verifiedAt": "2026-12-13T10:02:00Z",
+                    "targetSha": "aad09a853e14b244d4c5f64325f66ce0411e4a91",
+                    "attestationKind": "autonomous-validator-proof",
+                }),
+                json.dumps({
+                    "schema": "wellmanifest.service-update-receipt/v1",
+                    "kind": "log",
+                    "actor": "subactor:supervisor",
+                    "serviceId": "subactor.supervisor",
+                    "status": "rejected",
+                    "unit": "subactor-supervisor.service",
+                    "verifiedAt": "2026-12-13T10:03:00Z",
+                    "targetSha": "cf5d2b6770e8786b1a45905fe0a4684a966a5ed2",
+                    "code": "attestation_missing",
+                }),
+                json.dumps({
+                    "schema": "uritime.urtlog.record/v2",
+                    "kind": "log",
+                    "stage": "completed",
+                    "status": "failed",
+                    "actor": "subactor:supervisor",
+                    "action": "supervisor.ci.pipeline_failed",
+                    "uri": "proc://subactor/supervisor/event/ci.pipeline_failed",
+                    "timestamp": "2026-12-13T10:04:00Z",
+                    "host": "nvidia",
+                    "details": {"eventId": "evt-5", "type": "ci.pipeline_failed", "source": "subactor-supervisor", "project": "local-project"},
+                }),
+            ]
+            sup_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            ip6 = "fd7a:115c:a1e0::b401:e4db"
+            tail_records = ops_ingest.adapt_supervisor_events_jsonl(sup_file, location_ip6=ip6, limit=2)
+            self.assertEqual(len(tail_records), 2)
+            self.assertTrue(tail_records[0].event_id.startswith("sup-receipt-"))
+            self.assertEqual(tail_records[0].status, "rejected")
+            self.assertEqual(tail_records[1].event_id, "sup-evt-5")
+            self.assertEqual(tail_records[1].status, "failed")
+
+            state_dir = root / "state"
+            self.assertEqual(cli_main(["--state", str(state_dir), "--principal", "subactor:supervisor", "ingest", "--source", "supervisor", "--file", str(sup_file), "--location-ip6", ip6]), 0)
+            self.assertEqual(cli_main(["--state", str(state_dir), "--principal", "subactor:supervisor", "ingest", "--source", "supervisor", "--file", str(sup_file), "--location-ip6", ip6]), 0)
+
+            with UrtLogStore(state_dir) as store, store._event_connection() as conn:
+                rows = conn.execute("SELECT event_id, status, stage FROM events WHERE source='subactor-supervisor' ORDER BY at_us").fetchall()
+                self.assertEqual(len(rows), 5)
+                self.assertEqual([r[1] for r in rows], ["succeeded", "succeeded", "deployed", "rejected", "failed"])
+                loc_urns = conn.execute("SELECT urn FROM event_urns WHERE direction='out' AND urn=?", (f"urn:uritime:loc:ip6:{ip6}",)).fetchall()
+                self.assertEqual(len(loc_urns), 5)
+                self.assertTrue(chain.verify(conn)["ok"])
+                alerts = ops_ingest.collect_health_alerts(conn, location_ip6=ip6)
+                self.assertEqual(alerts["metrics"]["supervisor_events"], 5)

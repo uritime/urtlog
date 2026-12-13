@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import chain
-from .dsl import Custody, DataRef, OperationUri, UrtEventRecord, UrtTime, parse_utc_us
+from .dsl import VALID_STAGES, VALID_STATUSES, Custody, DataRef, OperationUri, UrtEventRecord, UrtTime, parse_utc_us
 from .store import _record_from_json
 
 _PROC_IF_INET6 = Path("/proc/net/if_inet6")
@@ -43,6 +43,14 @@ _FIXPLESK_SENSOR_STATUS_MAP = {
     "passed": "ok",
     "healthy": "ok",
     "info": "ok",
+}
+_SUPERVISOR_STATUS_MAP = {
+    "promoted": "deployed",
+    "ok": "succeeded",
+    "completed": "succeeded",
+    "error": "failed",
+    "warn": "unknown",
+    "warning": "unknown",
 }
 
 
@@ -214,6 +222,136 @@ def adapt_fixplesk_uribus_jsonl(
     return out
 
 
+def _supervisor_receipt_to_record(
+    item: dict[str, Any], *, principal: str, loc: dict[str, Any],
+) -> UrtEventRecord:
+    at_raw = str(item.get("verifiedAt") or item.get("timestamp") or "").strip()
+    at_us = parse_utc_us(at_raw) if at_raw else int(datetime.now(UTC).timestamp() * 1_000_000)
+    raw_status = str(item.get("status") or "unknown").strip().lower()
+    mapped = _SUPERVISOR_STATUS_MAP.get(raw_status, raw_status)
+    status = mapped if mapped in VALID_STATUSES else "unknown"
+    unit = str(item.get("unit") or item.get("serviceId") or "subactor-supervisor.service").strip()
+    unit_slug = re.sub(r"[^a-z0-9._-]+", "-", unit.lower()).strip("-") or "subactor-supervisor"
+    target_sha = str(item.get("targetSha") or "").strip()
+    digest = hashlib.sha256(f"{unit}|{raw_status}|{target_sha}|{at_raw}".encode()).hexdigest()[:16]
+    actor = str(item.get("actor") or principal).strip() or principal
+    stage = "deployed" if status == "deployed" else "completed"
+    meta: dict[str, Any] = {
+        "schema": item.get("schema"),
+        "serviceId": item.get("serviceId"),
+        "unit": unit,
+        "targetSha": target_sha or None,
+        "code": item.get("code"),
+        "attestationKind": item.get("attestationKind"),
+        "location_ip6": loc["ip6"],
+        "location_urn": loc["location_urn"],
+        "host_urn": loc["host_urn"],
+    }
+    if status != raw_status:
+        meta["raw_status"] = raw_status
+    summary = f"service-update {unit} {raw_status} {target_sha[:12]}".strip()[:240]
+    return UrtEventRecord(
+        event_id=f"sup-receipt-{digest}",
+        kind="log",
+        source="subactor-supervisor",
+        urt=UrtTime(at_us=at_us),
+        uri=OperationUri.parse(f"proc://subactor/supervisor/service-update/{status}"),
+        inputs=(DataRef(urn=f"urn:subactor:service:{unit_slug}"),),
+        outputs=(DataRef(urn=loc["location_urn"]), DataRef(urn=loc["host_urn"])),
+        status=status,
+        stage=stage,
+        actor=actor,
+        owner_principal=actor,
+        summary=summary,
+        metadata=meta,
+        custody=Custody(commissioned_by=principal, executed_by=actor),
+    )
+
+
+def adapt_supervisor_events_jsonl(
+    path: Path, *, principal: str = "subactor:supervisor", location_ip6: str | None = None, limit: int = 5000,
+) -> list[UrtEventRecord]:
+    """Convert `supervisor-events.jsonl` streams into canonical UrtEventRecord items with IPv6 + URN labels."""
+    loc = detect_location_label(location_ip6=location_ip6)
+    entries: list[str] = []
+    for jsonl_file in _iter_jsonl_files(path):
+        for raw_line in jsonl_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            if raw_line.strip():
+                entries.append(raw_line)
+    # Keep the newest tail entries so bounded periodic ingest never stalls on historical head records.
+    if limit > 0 and len(entries) > limit:
+        entries = entries[-limit:]
+
+    out: list[UrtEventRecord] = []
+    for raw_line in entries:
+        item = json.loads(raw_line)
+        if not isinstance(item, dict):
+            continue
+        if item.get("schema") == "wellmanifest.service-update-receipt/v1":
+            out.append(_supervisor_receipt_to_record(item, principal=principal, loc=loc))
+            continue
+
+        details = item.get("details") if isinstance(item.get("details"), dict) else {}
+        action = str(item.get("action") or details.get("type") or "supervisor.event").strip()
+        at_raw = str(item.get("timestamp") or item.get("at") or "").strip()
+        at_us = parse_utc_us(at_raw) if at_raw else int(datetime.now(UTC).timestamp() * 1_000_000)
+        raw_event_id = str(details.get("eventId") or item.get("event_id") or "").strip()
+        if raw_event_id:
+            clean_id = re.sub(r"[^A-Za-z0-9._:-]+", "-", raw_event_id).strip("-")
+            event_id = clean_id if clean_id.startswith("sup-") else f"sup-{clean_id}"
+        else:
+            digest = hashlib.sha256(f"{action}|{at_raw}|{raw_line}".encode()).hexdigest()[:16]
+            event_id = f"sup-{digest}"
+
+        uri_raw = str(item.get("uri") or "").strip()
+        if not uri_raw:
+            action_slug = re.sub(r"[^a-z0-9._-]+", "-", action.lower()).strip("-") or "event"
+            uri_raw = f"proc://subactor/supervisor/event/{action_slug}"
+        raw_status = str(item.get("status") or "succeeded").strip().lower()
+        mapped = _SUPERVISOR_STATUS_MAP.get(raw_status, raw_status)
+        status = mapped if mapped in VALID_STATUSES else "unknown"
+        stage_raw = str(item.get("stage") or "completed").strip().lower()
+        stage = stage_raw if stage_raw in VALID_STAGES else "completed"
+        actor = str(item.get("actor") or principal).strip() or principal
+        src = str(details.get("source") or "subactor-supervisor").strip() or "subactor-supervisor"
+        project = str(details.get("project") or "").strip()
+        project_slug = re.sub(r"[^a-z0-9._-]+", "-", project.lower()).strip("-")
+        inputs = (DataRef(urn=f"urn:subactor:project:{project_slug}"),) if project_slug else ()
+        outputs = (DataRef(urn=loc["location_urn"]), DataRef(urn=loc["host_urn"]))
+        summary = (f"{action} ({project})" if project else action)[:240]
+        meta: dict[str, Any] = {
+            "schema": item.get("schema"),
+            "action": action,
+            "host": item.get("host"),
+            "details": details,
+            "location_ip6": loc["ip6"],
+            "location_urn": loc["location_urn"],
+            "host_urn": loc["host_urn"],
+        }
+        if status != raw_status:
+            meta["raw_status"] = raw_status
+
+        out.append(
+            UrtEventRecord(
+                event_id=event_id,
+                kind="log",
+                source=src,
+                urt=UrtTime(at_us=at_us),
+                uri=OperationUri.parse(uri_raw),
+                inputs=inputs,
+                outputs=outputs,
+                status=status,
+                stage=stage,
+                actor=actor,
+                owner_principal=actor,
+                summary=summary,
+                metadata=meta,
+                custody=Custody(commissioned_by=principal, executed_by=actor),
+            )
+        )
+    return out
+
+
 def collect_health_alerts(
     conn: sqlite3.Connection,
     *,
@@ -239,6 +377,7 @@ def collect_health_alerts(
     ).fetchone()[0]
     koru_events = conn.execute("SELECT count(*) FROM events WHERE source='koru'").fetchone()[0]
     fixplesk_events = conn.execute("SELECT count(*) FROM events WHERE source LIKE 'fixplesk%'").fetchone()[0]
+    supervisor_events = conn.execute("SELECT count(*) FROM events WHERE source='subactor-supervisor'").fetchone()[0]
 
     checks = [
         ("URTLOG-CHAIN-ORPHANS", "critical", "urn:uritime:urtlog:chain:central", orphaned_chain_links, 0),
@@ -274,6 +413,7 @@ def collect_health_alerts(
             "uribus_unsettled_plans": int(uribus_unsettled_plans),
             "koru_events": int(koru_events),
             "fixplesk_events": int(fixplesk_events),
+            "supervisor_events": int(supervisor_events),
         },
         "alerts": alerts,
     }

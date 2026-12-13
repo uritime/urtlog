@@ -12,7 +12,7 @@ from .security_acl import SENSITIVITY_RANK, AccessContext
 from .store import UrtLogStore
 
 _SANDBOX_SERVICES = ("shs", "twinpilot", "sandbox")
-_TERMINAL_STATUSES = frozenset({"succeeded", "failed", "canceled"})
+_TERMINAL_STATUSES = frozenset({"succeeded", "deployed", "failed", "canceled"})
 
 
 def _now_us() -> int:

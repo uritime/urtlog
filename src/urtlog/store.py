@@ -1050,6 +1050,74 @@ class UrtLogStore:
             "readers_denied": sorted({a["accessor"] for a in audits if a["decision"] == "DENY"}),
         }
 
+    def hil_timeline(self, run_id: str, ctx: AccessContext, *, limit: int = 500) -> dict[str, Any]:
+        """Project chronological HiL per-actor execution, custody, and deployed status for a run."""
+        rows = self.query(ctx, run_id=run_id, order_asc=True, limit=max(1, min(int(limit), 2000)))
+        events: list[dict[str, Any]] = []
+        actors_observed: list[str] = []
+        seen_actors: set[str] = set()
+        pending_steps: dict[str, bool] = {}
+
+        for rec in rows:
+            meta = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
+            actor = str(rec.get("actor") or "").strip() or "unknown"
+            if actor not in seen_actors:
+                seen_actors.add(actor)
+                actors_observed.append(actor)
+            actor_kind = actor.split(":", 1)[0] if ":" in actor else "unknown"
+            status = str(meta.get("hil_status") or rec.get("status") or "").strip().lower()
+            stage = str(meta.get("hil_stage") or rec.get("stage") or "").strip().lower()
+            step_id = meta.get("step_id")
+            uri_raw = rec.get("uri", {}).get("raw") if isinstance(rec.get("uri"), dict) else rec.get("uri")
+            step_key = str(step_id) if step_id is not None else str(uri_raw or "")
+            if status == "awaiting_human" or stage == "awaiting_human":
+                pending_steps[step_key] = True
+            elif status in {"approved", "rejected", "deployed", "succeeded", "failed", "canceled"} or stage in {
+                "human_decided",
+                "deployed",
+                "verified",
+            }:
+                pending_steps[step_key] = False
+            urt_obj = rec.get("urt") if isinstance(rec.get("urt"), dict) else {}
+            custody_raw = rec.get("custody") if isinstance(rec.get("custody"), dict) else {}
+            events.append(
+                {
+                    "at_us": int(urt_obj.get("at_us") or 0),
+                    "urt_at": urt_obj.get("at"),
+                    "event_id": rec.get("event_id") or "",
+                    "causation_id": rec.get("causation_id"),
+                    "step_id": step_id,
+                    "actor": actor,
+                    "actor_kind": actor_kind,
+                    "kind": rec.get("kind") or "",
+                    "stage": stage,
+                    "status": status,
+                    "custody": {
+                        "commissioned_by": custody_raw.get("commissioned_by"),
+                        "executed_by": custody_raw.get("executed_by"),
+                        "delegation_chain": list(custody_raw.get("delegation_chain") or ()),
+                    },
+                    "uri": uri_raw,
+                    "request_id": meta.get("request_id"),
+                    "receipt_id": meta.get("receipt_id"),
+                    "summary": rec.get("summary") or "",
+                }
+            )
+
+        deployed = any(ev["status"] == "deployed" or ev["stage"] == "deployed" for ev in events)
+        verified = any(ev["stage"] == "verified" and ev["status"] == "succeeded" for ev in events)
+        awaiting_human = any(pending_steps.values())
+        return {
+            "schema": "uritime.urtlog.hil-timeline/v1",
+            "run_id": run_id,
+            "deployed": deployed,
+            "verified": verified,
+            "awaiting_human": awaiting_human,
+            "actors_observed": actors_observed,
+            "event_count": len(events),
+            "events": events,
+        }
+
     def logic_tree(
         self,
         ctx: AccessContext,

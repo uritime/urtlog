@@ -771,6 +771,7 @@ def build_rest_server(
             "/v1/logic-tree",
             "/v1/brief",
             "/v1/custody",
+            "/v1/hil-timeline",
             "/v1/insights",
             "/v1/evaluation/circuit-breaker",
             "/v1/evaluation/scorecard",
@@ -911,6 +912,10 @@ def build_rest_server(
                         if "urn" not in q:
                             return self._send(400, {"error": "urn query param required"})
                         return self._send(200, facade.store.custody_chain(q["urn"], ctx))
+                    if parsed.path == "/v1/hil-timeline":
+                        if "run_id" not in q or not str(q["run_id"]).strip():
+                            return self._send(400, {"error": "run_id query param required"})
+                        return self._send(200, facade.store.hil_timeline(str(q["run_id"]).strip(), ctx, limit=int(q.get("limit", 500))))
                     if parsed.path == "/v1/insights":
                         return self._send(200, facade.store.access_insights(ctx, deny_threshold=int(q.get("deny_threshold", 2))))
                     if parsed.path == "/v1/evaluation/circuit-breaker":

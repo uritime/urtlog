@@ -10,6 +10,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import threading
 from typing import Any, Callable, Mapping, Sequence
 
@@ -141,6 +142,10 @@ class ApprovalReceipt:
     max_mutations: int | None = None
     max_cost_amount: float | None = None
     max_cost_currency: str | None = None
+    contract_id: str | None = None
+    contract_digest: str | None = None
+    scope_uri: str | None = None
+    max_calls: int | None = None
     _signed_fields: Mapping[str, Any] | None = field(default=None, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
@@ -156,6 +161,10 @@ class ApprovalReceipt:
             raise ValueError(f"invalid risk_class: {self.risk_class!r}")
         if self.max_mutations is not None and (isinstance(self.max_mutations, bool) or self.max_mutations < 1):
             raise ValueError("max_mutations must be >= 1")
+        if self.max_calls is not None and (isinstance(self.max_calls, bool) or self.max_calls < 1):
+            raise ValueError("max_calls must be >= 1")
+        if self.contract_digest is not None and not re.fullmatch(r"(?:sha256:)?[0-9a-fA-F]{64}", self.contract_digest.strip()):
+            raise ValueError("invalid contract_digest")
         if self.max_cost_amount is not None and (isinstance(self.max_cost_amount, bool) or self.max_cost_amount < 0):
             raise ValueError("max_cost_amount must be >= 0")
         norm_effects = tuple(sorted({str(e).strip() for e in self.effects if str(e).strip()}))
@@ -209,6 +218,10 @@ class ApprovalReceipt:
             ("max_mutations", self.max_mutations),
             ("max_cost_amount", self.max_cost_amount),
             ("max_cost_currency", self.max_cost_currency),
+            ("contract_id", self.contract_id),
+            ("contract_digest", self.contract_digest),
+            ("scope_uri", self.scope_uri),
+            ("max_calls", self.max_calls),
         )
         for key, val in optional_fields:
             if val is not None:
@@ -258,6 +271,10 @@ class ApprovalReceipt:
             max_mutations=int(data["max_mutations"]) if data.get("max_mutations") is not None else None,
             max_cost_amount=float(data["max_cost_amount"]) if data.get("max_cost_amount") is not None else None,
             max_cost_currency=opt_str("max_cost_currency"),
+            contract_id=opt_str("contract_id"),
+            contract_digest=opt_str("contract_digest"),
+            scope_uri=opt_str("scope_uri"),
+            max_calls=int(data["max_calls"]) if data.get("max_calls") is not None else None,
             _signed_fields=unsigned_map,
         )
 
@@ -848,6 +865,9 @@ class ApprovalReceiptRegistry:
         grant_id: str | None = None,
         plan_hash: str | None = None,
         payload: Mapping[str, Any] | None = None,
+        contract_id: str | None = None,
+        contract_digest: str | None = None,
+        scope_uri: str | None = None,
         consume: bool = False,
         now_us: int | None = None,
     ) -> ReceiptVerificationResult:
@@ -894,6 +914,16 @@ class ApprovalReceiptRegistry:
                 if effect == "mutating"
                 else (effect in receipt.effects)
             )
+            norm_req_digest = (
+                ("sha256:" + contract_digest.strip().lower().removeprefix("sha256:"))
+                if contract_digest is not None
+                else None
+            )
+            norm_rcpt_digest = (
+                ("sha256:" + receipt.contract_digest.strip().lower().removeprefix("sha256:"))
+                if receipt.contract_digest is not None
+                else None
+            )
             checks = (
                 (receipt.principal != principal, "approval_receipt_principal_mismatch", f"receipt principal {receipt.principal!r} != {principal!r}"),
                 (not fnmatch.fnmatchcase(uri, receipt.uri_pattern), "approval_receipt_scope_mismatch", f"uri {uri!r} outside pattern {receipt.uri_pattern!r}"),
@@ -902,6 +932,9 @@ class ApprovalReceiptRegistry:
                 (bool(receipt.subject_kind and subject_kind and receipt.subject_kind != subject_kind), "approval_receipt_subject_kind_mismatch", f"receipt subject_kind {receipt.subject_kind!r} != {subject_kind!r}"),
                 (bool(receipt.grant_id and grant_id and receipt.grant_id != grant_id), "approval_receipt_grant_mismatch", f"receipt grant_id {receipt.grant_id!r} != {grant_id!r}"),
                 (bool(receipt.plan_hash and plan_hash and receipt.plan_hash.lower() != plan_hash.lower()), "approval_receipt_plan_hash_mismatch", "plan_hash mismatch"),
+                (contract_id is not None and (receipt.contract_id or "") != contract_id, "approval_receipt_contract_mismatch", f"receipt contract_id {receipt.contract_id!r} != {contract_id!r}"),
+                (norm_req_digest is not None and norm_rcpt_digest != norm_req_digest, "approval_receipt_contract_digest_mismatch", "contract_digest mismatch"),
+                (bool(scope_uri is not None and receipt.scope_uri and receipt.scope_uri != scope_uri), "approval_receipt_scope_uri_mismatch", f"receipt scope_uri {receipt.scope_uri!r} != {scope_uri!r}"),
             )
             for failed, err_code, err_reason in checks:
                 if failed:
@@ -950,6 +983,9 @@ class ApprovalReceiptRegistry:
         grant_id: str | None = None,
         plan_hash: str | None = None,
         payload: Mapping[str, Any] | None = None,
+        contract_id: str | None = None,
+        contract_digest: str | None = None,
+        scope_uri: str | None = None,
         now_us: int | None = None,
     ) -> ReceiptVerificationResult:
         """Verify receipt and atomically consume its `jti` if `effective_single_use`."""
@@ -963,6 +999,9 @@ class ApprovalReceiptRegistry:
             grant_id=grant_id,
             plan_hash=plan_hash,
             payload=payload,
+            contract_id=contract_id,
+            contract_digest=contract_digest,
+            scope_uri=scope_uri,
             consume=True,
             now_us=now_us,
         )

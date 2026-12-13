@@ -22,6 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Iterable, Iterator, Sequence
 
+from .dsl import normalize_contract_metadata
+
 SCHEMA_RECORD_V2 = "uritime.urtlog.record/v2"
 SCHEMA_BRIDGE_PROFILE = "wellmanifest.logs/urtlog-bridge-profile/v1"
 DEFAULT_TIMEOUT_SECONDS = 1.5
@@ -30,12 +32,12 @@ _MAX_FIELD_LEN = 256
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
-_KIND_ALIASES = {"plan": "intent", "intent": "intent", "log": "log", "template": "template", "flow": "template", "trigger": "trigger", "sensor": "sensor"}
-_DSL_PREFIX = {"intent": "PLAN", "log": "LOG", "template": "TEMPLATE", "trigger": "TRIGGER", "sensor": "SENSOR"}
-_DEFAULT_STATUS = {"intent": "planned", "log": "succeeded", "template": "active", "trigger": "armed", "sensor": "ok"}
+_KIND_ALIASES = {"plan": "intent", "intent": "intent", "log": "log", "template": "template", "flow": "template", "trigger": "trigger", "sensor": "sensor", "contract": "contract"}
+_DSL_PREFIX = {"intent": "PLAN", "log": "LOG", "template": "TEMPLATE", "trigger": "TRIGGER", "sensor": "SENSOR", "contract": "CONTRACT"}
+_DEFAULT_STATUS = {"intent": "planned", "log": "succeeded", "template": "active", "trigger": "armed", "sensor": "ok", "contract": "proposed"}
 _DEFAULT_ANCHOR = {"template": "template", "trigger": "reactive", "sensor": "sensor"}
-_DEFAULT_LOG_TYPE = {"intent": "lifecycle", "log": "lifecycle", "template": "template", "trigger": "trigger", "sensor": "sensor"}
-_STATUS_TO_STAGE = {("intent", "planned"): "commissioned", ("log", "started"): "started", ("log", "in_flight"): "in_flight", ("template", "active"): "defined", ("template", "defined"): "defined", ("trigger", "fired"): "fired", ("trigger", "armed"): "armed", ("sensor", "ok"): "observed"}
+_DEFAULT_LOG_TYPE = {"intent": "lifecycle", "log": "lifecycle", "template": "template", "trigger": "trigger", "sensor": "sensor", "contract": "contract"}
+_STATUS_TO_STAGE = {("intent", "planned"): "commissioned", ("log", "started"): "started", ("log", "in_flight"): "in_flight", ("template", "active"): "defined", ("template", "defined"): "defined", ("trigger", "fired"): "fired", ("trigger", "armed"): "armed", ("sensor", "ok"): "observed", ("contract", "draft"): "defined", ("contract", "proposed"): "defined", ("contract", "active"): "ratified", ("contract", "superseded"): "completed", ("contract", "revoked"): "completed", ("contract", "expired"): "completed", ("contract", "canceled"): "completed"}
 
 _SEG_CLEAN_RE = re.compile(r"[^a-z0-9._-]+")
 _DSL_SAFE_VAL_RE = re.compile(r"[\r\n\t(),=]+")
@@ -190,6 +192,18 @@ def build_uribus_record(
     eff_stage = stage or _STATUS_TO_STAGE.get((norm_kind, eff_status), "completed" if norm_kind == "log" else norm_kind)
     eff_log_type = log_type or _DEFAULT_LOG_TYPE[norm_kind]
     planned = norm_kind in {"intent", "template"}
+    contract_clause = ""
+    if norm_kind == "contract":
+        contract = normalize_contract_metadata((metadata or {}).get("contract"))
+        contract_parts = [f"id={contract['id']}", f"digest={contract['digest']}"]
+        if contract["parties"]:
+            contract_parts.append("parties=" + "|".join(contract["parties"]))
+        if contract["terms"]:
+            contract_parts.append("terms=" + "|".join(contract["terms"]))
+        for key in ("effective", "expires", "supersedes"):
+            if contract.get(key):
+                contract_parts.append(f"{key}={contract[key]}")
+        contract_clause = " CONTRACT(" + ", ".join(contract_parts) + ")"
 
     safe_source = _dsl_token(source, max_len=128)
     uri_obj = _sanitize_op_uri(uri, safe_source)
@@ -210,7 +224,7 @@ def build_uribus_record(
     in_str = ", ".join(r["urn"] for r in in_refs) if in_refs else "none"
     out_str = ", ".join(r["urn"] for r in out_refs) if out_refs else "none"
     prefix = _DSL_PREFIX[norm_kind]
-    dsl = f"{prefix} URT({', '.join(urt_tokens)}) URI({uri_obj['raw']}) URN_IN({in_str}) URN_OUT({out_str}) STATUS({eff_status}) STAGE({', '.join(stage_tokens)}) META({', '.join(meta_tokens)})"
+    dsl = f"{prefix} URT({', '.join(urt_tokens)}) URI({uri_obj['raw']}) URN_IN({in_str}) URN_OUT({out_str}) STATUS({eff_status}) STAGE({', '.join(stage_tokens)}) META({', '.join(meta_tokens)}){contract_clause}"
     return {
         "schema": SCHEMA_RECORD_V2, "event_id": eid, "kind": norm_kind, "source": safe_source,
         "urt": {"kind": "relative" if eff_anchor else "instant", "at": at_iso, "at_us": eff_at, "time_path": dt.strftime("t/%Y/%m/%d/%H/%M/%S.") + f"{dt.microsecond:06d}", "start": None, "end": None, "step_seconds": 0, "anchor": eff_anchor, "tzid": "UTC", "urt_uri": f"urt:v1:instant:{at_iso}"},

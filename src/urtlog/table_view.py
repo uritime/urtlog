@@ -211,6 +211,7 @@ def extract_table_row(
         "template": "TEMPLATE",
         "trigger": "TRIGGER",
         "sensor": "SENSOR",
+        "contract": "CONTRACT",
     }.get(kind_raw, kind_raw.upper())
     status = sanitize_cell_text(event.get("status") or "unknown")
     stage = sanitize_cell_text(event.get("stage") or "completed")
@@ -682,7 +683,7 @@ def configure_table_parser(parser: argparse.ArgumentParser) -> argparse.Argument
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI color output")
     parser.add_argument("--json", dest="json_output", action="store_true", help="Emit structured two-line rows as JSONL")
 
-    parser.add_argument("--kind", choices=("log", "intent", "template", "trigger", "sensor"))
+    parser.add_argument("--kind", choices=("log", "intent", "template", "trigger", "sensor", "contract"))
     parser.add_argument("--source")
     parser.add_argument("--repo")
     parser.add_argument("--op-prefix")

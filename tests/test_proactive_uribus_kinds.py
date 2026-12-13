@@ -33,13 +33,14 @@ def _system_ctx() -> AccessContext:
 
 
 def test_five_mode_constants_and_dsl_roundtrip() -> None:
-    assert VALID_KINDS == frozenset({"log", "intent", "template", "trigger", "sensor"})
+    assert VALID_KINDS == frozenset({"log", "intent", "template", "trigger", "sensor", "contract"})
     assert DSL_KIND_PREFIXES == {
         "log": "LOG",
         "intent": "PLAN",
         "template": "TEMPLATE",
         "trigger": "TRIGGER",
         "sensor": "SENSOR",
+        "contract": "CONTRACT",
     }
 
     tpl = parse_dsl_line("TEMPLATE URI(vm://twinerd/clone-browser) URN_IN(urn:browser:chrome:tabs) STATUS(active)")

@@ -1,0 +1,74 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-227",
+  "summary": "Normalize FixPlesk sensor statuses on URTLog ingest",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-227/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/ops_ingest.py",
+    "tests/test_ops_ingest_and_chain_anchor.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "c6de59c1126da5dc53a80df4c2c1e2319ee5b75f",
+    "targetBranch": "main",
+    "outcome": "Normalize non-canonical FixPlesk sensor statuses (warning/failed) during URTLog ingest while preserving raw_status in metadata.",
+    "nonGoals": [
+      "Modify src/urtlog/dsl.py VALID_STATUSES",
+      "Modify src/urtlog/store.py"
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 3,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Normalize FixPlesk sensor status values in ops_ingest.adapt_fixplesk_uribus_jsonl before _record_from_json validation and record raw_status in metadata.",
+      "components": [
+        {
+          "name": "ops-ingest-alerts",
+          "paths": [
+            "src/urtlog/ops_ingest.py",
+            "tests/test_ops_ingest_and_chain_anchor.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the sensor status mapping in ops_ingest.adapt_fixplesk_uribus_jsonl."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 -m pytest tests/test_ops_ingest_and_chain_anchor.py tests/test_chain.py -q"
+        ],
+        "evidence": "Regression test verifies FixPlesk sensor warning/failed records map to degraded/alert with raw_status preserved while intent records stay planned."
+      }
+    ]
+  }
+}

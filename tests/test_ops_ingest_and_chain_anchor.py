@@ -118,3 +118,25 @@ class OpsIngestAndChainAnchorTest(unittest.TestCase):
             self.assertTrue(all(a["location_ip6"] == "fd7a:115c:a1e0::b401:e4db" for a in alerting["alerts"]))
             self.assertEqual(cli_main(["--state", tmp, "health-alerts", "--max-unsettled-plans", "0"]), 2)
             self.assertEqual(cli_main(["--state", tmp, "health-alerts", "--max-unsettled-plans", "0", "--no-fail"]), 0)
+
+    def test_fixplesk_ingest_normalizes_sensor_warning_and_failed_statuses(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fix_file = root / "uribus.jsonl"
+            sensor_warn = _sample_record("fix-sensor-warn", source="fixplesk-security-sensor", kind="sensor", status="ok").to_dict()
+            sensor_warn["status"] = "warning"
+            sensor_fail = _sample_record("fix-sensor-fail", source="fixplesk-security-sensor", kind="sensor", status="ok").to_dict()
+            sensor_fail["status"] = "failed"
+            intent_plan = _sample_record("fix-intent-1", source="fixplesk-security-sensor", kind="intent", status="planned").to_dict()
+            fix_file.write_text(
+                "\n".join([json.dumps(sensor_warn), json.dumps(sensor_fail), json.dumps(intent_plan)]) + "\n",
+                encoding="utf-8",
+            )
+            records = ops_ingest.adapt_fixplesk_uribus_jsonl(fix_file, location_ip6="fd7a:115c:a1e0::b401:e4db")
+            self.assertEqual([(r.event_id, r.kind, r.status) for r in records], [
+                ("fix-sensor-warn", "sensor", "degraded"),
+                ("fix-sensor-fail", "sensor", "alert"),
+                ("fix-intent-1", "intent", "planned"),
+            ])
+            self.assertEqual(records[0].metadata.get("raw_status"), "warning")
+            self.assertEqual(records[1].metadata.get("raw_status"), "failed")

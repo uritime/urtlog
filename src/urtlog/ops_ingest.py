@@ -34,6 +34,16 @@ _KORU_STATUS_MAP = {
     "planned": "planned",
     "pending": "planned",
 }
+_FIXPLESK_SENSOR_STATUS_MAP = {
+    "warning": "degraded",
+    "warn": "degraded",
+    "failed": "alert",
+    "error": "alert",
+    "succeeded": "ok",
+    "passed": "ok",
+    "healthy": "ok",
+    "info": "ok",
+}
 
 
 def detect_location_label(*, location_ip6: str | None = None, proc_if_inet6: Path = _PROC_IF_INET6) -> dict[str, Any]:
@@ -162,7 +172,17 @@ def adapt_fixplesk_uribus_jsonl(
             if not isinstance(item, dict):
                 continue
             if "event_id" in item and "urt" in item and "uri" in item:
-                rec = _record_from_json(raw_line)
+                normalized = dict(item)
+                if normalized.get("kind") == "sensor":
+                    raw_status = str(normalized.get("status") or "").strip().lower()
+                    mapped = _FIXPLESK_SENSOR_STATUS_MAP.get(raw_status)
+                    if mapped is not None:
+                        normalized["status"] = mapped
+                        normalized["metadata"] = {
+                            **dict(normalized.get("metadata") or {}),
+                            "raw_status": raw_status,
+                        }
+                rec = _record_from_json(json.dumps(normalized))
                 src = rec.source if str(rec.source).startswith("fixplesk") else "fixplesk"
                 meta = {**dict(rec.metadata), "location_ip6": loc["ip6"], "location_urn": loc["location_urn"], "host_urn": loc["host_urn"]}
                 outs = rec.outputs if any(r.urn == loc["location_urn"] for r in rec.outputs) else (*rec.outputs, DataRef(urn=loc["location_urn"]))

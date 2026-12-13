@@ -21,7 +21,7 @@ from typing import Any, TextIO
 from .bridge_kernel import resolve_state_dir
 from .dsl import parse_utc_us, prefix_upper_bound
 from .security import AccessContext
-from .store import UrtLogStore, _record_from_json
+from .store import UrtLogStore, _record_from_json, fts_query_expression
 
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _ANSI_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
@@ -416,7 +416,7 @@ def render_event_table(
     return "\n".join(lines)
 
 
-def _build_query_parts(filters: TableFilter) -> tuple[list[str], list[str], list[Any]]:
+def _build_query_parts(filters: TableFilter, conn: Any) -> tuple[list[str], list[str], list[Any]]:
     clauses: list[str] = []
     joins: list[str] = []
     params: list[Any] = []
@@ -469,8 +469,7 @@ def _build_query_parts(filters: TableFilter) -> tuple[list[str], list[str], list
     if filters.text_query:
         joins.append("JOIN events_fts f ON f.event_id = e.event_id")
         clauses.append("events_fts MATCH ?")
-        term = filters.text_query.strip()
-        params.append(f'"{term}"' if re.fullmatch(r"\w+(?:-\w+)+", term) else filters.text_query)
+        params.append(fts_query_expression(conn, filters.text_query))
     return joins, clauses, params
 
 
@@ -506,7 +505,7 @@ def fetch_table_events(
     high_water_row = store.conn.execute("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events").fetchone()
     high_water = int(high_water_row["max_seq"]) if high_water_row is not None else 0
 
-    joins, clauses, params = _build_query_parts(flt)
+    joins, clauses, params = _build_query_parts(flt, store.conn)
 
     if after_seq is None:
         if high_water <= 0:

@@ -244,6 +244,24 @@ def test_acl_hides_secret_events_and_filters_work(tmp_path):
         assert [evt["event_id"] for _, evt in filtered] == ["evt-ok"]
 
 
+def test_table_text_filter_accepts_uri_shaped_text(tmp_path):
+    state = tmp_path / "uri_text"
+    with UrtLogStore(state) as store:
+        store.append(replace(
+            _sample_record("evt-fleet", summary="fleet discovery completed"),
+            uri=OperationUri.parse("proc://uribus/fleet"),
+        ))
+
+    with UrtLogStore(state) as store:
+        items, _ = table_view.fetch_table_events(
+            store,
+            AccessContext(principal="heyasa", max_sensitivity="secret"),
+            filters=table_view.TableFilter(text_query="proc://uribus/fleet"),
+            limit=10,
+        )
+    assert [event["event_id"] for _, event in items] == ["evt-fleet"]
+
+
 def test_standalone_main_once_and_json_modes(tmp_path, capsys):
     state = tmp_path / "cli_state"
     with UrtLogStore(state) as store:

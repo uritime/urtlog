@@ -1,0 +1,90 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-229",
+  "summary": "Ingest subactor-supervisor events JSONL into URTLog with IPv6/URN labels",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-229/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/ops_ingest.py",
+    "src/urtlog/cli.py",
+    "tests/test_ops_ingest_and_chain_anchor.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "2e0f8d6028d435a524e307facc50b99533a61a78",
+    "targetBranch": "main",
+    "outcome": "Ingest supervisor-events.jsonl (uritime.urtlog.record/v2 and wellmanifest.service-update-receipt/v1) into URTLog with canonical RFC 5952 IPv6 and RFC 8141 URN location outputs.",
+    "nonGoals": [
+      "Modify src/urtlog/dsl.py VALID_STATUSES",
+      "Modify src/urtlog/store.py"
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 25,
+    "budgets": {
+      "maxImplementationFiles": 4,
+      "maxAffectedComponents": 2,
+      "maxPublicInterfaceChanges": 1,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Add ops_ingest.adapt_supervisor_events_jsonl with newest-tail slicing and wire --source supervisor into cli.py ingest alongside supervisor_events count in collect_health_alerts.",
+      "components": [
+        {
+          "name": "ops-ingest-alerts",
+          "paths": [
+            "src/urtlog/ops_ingest.py",
+            "tests/test_ops_ingest_and_chain_anchor.py"
+          ]
+        },
+        {
+          "name": "urtlog-cli",
+          "paths": [
+            "src/urtlog/cli.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "Add --source supervisor choice to urtlog ingest CLI"
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert adapt_supervisor_events_jsonl in src/urtlog/ops_ingest.py and the supervisor choice in src/urtlog/cli.py."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 -m pytest tests/test_ops_ingest_and_chain_anchor.py tests/test_chain.py -q"
+        ],
+        "evidence": "Unit and CLI tests verify idempotent supervisor JSONL ingestion, service-update receipt status normalization, tail-limit slicing, IPv6/URN outputs, and unbroken hash chain."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh"
+        ],
+        "evidence": "Governance gate passes with GOV-PASS (0 errors, 0 warnings)."
+      }
+    ]
+  }
+}

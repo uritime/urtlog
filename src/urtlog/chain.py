@@ -377,6 +377,69 @@ def delete_expired_files(conn: sqlite3.Connection, archive_dir: Path) -> int:
     return removed
 
 
+def anchor_orphaned_prefix(
+    conn: sqlite3.Connection, *, now_us: int, dry_run: bool = True
+) -> dict[str, Any]:
+    """Anchor and prune event_chain links whose events were deleted before archive retention."""
+    rows = conn.execute(
+        "SELECT c.chain_seq, c.event_id, c.chain_hash FROM event_chain c "
+        "LEFT JOIN events e ON e.event_id = c.event_id "
+        "LEFT JOIN archived_event_ids a ON a.event_id = c.event_id "
+        "WHERE e.event_id IS NULL AND a.event_id IS NULL ORDER BY c.chain_seq"
+    ).fetchall()
+    if not rows:
+        return {
+            "schema": "uritime.urtlog.orphan-anchor/v1",
+            "dry_run": dry_run,
+            "orphaned_links": 0,
+            "first_chain_seq": None,
+            "last_chain_seq": None,
+            "boundary_anchors": 0,
+            "anchored": False,
+        }
+    anchors: list[tuple[int, str]] = []
+    for idx, (seq, _eid, digest) in enumerate(rows):
+        if idx + 1 == len(rows) or rows[idx + 1][0] != seq + 1:
+            anchors.append((seq, digest))
+    first_seq, last_seq = rows[0][0], rows[-1][0]
+    report: dict[str, Any] = {
+        "schema": "uritime.urtlog.orphan-anchor/v1",
+        "dry_run": dry_run,
+        "orphaned_links": len(rows),
+        "first_chain_seq": first_seq,
+        "last_chain_seq": last_seq,
+        "boundary_anchors": len(anchors),
+        "anchored": False,
+    }
+    if dry_run:
+        return report
+    for ddl in EXPIRY_SCHEMA:  # not executescript: preserve caller transaction
+        conn.execute(ddl)
+    conn.executemany(
+        "INSERT OR IGNORE INTO event_chain_anchors(chain_seq, chain_hash) VALUES (?, ?)",
+        anchors,
+    )
+    max_cp = conn.execute("SELECT coalesce(max(seq), 0) FROM event_chain_checkpoints").fetchone()[0]
+    max_exp = conn.execute("SELECT coalesce(max(checkpoint_seq), 0) FROM event_chain_expired").fetchone()[0]
+    audit_seq = max(int(max_cp), int(max_exp)) + 1
+    summary = json.dumps(
+        {"first_chain_seq": first_seq, "last_chain_seq": last_seq, "orphaned_links": len(rows), "boundary_seqs": [s for s, _ in anchors]},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    summary_sha = hashlib.sha256(summary.encode()).hexdigest()
+    conn.execute(
+        "INSERT INTO event_chain_expired VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (audit_seq, int(now_us), int(now_us), len(rows), first_seq, last_seq, f"orphan-prefix://urtlog/seq-{first_seq}-{last_seq}", summary_sha),
+    )
+    seqs = [(r[0],) for r in rows]
+    for off in range(0, len(seqs), 1000):
+        conn.executemany("DELETE FROM event_chain WHERE chain_seq=?", seqs[off : off + 1000])
+    report["anchored"] = True
+    report["audit_checkpoint_seq"] = audit_seq
+    return report
+
+
 def _link_error(previous: str, item: dict[str, Any]) -> str | None:
     if item["record_json"] is None:
         return "URTLOG-CHAIN-RECORD-MISSING"

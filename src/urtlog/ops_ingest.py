@@ -1,0 +1,265 @@
+"""Operational Koru/FixPlesk ingestion adapters, orphan chain anchoring, and health alerts with IPv6 + URN labels."""
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import socket
+import sqlite3
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from . import chain
+from .dsl import Custody, DataRef, OperationUri, UrtEventRecord, UrtTime, parse_utc_us
+from .store import _record_from_json
+
+_PROC_IF_INET6 = Path("/proc/net/if_inet6")
+_DOC_NET = ipaddress.IPv6Network("2001:db8::/32")
+_ULA_NET = ipaddress.IPv6Network("fc00::/7")
+_GLOBAL_UNI_NET = ipaddress.IPv6Network("2000::/3")
+_KORU_STATUS_MAP = {
+    "refused": "failed",
+    "failed": "failed",
+    "error": "failed",
+    "aborted": "canceled",
+    "canceled": "canceled",
+    "promoted": "succeeded",
+    "completed": "succeeded",
+    "verified": "succeeded",
+    "succeeded": "succeeded",
+    "done": "succeeded",
+    "planned": "planned",
+    "pending": "planned",
+}
+
+
+def detect_location_label(*, location_ip6: str | None = None, proc_if_inet6: Path = _PROC_IF_INET6) -> dict[str, Any]:
+    """Resolve canonical RFC 5952 IPv6 + RFC 8141 URN location identifiers without spawning subprocesses."""
+    hostname = re.sub(r"[^A-Za-z0-9._-]+", "-", (socket.gethostname() or "localhost").strip().lower()).strip("-") or "localhost"
+    host_urn = f"urn:uritime:host:{hostname}"
+    explicit = (location_ip6 or os.environ.get("URTLOG_LOCATION_IP6", "")).strip()
+    if explicit:
+        ip_txt = explicit.split("/", 1)[0].strip().lstrip("[").rstrip("]")
+        addr = ipaddress.IPv6Address(ip_txt)
+        if addr.is_unspecified or addr.is_multicast or addr.is_link_local or addr in _DOC_NET:
+            raise ValueError(f"unsupported IPv6 scope for location label: {addr.compressed}")
+        ip6 = addr.compressed
+        return {"ip6": ip6, "ip6_bracketed": f"[{ip6}]", "location_urn": f"urn:uritime:loc:ip6:{ip6}", "host_urn": host_urn, "source": "explicit"}
+
+    candidates: list[tuple[int, str, str]] = []
+    if proc_if_inet6.is_file():
+        for line in proc_if_inet6.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) < 6 or len(parts[0]) != 32 or parts[3].lower() != "00":
+                continue
+            try:
+                flags = int(parts[4], 16)
+                addr = ipaddress.IPv6Address(bytes.fromhex(parts[0]))
+            except ValueError:
+                continue
+            if (flags & 0x60) or addr.is_unspecified or addr.is_multicast or addr.is_link_local or addr in _DOC_NET:
+                continue
+            rank = 0 if addr in _ULA_NET else (1 if addr in _GLOBAL_UNI_NET else 2)
+            candidates.append((rank, parts[5], addr.compressed))
+    if candidates:
+        candidates.sort()
+        _, ifname, ip6 = candidates[0]
+        return {"ip6": ip6, "ip6_bracketed": f"[{ip6}]", "location_urn": f"urn:uritime:loc:ip6:{ip6}", "host_urn": host_urn, "interface": ifname, "source": "observed-interface"}
+    return {"ip6": "::1", "ip6_bracketed": "[::1]", "location_urn": "urn:uritime:loc:ip6:::1", "host_urn": host_urn, "interface": "lo", "source": "loopback"}
+
+
+def anchor_store_orphans(store: Any, *, dry_run: bool = True, now_us: int | None = None) -> dict[str, Any]:
+    """Run orphan-chain prefix anchoring via UrtLogStore connection/transaction helpers."""
+    ts_us = int(now_us if now_us is not None else datetime.now(UTC).timestamp() * 1_000_000)
+    with store._event_connection() as conn:
+        if dry_run:
+            return chain.anchor_orphaned_prefix(conn, now_us=ts_us, dry_run=True)
+        with store._event_transaction(conn):
+            report = chain.anchor_orphaned_prefix(conn, now_us=ts_us, dry_run=False)
+        report["verify"] = chain.verify(conn)
+        return report
+
+
+def _iter_jsonl_files(path: Path) -> list[Path]:
+    target = Path(path)
+    if target.is_file():
+        return [target]
+    if target.is_dir():
+        found = sorted(target.glob("events.jsonl")) + sorted(target.glob("*/events.jsonl"))
+        return [p for p in found if p.is_file()]
+    raise FileNotFoundError(f"ingest path does not exist: {path}")
+
+
+def adapt_koru_events_jsonl(
+    path: Path, *, principal: str = "koru", location_ip6: str | None = None, limit: int = 5000,
+) -> list[UrtEventRecord]:
+    """Convert Koru `.koru/runs/*/events.jsonl` streams into canonical UrtEventRecord items."""
+    loc = detect_location_label(location_ip6=location_ip6)
+    out: list[UrtEventRecord] = []
+    for jsonl_file in _iter_jsonl_files(path):
+        for idx, raw_line in enumerate(jsonl_file.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if not raw_line.strip():
+                continue
+            item = json.loads(raw_line)
+            if not isinstance(item, dict):
+                continue
+            run_id = re.sub(r"[^A-Za-z0-9._-]+", "-", str(item.get("run_id") or jsonl_file.parent.name).strip()).strip("-") or "unknown"
+            phase = re.sub(r"[^a-z0-9-]+", "-", str(item.get("phase") or "event").strip().lower()).strip("-") or "event"
+            seq = int(item.get("seq") or idx)
+            at_raw = str(item.get("at") or "").strip()
+            at_us = parse_utc_us(at_raw) if at_raw else int(datetime.now(UTC).timestamp() * 1_000_000)
+            status = _KORU_STATUS_MAP.get(phase, "started")
+            digest = hashlib.sha256(f"{run_id}|{seq}|{phase}|{at_raw}".encode()).hexdigest()[:16]
+            data = item.get("data") if isinstance(item.get("data"), dict) else {}
+            code = str(data.get("code") or "").strip()
+            summary = f"koru run {run_id} phase={phase}" + (f" ({code})" if code else "")
+            out.append(
+                UrtEventRecord(
+                    event_id=f"koru-{digest}",
+                    kind="log",
+                    source="koru",
+                    urt=UrtTime(at_us=at_us),
+                    uri=OperationUri.parse(f"proc://koru/run/{phase}"),
+                    inputs=(DataRef(urn=f"urn:koru:run:{run_id}"),),
+                    outputs=(DataRef(urn=loc["location_urn"]),),
+                    status=status,
+                    actor=principal,
+                    owner_principal=principal,
+                    run_id=run_id,
+                    summary=summary[:240],
+                    metadata={
+                        "run_id": run_id,
+                        "seq": seq,
+                        "phase": phase,
+                        "manifest_hash": item.get("manifest_hash"),
+                        "data": data,
+                        "location_ip6": loc["ip6"],
+                        "location_urn": loc["location_urn"],
+                        "host_urn": loc["host_urn"],
+                    },
+                    custody=Custody(commissioned_by=principal, executed_by="koru"),
+                )
+            )
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def adapt_fixplesk_uribus_jsonl(
+    path: Path, *, principal: str = "fixplesk", location_ip6: str | None = None, limit: int = 5000,
+) -> list[UrtEventRecord]:
+    """Normalize FixPlesk UriBus JSONL records with canonical IPv6 + URN location bindings."""
+    loc = detect_location_label(location_ip6=location_ip6)
+    out: list[UrtEventRecord] = []
+    for jsonl_file in _iter_jsonl_files(path):
+        for idx, raw_line in enumerate(jsonl_file.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if not raw_line.strip():
+                continue
+            item = json.loads(raw_line)
+            if not isinstance(item, dict):
+                continue
+            if "event_id" in item and "urt" in item and "uri" in item:
+                rec = _record_from_json(raw_line)
+                src = rec.source if str(rec.source).startswith("fixplesk") else "fixplesk"
+                meta = {**dict(rec.metadata), "location_ip6": loc["ip6"], "location_urn": loc["location_urn"], "host_urn": loc["host_urn"]}
+                outs = rec.outputs if any(r.urn == loc["location_urn"] for r in rec.outputs) else (*rec.outputs, DataRef(urn=loc["location_urn"]))
+                rec = UrtEventRecord(
+                    event_id=rec.event_id, kind=rec.kind, source=src, urt=rec.urt, uri=rec.uri,
+                    inputs=rec.inputs, outputs=outs, status=rec.status, repository=rec.repository,
+                    actor=rec.actor, sensitivity=rec.sensitivity, owner_principal=rec.owner_principal,
+                    causation_id=rec.causation_id, summary=rec.summary, metadata=meta,
+                    run_id=rec.run_id, parent_run_id=rec.parent_run_id, call_path=rec.call_path,
+                    stage=rec.stage, log_type=rec.log_type, log_urn=rec.log_urn, custody=rec.custody,
+                )
+            else:
+                at_raw = str(item.get("at") or "").strip()
+                at_us = parse_utc_us(at_raw) if at_raw else int(datetime.now(UTC).timestamp() * 1_000_000)
+                uri_raw = str(item.get("uri") or "proc://fixplesk/security/probe")
+                status = str(item.get("status") or "succeeded")
+                digest = hashlib.sha256(f"{uri_raw}|{status}|{at_raw}|{idx}".encode()).hexdigest()[:16]
+                rec = UrtEventRecord(
+                    event_id=f"fixplesk-{digest}", kind="log", source="fixplesk",
+                    urt=UrtTime(at_us=at_us), uri=OperationUri.parse(uri_raw),
+                    outputs=(DataRef(urn=loc["location_urn"]),), status=status, actor=principal,
+                    owner_principal=principal, summary=str(item.get("summary") or uri_raw)[:240],
+                    metadata={"location_ip6": loc["ip6"], "location_urn": loc["location_urn"], "host_urn": loc["host_urn"]},
+                    custody=Custody(commissioned_by=principal, executed_by="fixplesk"),
+                )
+            out.append(rec)
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def collect_health_alerts(
+    conn: sqlite3.Connection,
+    *,
+    max_eval_failed: int = 50,
+    max_willman_failed: int = 1,
+    max_heyasa_started: int = 5,
+    max_unsettled_plans: int = 50,
+    location_ip6: str | None = None,
+) -> dict[str, Any]:
+    """Compute central URTLog operational health metrics and structured IPv6/URN alerts."""
+    loc = detect_location_label(location_ip6=location_ip6)
+    eval_failed = conn.execute("SELECT count(*) FROM events WHERE source='operation-evaluator' AND status='failed'").fetchone()[0]
+    willman_failed = conn.execute("SELECT count(*) FROM events WHERE source='willman.rest' AND status='failed'").fetchone()[0]
+    heyasa_started = conn.execute("SELECT count(*) FROM events WHERE source='heyasa.willman' AND status='started'").fetchone()[0]
+    uribus_planned_total = conn.execute("SELECT count(*) FROM events WHERE source='uribus' AND kind='intent' AND status='planned'").fetchone()[0]
+    uribus_unsettled_plans = conn.execute(
+        "SELECT count(*) FROM events p WHERE p.source='uribus' AND p.kind='intent' AND p.status='planned' "
+        "AND NOT EXISTS (SELECT 1 FROM events l WHERE l.causation_id=p.event_id AND l.kind='log')"
+    ).fetchone()[0]
+    orphaned_chain_links = conn.execute(
+        "SELECT count(*) FROM event_chain c LEFT JOIN events e ON e.event_id=c.event_id "
+        "LEFT JOIN archived_event_ids a ON a.event_id=c.event_id WHERE e.event_id IS NULL AND a.event_id IS NULL"
+    ).fetchone()[0]
+    koru_events = conn.execute("SELECT count(*) FROM events WHERE source='koru'").fetchone()[0]
+    fixplesk_events = conn.execute("SELECT count(*) FROM events WHERE source LIKE 'fixplesk%'").fetchone()[0]
+
+    checks = [
+        ("URTLOG-CHAIN-ORPHANS", "critical", "urn:uritime:urtlog:chain:central", orphaned_chain_links, 0),
+        ("EVAL-FAILED-BACKLOG", "warn", "urn:uritime:source:operation-evaluator", eval_failed, max_eval_failed),
+        ("WILLMAN-REST-FAILED", "warn", "urn:uritime:source:willman.rest", willman_failed, max_willman_failed),
+        ("HEYASA-WILLMAN-STARTED", "warn", "urn:uritime:source:heyasa.willman", heyasa_started, max_heyasa_started),
+        ("URIBUS-UNSETTLED-PLANS", "warn", "urn:uritime:source:uribus", uribus_unsettled_plans, max_unsettled_plans),
+    ]
+    alerts = [
+        {
+            "code": code,
+            "severity": sev,
+            "resource_urn": r_urn,
+            "location_urn": loc["location_urn"],
+            "location_ip6": loc["ip6"],
+            "observed": int(obs),
+            "threshold": int(thresh),
+        }
+        for code, sev, r_urn, obs, thresh in checks
+        if obs > thresh
+    ]
+    return {
+        "schema": "uritime.urtlog.health-alerts/v1",
+        "ok": not alerts,
+        "status": "healthy" if not alerts else "alert",
+        "location": loc,
+        "metrics": {
+            "orphaned_chain_links": int(orphaned_chain_links),
+            "operation_evaluator_failed": int(eval_failed),
+            "willman_rest_failed": int(willman_failed),
+            "heyasa_willman_started": int(heyasa_started),
+            "uribus_planned_total": int(uribus_planned_total),
+            "uribus_unsettled_plans": int(uribus_unsettled_plans),
+            "koru_events": int(koru_events),
+            "fixplesk_events": int(fixplesk_events),
+        },
+        "alerts": alerts,
+    }
+
+
+def collect_store_health_alerts(store: Any, **kwargs: Any) -> dict[str, Any]:
+    """Open an isolated read-only store connection and return health alert telemetry."""
+    with store._event_connection() as conn:
+        return collect_health_alerts(conn, **kwargs)

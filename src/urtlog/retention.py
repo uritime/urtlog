@@ -16,7 +16,7 @@ from pathlib import Path
 import sqlite3
 from typing import TYPE_CHECKING, Any, Iterable
 
-from . import chain, event_journal
+from . import chain, contracts, event_journal
 
 if TYPE_CHECKING:
     from .store import UrtLogStore
@@ -159,9 +159,10 @@ def compact_store(
     with transaction as conn:
         rows = conn.execute("SELECT event_id, at_us, source FROM events ORDER BY at_us, seq").fetchall()
         events_before = len(rows)
+        reference_us = policy.now_us if policy.now_us is not None else _now_utc_us()
+        pinned_ids = contracts.pinned_contract_event_ids(conn, now_us=reference_us)
         kept = rows
         if policy.keep_days is not None:
-            reference_us = policy.now_us if policy.now_us is not None else _now_utc_us()
             cutoff_us = reference_us - int(policy.keep_days * _US_PER_DAY)
             kept = [row for row in kept if row["at_us"] >= cutoff_us]
         if policy.max_events is not None:
@@ -183,9 +184,9 @@ def compact_store(
                     ]
             else:
                 kept = kept[-policy.max_events :]
-        kept_ids = {row["event_id"] for row in kept}
+        kept_ids = {row["event_id"] for row in kept} | (pinned_ids & {row["event_id"] for row in rows})
         removed_ids = [row["event_id"] for row in rows if row["event_id"] not in kept_ids]
-        events_after = len(kept)
+        events_after = len(kept_ids)
         removed_count = len(removed_ids)
 
         archived = None

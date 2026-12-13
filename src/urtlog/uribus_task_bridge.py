@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from typing import Any, Iterator
 
 from .security import AccessContext
+from .contracts import CONTRACT_URIBUS_HANDLERS, register_contract_handlers
 from .service_permissions import register_service_permission_handler
 from .uribus_domain_routes import register_domain_uribus_handlers
 from .uribus_device_queue import register_device_queue_handlers
@@ -112,3 +113,4 @@ def register_facade_uribus_handlers(facade: Any) -> None:
     register_delivery_handlers(facade)
     register_vocabulary_handlers(facade)
     register_fleet_observability_handlers(facade)
+    register_contract_handlers(facade, _resolve_caller_ctx)

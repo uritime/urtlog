@@ -28,6 +28,18 @@ from .approval_receipts import (
     verify_receipt_signature,
     verify_subactor_apply_grant,
 )
+from .contracts import (
+    CONTRACT_EVAL_SCHEMA,
+    CONTRACT_MANDATE_SCHEMA,
+    CONTRACT_URIBUS_HANDLERS,
+    IMMUTABLE_FORBIDDEN_URI_PATTERNS,
+    ContractEvaluationResult,
+    compute_mandate_digest,
+    evaluate_contract_step,
+    normalize_contract_mandate,
+    register_contract_handlers,
+    validate_subdelegation_attenuation,
+)
 from .decision import ABSTENTION_OPTIONS, DECISION_MODELS, UrtDecisionAdvisor
 from .delegation import (
     DELEGATION_COMPILE_URI,
@@ -316,6 +328,16 @@ __all__ = [
     "sign_approval_receipt",
     "verify_receipt_signature",
     "verify_subactor_apply_grant",
+    "CONTRACT_EVAL_SCHEMA",
+    "CONTRACT_MANDATE_SCHEMA",
+    "CONTRACT_URIBUS_HANDLERS",
+    "IMMUTABLE_FORBIDDEN_URI_PATTERNS",
+    "ContractEvaluationResult",
+    "compute_mandate_digest",
+    "evaluate_contract_step",
+    "normalize_contract_mandate",
+    "register_contract_handlers",
+    "validate_subdelegation_attenuation",
     "DynamicUriBusAsgiMiddleware",
     "UriBusAsgiMiddleware",
     "UriBusBridge",

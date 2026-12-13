@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Any, Iterable
 
-from . import chain, event_journal, settlements, sqlite_lifecycle, uribus_idempotency
+from . import chain, contracts, event_journal, settlements, sqlite_lifecycle, uribus_idempotency
 from .dsl import (
     Custody,
     DataRef,
@@ -257,6 +257,8 @@ _REQUIRED_TABLES = frozenset(
         "archived_settlements",
         "settlement_checkpoints",
         "uribus_idempotency",
+        "contracts_state",
+        "contract_usage",
     }
 )
 _REQUIRED_EVENT_INDEXES: dict[str, str] = {
@@ -387,9 +389,11 @@ class UrtLogStore:
                     _run_with_lock_retry(_create_missing_indexes)
             else:
                 schema = (
-                    _SCHEMA_SQL + event_journal.SCHEMA + chain.SCHEMA + settlements.SCHEMA + uribus_idempotency.SCHEMA
+                    _SCHEMA_SQL + event_journal.SCHEMA + chain.SCHEMA + settlements.SCHEMA + uribus_idempotency.SCHEMA + contracts.SCHEMA
                 )
                 _run_with_lock_retry(lambda: self.conn.executescript(schema))
+            contracts.backfill_contracts(self.conn)
+            self.conn.commit()
             self.conn.execute("PRAGMA temp_store=MEMORY")
             self.conn.execute("PRAGMA cache_size=-4096")
             self.conn.execute(
@@ -579,6 +583,8 @@ class UrtLogStore:
             (record.event_id, record.uri.raw, record.summary, record.repository or "", record.source, all_urns),
         )
         chain.link(conn, record.event_id, serialized)
+        if record.kind == "contract":
+            contracts.project_contract_record(conn, record)
         return True
 
     def _append_record(self, record: UrtEventRecord, connection: sqlite3.Connection | None, *, strict: bool = False) -> bool:

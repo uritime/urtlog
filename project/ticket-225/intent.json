@@ -1,0 +1,31 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-225",
+  "summary": "Implement UriBus CONTRACT projections, retention pinning, receipt binding, and 8-point fail-closed evaluator",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-225/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/__init__.py",
+    "src/urtlog/approval_receipts.py",
+    "src/urtlog/contracts.py",
+    "src/urtlog/retention.py",
+    "src/urtlog/store.py",
+    "src/urtlog/uribus_task_bridge.py",
+    "tests/test_contracts.py",
+    "tests/test_uribus_domain_routes.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

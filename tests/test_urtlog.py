@@ -191,6 +191,24 @@ def test_full_text_query_accepts_hyphenated_identifiers(tmp_path: Path) -> None:
             assert [row["event_id"] for row in rows] == ["matching-ticket"]
 
 
+def test_full_text_query_accepts_uri_shaped_text(tmp_path: Path) -> None:
+    with UrtLogStore(tmp_path / "store") as store:
+        store.append(UrtEventRecord(
+            event_id="fleet-bus",
+            kind="log",
+            source="uribus",
+            urt=UrtTime(at_us=parse_utc_us("2026-12-13T00:00:00Z")),
+            uri=OperationUri.parse("proc://uribus/fleet"),
+            summary="fleet discovery completed",
+        ))
+
+        for text_query in ("proc://uribus/fleet", "  proc://uribus/fleet  "):
+            rows = store.query(ADMIN, text_query=text_query)
+            assert [row["event_id"] for row in rows] == ["fleet-bus"]
+        assert store.query(ADMIN, text_query="proc/fleet") == []
+        assert store.query(ADMIN, text_query="AND") == []
+
+
 def test_lineage_and_future_dsl_plan_dag_with_cycle_detection(tmp_path: Path) -> None:
     with UrtLogStore(tmp_path / "store") as store:
         step2 = parse_dsl_line(

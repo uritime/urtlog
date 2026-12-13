@@ -140,6 +140,37 @@ CREATE INDEX IF NOT EXISTS idx_audit_target_time ON access_audit(target_path, at
 """
 
 
+def fts_query_expression(conn: sqlite3.Connection, text_query: str) -> str:
+    """Return a safe FTS5 MATCH expression for caller-supplied text.
+
+    Keep the historical hyphen quoting, preserve valid FTS expressions such as
+    ``discovery NOT reopened``, and fall back to a quoted literal phrase when
+    the caller passes URI-shaped text (``proc://uribus/fleet``) or any other
+    string that FTS5 would reject as query syntax.
+    """
+    term = text_query.strip()
+    if not term:
+        return '""'
+    candidates: list[str] = []
+    if re.fullmatch(r"\w+(?:-\w+)+", term, re.UNICODE):
+        candidates.append(f'"{term}"')
+    if term not in candidates:
+        candidates.append(term)
+    literal = '"' + term.replace('"', '""') + '"'
+    if literal not in candidates:
+        candidates.append(literal)
+    for candidate in candidates:
+        try:
+            conn.execute(
+                "SELECT 1 FROM events_fts WHERE events_fts MATCH ? LIMIT 1",
+                (candidate,),
+            ).fetchall()
+            return candidate
+        except sqlite3.OperationalError:
+            continue
+    return literal
+
+
 def _record_from_json(raw: str) -> UrtEventRecord:
     d = json.loads(raw)
     u = d["urt"]
@@ -889,9 +920,7 @@ class UrtLogStore:
         if text_query:
             joins.append("JOIN events_fts f ON f.event_id = e.event_id")
             clauses.append("events_fts MATCH ?")
-            # FTS5 interprets a bare hyphen outside a phrase as query syntax.
-            term = text_query.strip()
-            params.append(f'"{term}"' if re.fullmatch(r"\w+(?:-\w+)+", term) else text_query)
+            params.append(fts_query_expression(self.conn, text_query))
 
         order_dir = "ASC" if order_asc else "DESC"
         cmp = ">" if order_asc else "<"

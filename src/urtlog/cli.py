@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import importlib.metadata
 import json
 from pathlib import Path
 import sys
@@ -180,8 +181,19 @@ def _run_registry_import(args: argparse.Namespace, reg: UnifiedRegistry | None) 
     )
 
 
+def _resolve_version() -> str:
+    try:
+        return importlib.metadata.version("uritime-urtlog")
+    except importlib.metadata.PackageNotFoundError:
+        version_file = Path(__file__).resolve().parents[2] / "VERSION"
+        if version_file.is_file():
+            return version_file.read_text(encoding="utf-8").strip()
+        return "0.0.0+unknown"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="urtlog", description="URT/URI/URN temporal event DB & DSL CLI")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {_resolve_version()}")
     parser.add_argument("--state", type=Path, default=resolve_state_dir() or Path(".urtlog"),
                         help="Journal directory (defaults to URTLOG_STATE_DIR, then .urtlog)")
     parser.add_argument("--principal", default="heyasa")
@@ -716,10 +728,14 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def main_mcp() -> int:
+    if "--version" in sys.argv[1:]:
+        return main(["--version"])
     return main(["serve-mcp"])
 
 
 def main_rest() -> int:
+    if "--version" in sys.argv[1:]:
+        return main(["--version"])
     return main(["serve-rest"])
 
 

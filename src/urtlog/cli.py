@@ -193,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
     p_parse = sub.add_parser("append-dsl", help="Parse and append one LOG/PLAN DSL line")
     p_parse.add_argument("line")
 
-    p_ing = sub.add_parser("ingest", help="Ingest native JSON/SQLite from reflex, diagit, monag, autonom, shs, twinpilot, evops, heyasa, or willman")
+    p_ing = sub.add_parser("ingest", help="Ingest native JSON/JSONL/SQLite from reflex, diagit, monag, autonom, shs, twinpilot, evops, heyasa, willman, koru, fixplesk, or supervisor")
     p_ing.add_argument("--advise-facts", action="store_true",
                        help="Ask local OQLLM on first evidenced dev/ops check.fact failure in a Reflex analysis")
     facts = sub.add_parser("ingest-facts", help="Read Reflex check observations (JSONL) from stdin and emit each receipt")
@@ -201,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
                        help="Persist facts immediately and leave active failures for retry-facts under the same principal")
     p_retry = sub.add_parser("retry-facts", help="Retry pending OQLLM advisories for open check facts")
     p_retry.add_argument("--limit", type=int, choices=range(1, 101), metavar="1..100", default=20)
-    p_ing.add_argument("--source", required=True, choices=("reflex", "diagit", "monag", "autonom", "shs", "twinpilot", "evops", "heyasa", "willman", "koru", "fixplesk"))
+    p_ing.add_argument("--source", required=True, choices=("reflex", "diagit", "monag", "autonom", "shs", "twinpilot", "evops", "heyasa", "willman", "koru", "fixplesk", "supervisor"))
     p_ing.add_argument("--file", type=Path, required=True)
     p_ing.add_argument("--limit", type=int, default=1000)
     p_ing.add_argument("--location-ip6", default=None)
@@ -415,10 +415,14 @@ def main(argv: list[str] | None = None) -> int:
                 count = store.append_many(adapt_heyasa_urievents_sqlite(args.file, limit=args.limit))
             elif args.source == "willman":
                 count = store.append_many(adapt_willman_events_sqlite(args.file, limit=args.limit))
-            elif args.source in ("koru", "fixplesk"):
-                from .ops_ingest import adapt_fixplesk_uribus_jsonl, adapt_koru_events_jsonl
-                fn = adapt_koru_events_jsonl if args.source == "koru" else adapt_fixplesk_uribus_jsonl
-                count = store.append_many(fn(args.file, principal=ctx.principal, location_ip6=args.location_ip6, limit=args.limit))
+            elif args.source in ("koru", "fixplesk", "supervisor"):
+                from .ops_ingest import adapt_fixplesk_uribus_jsonl, adapt_koru_events_jsonl, adapt_supervisor_events_jsonl
+                adapter = {
+                    "koru": adapt_koru_events_jsonl,
+                    "fixplesk": adapt_fixplesk_uribus_jsonl,
+                    "supervisor": adapt_supervisor_events_jsonl,
+                }[args.source]
+                count = store.append_many(adapter(args.file, principal=ctx.principal, location_ip6=args.location_ip6, limit=args.limit))
             elif args.source == "evops":
                 from .mesh_comm import adapt_evops_records, adapt_evops_sqlite
                 if args.file.read_bytes()[:16] == b"SQLite format 3\x00":

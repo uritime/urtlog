@@ -29,7 +29,7 @@ URI-shaped text.
 ## Validation
 
 ```bash
-/home/tom/github/uritime/urtlog/.venv/bin/python -m pytest -q
+python3 -m pytest -q
 ```
 
 ## Tracking boundary

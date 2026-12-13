@@ -5,6 +5,7 @@ from collections import OrderedDict
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
+import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
@@ -747,6 +748,91 @@ class _LoopbackHTTPServer(ThreadingHTTPServer):
             sqlite_lifecycle.close_persistent_readers()
 
 
+_KNOWN_POST_PATHS: tuple[str, ...] = (
+    "/v1/decide",
+    "/v1/uribus/call",
+    "/v1/events/dsl",
+    "/v1/plans/run-due",
+    "/v1/evaluation/record",
+    "/v1/uribus/recover",
+    "/v1/delegation/mcp-registry",
+    "/v1/delegation/approvals/register",
+    "/v1/delegation/approvals/revoke",
+    "/v1/delegation/authorize",
+)
+
+
+def _rest_root_index(
+    known_get_paths: frozenset[str],
+    *,
+    host: str,
+    port: int,
+    uribus_handlers_count: int,
+) -> dict[str, Any]:
+    return {
+        "schema": "uritime.urtlog.rest-index/v1",
+        "service": "uritime-urtlog-rest",
+        "status": "ok",
+        "read_only": True,
+        "grants_authority": False,
+        "bind": f"http://{host}:{port}",
+        "endpoints": {
+            "GET": ["/", "/health", "/v1/uribus/status", *sorted(known_get_paths)],
+            "POST": list(_KNOWN_POST_PATHS),
+        },
+        "uribus": {
+            "status_path": "/v1/uribus/status",
+            "call_path": "/v1/uribus/call",
+            "handlers_count": int(uribus_handlers_count),
+        },
+    }
+
+
+def _render_rest_root_html(index_doc: dict[str, Any]) -> bytes:
+    esc = lambda v: html.escape(str(v), quote=True)
+    get_paths = index_doc["endpoints"]["GET"]
+    post_paths = index_doc["endpoints"]["POST"]
+    uribus = index_doc["uribus"]
+
+    get_items = "".join(
+        f'<li><a href="{esc(path)}"><code>{esc(path)}</code></a></li>'
+        if path in ("/", "/health", "/v1/uribus/status")
+        else f"<li><code>{esc(path)}</code></li>"
+        for path in get_paths
+    )
+    post_items = "".join(f"<li><code>{esc(path)}</code></li>" for path in post_paths)
+    body = (
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        "<title>URTLog / UriBus REST API</title>"
+        "<style>"
+        "body{font:15px/1.5 system-ui,sans-serif;max-width:920px;margin:32px auto;padding:0 16px;"
+        "background:#0f172a;color:#e2e8f0}"
+        "header,section{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:16px 20px;margin-bottom:16px}"
+        "h1,h2{margin:0 0 10px 0;color:#f8fafc}a{color:#38bdf8;text-decoration:none}"
+        "a:hover{text-decoration:underline}code{background:#0f172a;padding:2px 6px;border-radius:4px}"
+        ".badge{display:inline-block;padding:2px 8px;border-radius:999px;background:#065f46;color:#d1fae5;font-size:12px}"
+        ".note{color:#fcd34d;font-size:13px}ul{margin:8px 0;padding-left:20px}"
+        "</style></head><body>"
+        "<header>"
+        f"<h1>URTLog / UriBus REST API <span class=\"badge\">{esc(index_doc['status'])}</span></h1>"
+        f"<p>Bind: <code>{esc(index_doc['bind'])}</code> &middot; "
+        f"UriBus handlers: <strong>{esc(uribus['handlers_count'])}</strong></p>"
+        "<p class=\"note\">Read-only endpoint index (grants_authority=false). "
+        "Quick links: <a href=\"/health\">/health</a> &middot; "
+        "<a href=\"/v1/uribus/status\">/v1/uribus/status</a> &middot; "
+        "<a href=\"/?format=json\">/?format=json</a></p>"
+        "</header>"
+        f"<section><h2>GET endpoints</h2><ul>{get_items}</ul></section>"
+        f"<section><h2>POST endpoints</h2><ul>{post_items}</ul>"
+        "<p>Calls to <code>/v1/uribus/call</code> expect loopback HTTP plus "
+        "<code>X-Urtlog-Principal</code>, <code>X-Urtlog-Roles</code>, and "
+        "<code>X-Urtlog-Clearance</code> headers.</p></section>"
+        "</body></html>"
+    )
+    return body.encode("utf-8")
+
+
 def build_rest_server(
     facade: UrtServiceFacade,
     *,
@@ -832,6 +918,31 @@ def build_rest_server(
             except (BrokenPipeError, ConnectionResetError):
                 return
 
+        def _send_html(self, code: int, body: bytes) -> None:
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
+        def _wants_html(self, q: dict[str, str]) -> bool:
+            fmt = (q.get("format") or "").strip().lower()
+            if fmt == "json":
+                return False
+            if fmt == "html":
+                return True
+            accept = (self.headers.get("Accept") or "").lower()
+            if "text/html" not in accept:
+                return False
+            if "application/json" not in accept:
+                return True
+            return accept.find("text/html") < accept.find("application/json")
+
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length") or 0)
             if length > 2 * 1024 * 1024:
@@ -848,6 +959,18 @@ def build_rest_server(
             try:
                 if parsed.path == "/health":
                     return self._send(200, {"status": "ok", "schema": "uritime.urtlog.rest/v1"})
+                if parsed.path == "/":
+                    handlers_count = len((facade.uribus.status() or {}).get("handlers") or ())
+                    bound_port = self.server.server_address[1] if hasattr(self.server, "server_address") else port
+                    doc = _rest_root_index(
+                        known_locked_get_paths,
+                        host=host,
+                        port=bound_port,
+                        uribus_handlers_count=handlers_count,
+                    )
+                    if self._wants_html(q):
+                        return self._send_html(200, _render_rest_root_html(doc))
+                    return self._send(200, doc)
                 ctx = self._ctx()
                 if parsed.path == "/v1/uribus/status":
                     return self._send(200, facade.uribus_status(ctx))

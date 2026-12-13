@@ -18,13 +18,14 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 SCHEMA = "uritime.urtlog.record/v2"
-VALID_KINDS = frozenset({"log", "intent", "template", "trigger", "sensor"})
+VALID_KINDS = frozenset({"log", "intent", "template", "trigger", "sensor", "contract"})
 DSL_KIND_PREFIXES: dict[str, str] = {
     "log": "LOG",
     "intent": "PLAN",
     "template": "TEMPLATE",
     "trigger": "TRIGGER",
     "sensor": "SENSOR",
+    "contract": "CONTRACT",
 }
 KIND_ALIASES: dict[str, str] = {
     "LOG": "log",
@@ -34,15 +35,18 @@ KIND_ALIASES: dict[str, str] = {
     "FLOW": "template",
     "TRIGGER": "trigger",
     "SENSOR": "sensor",
+    "CONTRACT": "contract",
 }
 _TEMPLATE_STATUSES = frozenset({"defined", "active", "deprecated", "archived", "planned", "canceled"})
 _TRIGGER_STATUSES = frozenset({"armed", "fired", "suppressed", "disabled", "canceled"})
 _SENSOR_STATUSES = frozenset({"ok", "degraded", "alert", "critical", "unknown", "offline"})
+_CONTRACT_STATUSES = frozenset({"draft", "proposed", "active", "superseded", "revoked", "expired", "canceled"})
 VALID_STATUSES = (
     frozenset({"planned", "started", "succeeded", "failed", "unknown", "canceled"})
     | _TEMPLATE_STATUSES
     | _TRIGGER_STATUSES
     | _SENSOR_STATUSES
+    | _CONTRACT_STATUSES
 )
 VALID_SENSITIVITIES = frozenset({"public", "internal", "restricted", "secret"})
 VALID_STAGES = frozenset(
@@ -58,6 +62,7 @@ VALID_STAGES = frozenset(
         "armed",
         "fired",
         "observed",
+        "ratified",
     }
 )
 VALID_LOG_TYPES = frozenset(
@@ -75,13 +80,14 @@ VALID_LOG_TYPES = frozenset(
         "template",
         "trigger",
         "sensor",
+        "contract",
     }
 )
 
 _DURATION_RE = re.compile(r"^(?P<neg>-)?PT(?:(?P<h>\d+)H)?(?:(?P<m>\d+)M)?(?:(?P<s>\d+)S)?$")
 _URN_RE = re.compile(r"^(?:urn:[a-z0-9][a-z0-9-]{0,31}:[^\s,()]+|ni://[^\s,()]+)$")
 _URI_RE = re.compile(r"^(?:[a-z][a-z0-9+.-]*://[^\s,()]+|urn:[a-z0-9][a-z0-9-]{0,31}:[^\s,()]+)$")
-_BLOCK_RE = re.compile(r"\b(URT|URI|URN_IN|URN_OUT|STATUS|STAGE|CUSTODY|META)\(([^()]*)\)")
+_BLOCK_RE = re.compile(r"\b(URT|URI|URN_IN|URN_OUT|STATUS|STAGE|CUSTODY|META|CONTRACT)\(([^()]*)\)")
 _SEG_CLEAN_RE = re.compile(r"[^a-z0-9._-]+")
 
 
@@ -105,6 +111,78 @@ def format_utc_us(ts_us: int) -> str:
     if dt.microsecond:
         return dt.strftime("%Y-%m-%dT%H:%M:%S.%f").rstrip("0") + "Z"
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+_CONTRACT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,159}$")
+_CONTRACT_PARTY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,159}$")
+_CONTRACT_DIGEST_RE = re.compile(r"^(?:sha256:)?[0-9a-fA-F]{64}$")
+
+
+def _contract_values(value: object, label: str, *, limit: int = 64) -> tuple[str, ...]:
+    if isinstance(value, str):
+        values = [part.strip() for part in value.split("|") if part.strip()]
+    elif isinstance(value, (list, tuple)):
+        values = [str(part).strip() for part in value if str(part).strip()]
+    else:
+        raise ValueError(f"contract {label} must be a list or pipe-separated string")
+    if len(values) > limit:
+        raise ValueError(f"contract {label} exceeds {limit} entries")
+    return tuple(values)
+
+
+def normalize_contract_metadata(value: object) -> dict[str, Any]:
+    """Validate a CONTRACT record's closed, content-addressed metadata."""
+    if not isinstance(value, dict):
+        raise ValueError("contract metadata must be an object")
+    allowed = {"id", "digest", "parties", "terms", "effective", "expires", "supersedes"}
+    unknown = set(value) - allowed
+    if unknown:
+        raise ValueError(f"contract metadata has unknown fields: {sorted(unknown)}")
+    contract_id = value.get("id")
+    if not isinstance(contract_id, str) or not _CONTRACT_ID_RE.fullmatch(contract_id.strip()):
+        raise ValueError("contract id is missing or invalid")
+    digest = value.get("digest")
+    if not isinstance(digest, str) or not _CONTRACT_DIGEST_RE.fullmatch(digest.strip()):
+        raise ValueError("contract digest must be sha256:<64 hex>")
+    digest = digest.strip().lower()
+    if not digest.startswith("sha256:"):
+        digest = "sha256:" + digest
+    parties = _contract_values(value.get("parties"), "parties", limit=32)
+    if not parties or any(not _CONTRACT_PARTY_RE.fullmatch(item) for item in parties):
+        raise ValueError("contract parties must contain valid party identifiers")
+    raw_terms = value.get("terms", ())
+    terms = () if isinstance(raw_terms, str) and raw_terms.strip().lower() == "none" else _contract_values(raw_terms, "terms")
+    for term in terms:
+        if not (_URN_RE.fullmatch(term) or _URI_RE.fullmatch(term) or _CONTRACT_DIGEST_RE.fullmatch(term)):
+            raise ValueError("contract terms must be URN, URI, or sha256 references")
+    effective = value.get("effective")
+    expires = value.get("expires")
+    if effective is not None:
+        if not isinstance(effective, str):
+            raise ValueError("contract effective must be an RFC3339 string")
+        effective_us = parse_utc_us(effective)
+    else:
+        effective_us = None
+    if expires is not None:
+        if not isinstance(expires, str):
+            raise ValueError("contract expires must be an RFC3339 string")
+        expires_us = parse_utc_us(expires)
+        if effective_us is not None and expires_us <= effective_us:
+            raise ValueError("contract expires must follow effective")
+    supersedes = value.get("supersedes")
+    if supersedes is not None and (
+        not isinstance(supersedes, str) or not _CONTRACT_ID_RE.fullmatch(supersedes.strip())
+    ):
+        raise ValueError("contract supersedes must be a valid contract id")
+    return {
+        "id": contract_id.strip(),
+        "digest": digest,
+        "parties": list(parties),
+        "terms": list(terms),
+        "effective": effective.strip() if isinstance(effective, str) else None,
+        "expires": expires.strip() if isinstance(expires, str) else None,
+        "supersedes": supersedes.strip() if isinstance(supersedes, str) else None,
+    }
 
 
 def time_prefix_path(ts_us: int) -> str:
@@ -437,6 +515,14 @@ class UrtEventRecord:
             raise ValueError(f"trigger records require status in {sorted(_TRIGGER_STATUSES)}, got: {self.status}")
         if self.kind == "sensor" and self.status not in _SENSOR_STATUSES:
             raise ValueError(f"sensor records require status in {sorted(_SENSOR_STATUSES)}, got: {self.status}")
+        if self.kind == "contract":
+            if self.status not in _CONTRACT_STATUSES:
+                raise ValueError(f"contract records require status in {sorted(_CONTRACT_STATUSES)}, got: {self.status}")
+            if not isinstance(self.metadata.get("contract"), dict):
+                raise ValueError("contract records require metadata['contract']")
+            metadata = dict(self.metadata)
+            metadata["contract"] = normalize_contract_metadata(metadata["contract"])
+            object.__setattr__(self, "metadata", metadata)
         if self.stage is None:
             if self.kind == "intent":
                 inferred = "commissioned"
@@ -446,6 +532,12 @@ class UrtEventRecord:
                 inferred = "fired" if self.status == "fired" else "armed"
             elif self.kind == "sensor":
                 inferred = "observed"
+            elif self.kind == "contract":
+                inferred = (
+                    "completed" if self.status in {"superseded", "revoked", "expired", "canceled"}
+                    else "ratified" if self.status == "active"
+                    else "defined"
+                )
             else:
                 inferred = "started" if self.status == "started" else "completed"
             object.__setattr__(self, "stage", inferred)
@@ -509,6 +601,17 @@ class UrtEventRecord:
             if self.log_urn:
                 stage_parts.append(f"log_urn={self.log_urn}")
             base += f" STAGE({', '.join(stage_parts)})"
+        if self.kind == "contract":
+            contract = self.metadata["contract"]
+            parts = [f"id={contract['id']}", f"digest={contract['digest']}"]
+            if contract["parties"]:
+                parts.append("parties=" + "|".join(contract["parties"]))
+            if contract["terms"]:
+                parts.append("terms=" + "|".join(contract["terms"]))
+            for key in ("effective", "expires", "supersedes"):
+                if contract.get(key):
+                    parts.append(f"{key}={contract[key]}")
+            base += f" CONTRACT({', '.join(parts)})"
         return base
 
     def to_dict(self, *, include_refs: bool = True, include_dsl: bool = True) -> dict[str, Any]:
@@ -653,6 +756,7 @@ class UrtEventRecord:
             "template": "active",
             "trigger": "armed",
             "sensor": "ok",
+            "contract": "proposed",
         }
         status = str(data.get("status") or default_status_map.get(kind, "succeeded")).strip().lower()
         event_id = data.get("event_id") or data.get("eventUrn")
@@ -724,16 +828,16 @@ def parse_dsl_line(
     commissioned_by: str | None = None,
     recipients: tuple[str, ...] = (),
 ) -> UrtEventRecord:
-    """Parse one `LOG`, `PLAN`, `TEMPLATE`/`FLOW`, `TRIGGER`, or `SENSOR` DSL line into a validated UrtEventRecord."""
+    """Parse one `LOG`, `PLAN`, `TEMPLATE`/`FLOW`, `TRIGGER`, `SENSOR`, or `CONTRACT` DSL line."""
     text = line.strip()
     if not text:
         raise ValueError("empty DSL line")
     head, _, _rest = text.partition(" ")
     if not _rest.strip():
-        raise ValueError("DSL statement must start with LOG, PLAN, TEMPLATE, FLOW, TRIGGER, or SENSOR")
+        raise ValueError("DSL statement must start with LOG, PLAN, TEMPLATE, FLOW, TRIGGER, SENSOR, or CONTRACT")
     head_upper = head.upper()
     if head_upper not in KIND_ALIASES or head_upper == "INTENT":
-        raise ValueError("DSL statement must start with LOG, PLAN, TEMPLATE, FLOW, TRIGGER, or SENSOR")
+        raise ValueError("DSL statement must start with LOG, PLAN, TEMPLATE, FLOW, TRIGGER, SENSOR, or CONTRACT")
     kind = KIND_ALIASES[head_upper]
     default_status = {
         "intent": "planned",
@@ -741,6 +845,7 @@ def parse_dsl_line(
         "template": "active",
         "trigger": "armed",
         "sensor": "ok",
+        "contract": "proposed",
     }[kind]
     proactive = kind in {"template", "trigger", "sensor"}
 
@@ -791,6 +896,13 @@ def parse_dsl_line(
     repository = meta_kv.get("repo") or op_uri.params.get("repo") or op_uri.params.get("repository")
     status = blocks.get("STATUS", default_status).strip().lower()
     planned = kind in {"intent", "template"}
+    contract_block = blocks.get("CONTRACT")
+    if kind == "contract":
+        if contract_block is None:
+            raise ValueError("CONTRACT records require a CONTRACT(...) block")
+        contract_metadata = normalize_contract_metadata(_parse_kv_pairs(contract_block))
+    elif contract_block is not None:
+        raise ValueError("CONTRACT(...) is only valid on CONTRACT records")
 
     inputs = _parse_urn_list(blocks.get("URN_IN", "none"), planned=planned, sensitivity=sensitivity)
     outputs = _parse_urn_list(blocks.get("URN_OUT", "none"), planned=planned, sensitivity=sensitivity)
@@ -830,6 +942,8 @@ def parse_dsl_line(
     ).encode("utf-8")
     event_id = meta_kv.get("id") or f"evt-{hashlib.sha256(canonical_basis).hexdigest()[:16]}"
 
+    if kind == "contract" and not meta_kv.get("summary"):
+        meta_kv["summary"] = f"CONTRACT {contract_metadata['id']}"
     return UrtEventRecord(
         event_id=event_id,
         kind=kind,
@@ -845,12 +959,15 @@ def parse_dsl_line(
         owner_principal=eff_owner,
         causation_id=meta_kv.get("cause"),
         summary=meta_kv.get("summary", ""),
-        metadata={k: v for k, v in meta_kv.items() if k not in {"id", "source", "repo", "actor", "sensitivity", "owner", "cause", "summary"}},
+        metadata={
+            **{k: v for k, v in meta_kv.items() if k not in {"id", "source", "repo", "actor", "sensitivity", "owner", "cause", "summary"}},
+            **({"contract": contract_metadata} if kind == "contract" else {}),
+        },
         run_id=stage_kv.get("run_id"),
         parent_run_id=stage_kv.get("parent_run_id"),
         call_path=stage_kv.get("call_path"),
         stage=stage_kv.get("stage"),
-        log_type=stage_kv.get("log_type", "lifecycle"),
+        log_type=stage_kv.get("log_type", "contract" if kind == "contract" else "lifecycle"),
         log_urn=stage_kv.get("log_urn"),
         custody=custody,
     )

@@ -465,7 +465,7 @@ class SecurityPolicy:
             data["redacted_fields"] = sorted(set(redacted_fields))
             in_str = ", ".join(r["urn"] for r in proj_in) if proj_in else "none"
             out_str = ", ".join(r["urn"] for r in proj_out) if proj_out else "none"
-            prefix = "PLAN" if record.kind == "intent" else "LOG"
+            prefix = "PLAN" if record.kind == "intent" else "CONTRACT" if record.kind == "contract" else "LOG"
             data["dsl"] = (
                 f"{prefix} {record.urt.to_dsl()} "
                 f"URI({data['uri']['raw']}) "

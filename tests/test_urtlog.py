@@ -209,6 +209,96 @@ def test_full_text_query_accepts_uri_shaped_text(tmp_path: Path) -> None:
         assert store.query(ADMIN, text_query="AND") == []
 
 
+def test_contract_record_defines_transparent_terms_and_roundtrips(tmp_path: Path) -> None:
+    digest = "sha256:" + hashlib.sha256(b"activity-registry-contract").hexdigest()
+    term_digest = "sha256:" + hashlib.sha256(b"activity-registry-terms").hexdigest()
+    line = (
+        "CONTRACT URT(at=2026-12-13T00:00:00Z) "
+        "URI(contract://wellmanifest/activity-registry/v1) "
+        "URN_IN(urn:uritime:contract:source) "
+        "URN_OUT(urn:uritime:contract:published) "
+        f"STATUS(active) CONTRACT(id=activity-registry, digest={digest}, "
+        "parties=human:tom|bot:validator, "
+        f"terms=urn:uritime:contract:terms|{term_digest}, "
+        "effective=2026-12-13T00:00:00Z, expires=2026-12-14T00:00:00Z) "
+        "META(summary=Framework activity registry contract)"
+    )
+    record = parse_dsl_line(line, source="contracts", actor="human:tom")
+    assert record.kind == "contract"
+    assert record.status == "active"
+    assert record.stage == "ratified"
+    assert record.log_type == "contract"
+    assert record.summary == "Framework activity registry contract"
+    contract = record.metadata["contract"]
+    assert contract["id"] == "activity-registry"
+    assert contract["digest"] == digest
+    assert contract["parties"] == ["human:tom", "bot:validator"]
+    assert contract["terms"] == ["urn:uritime:contract:terms", term_digest]
+    assert contract["effective"] == "2026-12-13T00:00:00Z"
+    assert contract["expires"] == "2026-12-14T00:00:00Z"
+
+    serialized = record.to_dsl()
+    assert serialized.startswith("CONTRACT ")
+    assert "CONTRACT(" in serialized
+    reparsed = parse_dsl_line(serialized, source="contracts", actor="human:tom")
+    assert reparsed.kind == "contract"
+    assert reparsed.status == "active"
+    assert reparsed.metadata["contract"] == contract
+    restored = UrtEventRecord.from_dict(record.to_dict())
+    assert restored.kind == "contract"
+    assert restored.metadata["contract"] == contract
+
+    with UrtLogStore(tmp_path / "store") as store:
+        assert store.append(record) is True
+        rows = store.query(ADMIN, text_query="activity")
+        assert [row["event_id"] for row in rows] == [record.event_id]
+
+
+def test_contract_rejects_missing_block_invalid_digest_or_raw_terms() -> None:
+    digest = "sha256:" + hashlib.sha256(b"contract").hexdigest()
+    base = (
+        "CONTRACT URT(at=2026-12-13T00:00:00Z) URI(contract://wellmanifest/demo/v1) "
+        "URN_IN(urn:uritime:contract:source) URN_OUT(urn:uritime:contract:published) "
+        "STATUS(active)"
+    )
+    with pytest.raises(ValueError, match="require a CONTRACT"):
+        parse_dsl_line(base)
+    with pytest.raises(ValueError, match="digest"):
+        parse_dsl_line(base + " CONTRACT(id=demo, digest=bad, parties=human:tom, terms=none)")
+    with pytest.raises(ValueError, match="terms"):
+        parse_dsl_line(base + f" CONTRACT(id=demo, digest={digest}, parties=human:tom, terms=free text)")
+    with pytest.raises(ValueError, match="contract records require status"):
+        parse_dsl_line(base.replace("STATUS(active)", "STATUS(succeeded)")
+                       + f" CONTRACT(id=demo, digest={digest}, parties=human:tom, terms=none)")
+
+
+def test_uribus_client_supports_contract_records() -> None:
+    from urtlog.uribus_client import build_uribus_record
+
+    digest = "sha256:" + hashlib.sha256(b"uribus-contract").hexdigest()
+    record = build_uribus_record(
+        kind="contract",
+        uri="contract://wellmanifest/demo/v1",
+        status="active",
+        summary="Demo contract",
+        metadata={"contract": {
+            "id": "demo",
+            "digest": digest,
+            "parties": ["human:tom", "bot:validator"],
+            "terms": ["urn:uritime:contract:demo-terms"],
+        }},
+        at_us=1_700_000_000_000_000,
+    )
+    assert record["kind"] == "contract"
+    assert record["status"] == "active"
+    assert record["stage"] == "ratified"
+    assert record["log_type"] == "contract"
+    assert "CONTRACT(id=demo" in record["dsl"]
+    parsed = parse_dsl_line(record["dsl"], source="uribus", actor="human:tom")
+    assert parsed.kind == "contract"
+    assert parsed.metadata["contract"]["digest"] == digest
+
+
 def test_lineage_and_future_dsl_plan_dag_with_cycle_detection(tmp_path: Path) -> None:
     with UrtLogStore(tmp_path / "store") as store:
         step2 = parse_dsl_line(

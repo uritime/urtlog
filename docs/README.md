@@ -9,6 +9,7 @@ Indeks dokumentacji technicznej i analiz operacyjnych repozytorium `uritime/urtl
 - [Podgląd i zapis w uribus procesów cyklicznych i zaplanowanych](FEATURE/SCHEDULE_INVENTORY.md) — `urtlog.schedule_inventory show|record|units` (2026-12-11).
 - [Rozmiar szyny uribus i ochrona pamięci hosta po zawieszeniu 2026-12-11](analysis/uribus-host-memory-2026-12-11.md) — pomiar 2,3 GB → 639 MB, stan wdrożenia i otwarte kroki. [Manifest dowodów](analysis/uribus-host-memory-2026-12-11.report.json).
 - [Audyt standardu UriBus (`wellmanifest/uribus`), okna 12 h / archiwum 3 dni oraz współdzielenia stanów ticketów i `project/*/*` przez URN/URL](analysis/uribus-storage-ticket-state-standard-audit-2026-12-13.md) — pomiary żywego stanu (69% sztorm `approval/register`, `--max-events 5000` skracający 12 h do ~20 min), rozbieżności specyfikacji i docelowa architektura 3-warstwowa (2026-12-13).
+- [Architektura warstwy decyzji i delegacji w UriBus opartej o rekordy `CONTRACT`, poświadczenia człowieka (`PersonAuth`/`TellMesh`/`Lockerless`) i wykonanie w `cotutorial`](analysis/uribus-contract-decision-delegation-cotutorial-2026-12-13.md) — model dwupłaszczyznowy, schemat mandatu `uritime.contract-mandate/v1`, cykl życia `PROPOSE`→`RATIFY`→`EXECUTE`→`REVOKE`, 8-punktowa bramka fail-closed, 10 luk w kodzie i 4-falowy plan wdrożenia (2026-12-13).
 - [Test SDK w aplikacji i zadaniu CI](analysis/sdk-reuse.md) — powtarzalny pomiar dwóch producentów i weryfikacji łańcucha. [Manifest dowodów](analysis/sdk-reuse.report.json).
 
 ## Architektura i refaktoryzacja

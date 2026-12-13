@@ -1,0 +1,87 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-228",
+  "summary": "Bump uritime-urtlog version to 0.4.3 for uribus PyPI release",
+  "workstream": "integration",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-228/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "VERSION",
+    "pyproject.toml"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "2e0f8d6028d435a524e307facc50b99533a61a78",
+    "targetBranch": "main",
+    "outcome": "Bump VERSION and pyproject.toml package version from 0.4.2 to 0.4.3 so uribus can depend on uritime-urtlog>=0.4.3 on PyPI without a git URL dependency.",
+    "nonGoals": [
+      "Alter URTLog runtime library modules or test fixtures outside version metadata."
+    ],
+    "complexity": "XS",
+    "estimatedMinutes": 10,
+    "budgets": {
+      "maxAffectedComponents": 1,
+      "maxImplementationFiles": 2,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Update VERSION and pyproject.toml [project].version to 0.4.3.",
+      "components": [
+        {
+          "name": "packaging-version",
+          "paths": [
+            "VERSION",
+            "pyproject.toml"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert VERSION and pyproject.toml version back to 0.4.2."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 -c \"import pathlib, tomllib; assert pathlib.Path('VERSION').read_text().strip() == '0.4.3'; assert tomllib.load(open('pyproject.toml','rb'))['project']['version'] == '0.4.3'\""
+        ],
+        "evidence": "VERSION and pyproject.toml declare version 0.4.3."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "PYTHONPATH=src pytest -q tests/test_release.py tests/test_server_version.py tests/test_resource_access_export.py tests/test_uribus*.py"
+        ],
+        "evidence": "Release, server version, resource catalog, and UriBus test suites pass."
+      },
+      {
+        "criterion": "AC-03",
+        "commands": [
+          "./project/governance-check.sh --base origin/main"
+        ],
+        "evidence": "Governance gate passes (0 errors, 0 warnings)."
+      }
+    ]
+  }
+}

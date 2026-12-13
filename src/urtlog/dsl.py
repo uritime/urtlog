@@ -41,12 +41,14 @@ _TEMPLATE_STATUSES = frozenset({"defined", "active", "deprecated", "archived", "
 _TRIGGER_STATUSES = frozenset({"armed", "fired", "suppressed", "disabled", "canceled"})
 _SENSOR_STATUSES = frozenset({"ok", "degraded", "alert", "critical", "unknown", "offline"})
 _CONTRACT_STATUSES = frozenset({"draft", "proposed", "active", "superseded", "revoked", "expired", "canceled"})
+_HIL_STATUSES = frozenset({"awaiting_human", "approved", "rejected", "deployed"})
 VALID_STATUSES = (
     frozenset({"planned", "started", "succeeded", "failed", "unknown", "canceled"})
     | _TEMPLATE_STATUSES
     | _TRIGGER_STATUSES
     | _SENSOR_STATUSES
     | _CONTRACT_STATUSES
+    | _HIL_STATUSES
 )
 VALID_SENSITIVITIES = frozenset({"public", "internal", "restricted", "secret"})
 VALID_STAGES = frozenset(
@@ -63,6 +65,11 @@ VALID_STAGES = frozenset(
         "fired",
         "observed",
         "ratified",
+        "awaiting_human",
+        "human_decided",
+        "dispatched",
+        "deployed",
+        "verified",
     }
 )
 VALID_LOG_TYPES = frozenset(
@@ -539,7 +546,13 @@ class UrtEventRecord:
                     else "defined"
                 )
             else:
-                inferred = "started" if self.status == "started" else "completed"
+                inferred = (
+                    "started" if self.status == "started"
+                    else "awaiting_human" if self.status == "awaiting_human"
+                    else "human_decided" if self.status in {"approved", "rejected"}
+                    else "deployed" if self.status == "deployed"
+                    else "completed"
+                )
             object.__setattr__(self, "stage", inferred)
         if self.stage not in VALID_STAGES:
             raise ValueError(f"invalid stage: {self.stage}")

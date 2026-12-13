@@ -1,0 +1,90 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-222",
+  "summary": "feat(urtlog): support HiL deployed statuses and /v1/hil-timeline",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-222/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/dsl.py",
+    "src/urtlog/server.py",
+    "src/urtlog/store.py",
+    "src/urtlog/uribus_pilot.py",
+    "tests/test_hil_actor_timeline.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "48846e5dd4951f696d135d072d5eae22fd5deb85",
+    "targetBranch": "main",
+    "outcome": "Support HiL statuses (awaiting_human, approved, rejected, deployed) and stages in UrtEventRecord/DSL, mark deployed as terminal in uribus_pilot, and serve ACL-enforced per-actor HiL timeline on UrtLogStore and GET /v1/hil-timeline.",
+    "nonGoals": [
+      "Do not weaken existing intent/template/trigger/sensor/contract record constraints or store ACL checks."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 25,
+    "budgets": {
+      "maxImplementationFiles": 5,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 1,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extend VALID_STATUSES/VALID_STAGES in dsl.py for log records, treat deployed as terminal in uribus_pilot.py, and build hil_timeline on top of existing UrtLogStore.query ACL filtering and loopback REST server.",
+      "components": [
+        {
+          "name": "urtlog-hil-timeline",
+          "paths": [
+            "src/urtlog/dsl.py",
+            "src/urtlog/uribus_pilot.py",
+            "src/urtlog/store.py",
+            "src/urtlog/server.py",
+            "tests/test_hil_actor_timeline.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "GET /v1/hil-timeline and UrtLogStore.hil_timeline: additive per-run HiL actor timeline projection"
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the ticket/222 commit; existing REST routes and DSL statuses remain unchanged."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=.:src /home/tom/github/uritime/urtlog/.venv/bin/pytest tests/test_hil_actor_timeline.py tests/test_proactive_uribus_kinds.py -q"
+        ],
+        "evidence": "test_hil_statuses_stages_and_dsl_roundtrip and test_five_mode_constants_and_dsl_roundtrip pass."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "PYTHONPATH=.:src /home/tom/github/uritime/urtlog/.venv/bin/pytest tests/test_hil_actor_timeline.py tests/test_proactive_uribus_kinds.py tests/test_uribus.py -q",
+          "./project/governance-check.sh",
+          "wellman check"
+        ],
+        "evidence": "REST GET /v1/hil-timeline, store ACL tests, governance-check.sh, and wellman check pass."
+      }
+    ]
+  }
+}

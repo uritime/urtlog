@@ -1,0 +1,120 @@
+"""Tests for orphan chain anchoring, Koru/FixPlesk ingestion adapters, and health alerts."""
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from urtlog import (
+    Custody,
+    OperationUri,
+    UrtEventRecord,
+    UrtLogStore,
+    UrtTime,
+    chain,
+    ops_ingest,
+)
+from urtlog.cli import main as cli_main
+
+
+def _sample_record(eid: str, *, source: str = "test", kind: str = "log", status: str = "succeeded",
+                   causation_id: str | None = None, seq_offset: int = 0) -> UrtEventRecord:
+    return UrtEventRecord(
+        event_id=eid,
+        kind=kind,
+        source=source,
+        urt=UrtTime(at_us=1_795_000_000_000_000 + seq_offset),
+        uri=OperationUri.parse("proc://example/op/run"),
+        status=status,
+        causation_id=causation_id,
+        summary=f"sample {eid}",
+        custody=Custody(commissioned_by="user:test", executed_by="test"),
+    )
+
+
+class OpsIngestAndChainAnchorTest(unittest.TestCase):
+    def test_anchor_orphaned_prefix_repairs_missing_pre_retention_links(self):
+        with TemporaryDirectory() as tmp, UrtLogStore(tmp) as store:
+            for i in range(1, 6):
+                store.append(_sample_record(f"ev-{i}", seq_offset=i))
+            with store._event_connection() as conn, store._event_transaction(conn):
+                conn.execute("DELETE FROM events WHERE event_id IN ('ev-1', 'ev-2')")
+            broken = store.verify_chain()
+            self.assertFalse(broken["ok"])
+            self.assertEqual(broken["problems"][0]["code"], "URTLOG-CHAIN-RECORD-MISSING")
+            self.assertEqual(broken["problems"][0]["chain_seq"], 1)
+
+            dry = ops_ingest.anchor_store_orphans(store, dry_run=True, now_us=1_797_000_000_000_000)
+            self.assertFalse(dry["anchored"])
+            self.assertEqual(dry["orphaned_links"], 2)
+            self.assertEqual((dry["first_chain_seq"], dry["last_chain_seq"]), (1, 2))
+            self.assertFalse(store.verify_chain()["ok"])
+
+            applied = ops_ingest.anchor_store_orphans(store, dry_run=False, now_us=1_797_000_000_000_000)
+            self.assertTrue(applied["anchored"])
+            self.assertEqual(applied["orphaned_links"], 2)
+            self.assertTrue(applied["verify"]["ok"], applied["verify"])
+            self.assertEqual(applied["verify"]["anchored_gaps"], 1)
+            self.assertEqual(applied["verify"]["expired_archives"], 1)
+
+    def test_koru_and_fixplesk_ingest_idempotent_with_ip6_urn_labels(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runs_dir = root / "runs"
+            (runs_dir / "run-aaa").mkdir(parents=True)
+            (runs_dir / "run-aaa" / "events.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"at": "2026-12-13T10:00:00Z", "seq": 1, "run_id": "run-aaa", "phase": "staging", "data": {"mode": "branch"}}),
+                    json.dumps({"at": "2026-12-13T10:01:00Z", "seq": 2, "run_id": "run-aaa", "phase": "refused", "data": {"code": "verify_failed"}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            fix_file = root / "fixplesk.jsonl"
+            fix_rec = _sample_record("fix-1", source="fixplesk", status="active").to_dict()
+            fix_file.write_text(
+                "\n".join([
+                    json.dumps(fix_rec),
+                    json.dumps({"uri": "proc://fixplesk/security/probe", "status": "succeeded", "summary": "probe ok", "at": "2026-12-13T10:02:00Z"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            state_dir = root / "state"
+            ip6 = "fd7a:115c:a1e0::b401:e4db"
+            self.assertEqual(cli_main(["--state", str(state_dir), "ingest", "--source", "koru", "--file", str(runs_dir), "--location-ip6", ip6]), 0)
+            self.assertEqual(cli_main(["--state", str(state_dir), "ingest", "--source", "koru", "--file", str(runs_dir), "--location-ip6", ip6]), 0)
+            self.assertEqual(cli_main(["--state", str(state_dir), "ingest", "--source", "fixplesk", "--file", str(fix_file), "--location-ip6", ip6]), 0)
+
+            with UrtLogStore(state_dir) as store, store._event_connection() as conn:
+                koru_rows = conn.execute("SELECT event_id, status, summary FROM events WHERE source='koru' ORDER BY at_us").fetchall()
+                self.assertEqual(len(koru_rows), 2)
+                self.assertEqual([r[1] for r in koru_rows], ["started", "failed"])
+                fix_rows = conn.execute("SELECT event_id, status FROM events WHERE source='fixplesk' ORDER BY at_us").fetchall()
+                self.assertEqual(len(fix_rows), 2)
+                loc_urns = conn.execute("SELECT urn FROM event_urns WHERE direction='out' AND urn=?", (f"urn:uritime:loc:ip6:{ip6}",)).fetchall()
+                self.assertEqual(len(loc_urns), 4)
+                self.assertTrue(chain.verify(conn)["ok"])
+
+    def test_collect_health_alerts_distinguishes_settled_vs_unsettled_plans(self):
+        with TemporaryDirectory() as tmp, UrtLogStore(tmp) as store:
+            # Settled PLAN + LOG pair in uribus should NOT count as unsettled.
+            store.append(_sample_record("uribus-plan-1", source="uribus", kind="intent", status="planned", seq_offset=1))
+            store.append(_sample_record("uribus-log-1", source="uribus", kind="log", status="succeeded", causation_id="uribus-plan-1", seq_offset=2))
+            healthy = ops_ingest.collect_store_health_alerts(store, location_ip6="fd7a:115c:a1e0::b401:e4db")
+            self.assertTrue(healthy["ok"])
+            self.assertEqual(healthy["metrics"]["uribus_planned_total"], 1)
+            self.assertEqual(healthy["metrics"]["uribus_unsettled_plans"], 0)
+
+            # Unsettled plan + failed evaluator + stuck started should fire alerts with IPv6/URN labels.
+            store.append(_sample_record("uribus-plan-2", source="uribus", kind="intent", status="planned", seq_offset=3))
+            store.append(_sample_record("eval-fail-1", source="operation-evaluator", status="failed", seq_offset=4))
+            store.append(_sample_record("hey-start-1", source="heyasa.willman", status="started", seq_offset=5))
+            alerting = ops_ingest.collect_store_health_alerts(
+                store, max_eval_failed=0, max_heyasa_started=0, max_unsettled_plans=0, location_ip6="fd7a:115c:a1e0::b401:e4db",
+            )
+            self.assertFalse(alerting["ok"])
+            codes = {a["code"] for a in alerting["alerts"]}
+            self.assertEqual(codes, {"EVAL-FAILED-BACKLOG", "HEYASA-WILLMAN-STARTED", "URIBUS-UNSETTLED-PLANS"})
+            self.assertTrue(all(a["location_ip6"] == "fd7a:115c:a1e0::b401:e4db" for a in alerting["alerts"]))
+            self.assertEqual(cli_main(["--state", tmp, "health-alerts", "--max-unsettled-plans", "0"]), 2)
+            self.assertEqual(cli_main(["--state", tmp, "health-alerts", "--max-unsettled-plans", "0", "--no-fail"]), 0)

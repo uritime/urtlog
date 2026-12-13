@@ -201,9 +201,10 @@ def main(argv: list[str] | None = None) -> int:
                        help="Persist facts immediately and leave active failures for retry-facts under the same principal")
     p_retry = sub.add_parser("retry-facts", help="Retry pending OQLLM advisories for open check facts")
     p_retry.add_argument("--limit", type=int, choices=range(1, 101), metavar="1..100", default=20)
-    p_ing.add_argument("--source", required=True, choices=("reflex", "diagit", "monag", "autonom", "shs", "twinpilot", "evops", "heyasa", "willman"))
+    p_ing.add_argument("--source", required=True, choices=("reflex", "diagit", "monag", "autonom", "shs", "twinpilot", "evops", "heyasa", "willman", "koru", "fixplesk"))
     p_ing.add_argument("--file", type=Path, required=True)
     p_ing.add_argument("--limit", type=int, default=1000)
+    p_ing.add_argument("--location-ip6", default=None)
 
     p_q = sub.add_parser("query", help="Query events with multi-parameter and prefix-family filtering")
     p_q.add_argument("--kind", choices=("log", "intent"))
@@ -249,6 +250,15 @@ def main(argv: list[str] | None = None) -> int:
     p_brief.add_argument("--window-seconds", type=int, default=7200)
 
     sub.add_parser("verify-chain", help="Recompute the tamper-evident event hash chain (archives + live store)")
+    p_anc = sub.add_parser("chain-anchor-orphans", help="Anchor orphaned pre-retention event_chain links (dry-run default)")
+    p_anc.add_argument("--apply", action="store_true")
+    p_alt = sub.add_parser("health-alerts", help="Inspect URTLog failures, stuck jobs, and unsettled UriBus plans")
+    p_alt.add_argument("--max-eval-failed", type=int, default=50)
+    p_alt.add_argument("--max-willman-failed", type=int, default=1)
+    p_alt.add_argument("--max-heyasa-started", type=int, default=5)
+    p_alt.add_argument("--max-unsettled-plans", type=int, default=50)
+    p_alt.add_argument("--location-ip6", default=None)
+    p_alt.add_argument("--no-fail", action="store_true")
 
     p_put = sub.add_parser("vault-put", help="Store a JSON/text payload in the content-addressed URN vault")
     p_put.add_argument("urn")
@@ -405,6 +415,10 @@ def main(argv: list[str] | None = None) -> int:
                 count = store.append_many(adapt_heyasa_urievents_sqlite(args.file, limit=args.limit))
             elif args.source == "willman":
                 count = store.append_many(adapt_willman_events_sqlite(args.file, limit=args.limit))
+            elif args.source in ("koru", "fixplesk"):
+                from .ops_ingest import adapt_fixplesk_uribus_jsonl, adapt_koru_events_jsonl
+                fn = adapt_koru_events_jsonl if args.source == "koru" else adapt_fixplesk_uribus_jsonl
+                count = store.append_many(fn(args.file, principal=ctx.principal, location_ip6=args.location_ip6, limit=args.limit))
             elif args.source == "evops":
                 from .mesh_comm import adapt_evops_records, adapt_evops_sqlite
                 if args.file.read_bytes()[:16] == b"SQLite format 3\x00":
@@ -499,6 +513,20 @@ def main(argv: list[str] | None = None) -> int:
             report = store.verify_chain()
             print(json.dumps(report, indent=2, ensure_ascii=False))
             return 0 if report["ok"] else 1
+        if args.cmd == "chain-anchor-orphans":
+            from .ops_ingest import anchor_store_orphans
+            report = anchor_store_orphans(store, dry_run=not args.apply)
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            return 0
+        if args.cmd == "health-alerts":
+            from .ops_ingest import collect_store_health_alerts
+            report = collect_store_health_alerts(
+                store, max_eval_failed=args.max_eval_failed, max_willman_failed=args.max_willman_failed,
+                max_heyasa_started=args.max_heyasa_started, max_unsettled_plans=args.max_unsettled_plans,
+                location_ip6=args.location_ip6,
+            )
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            return 0 if (report["ok"] or args.no_fail) else 2
         if args.cmd == "brief":
             now_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
             print(json.dumps(store.heyasa_brief(ctx, now_us=now_us, window_seconds=args.window_seconds, repository=args.repo), indent=2, ensure_ascii=False))

@@ -1,0 +1,85 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-226",
+  "summary": "anchor orphaned chain prefix add koru fixplesk ingest and health alerts",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-226/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/chain.py",
+    "src/urtlog/cli.py",
+    "src/urtlog/ops_ingest.py",
+    "tests/test_ops_ingest_and_chain_anchor.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "f3a52c8ae4f9eb1b1cdd72522b949f010f4fb181",
+    "targetBranch": "main",
+    "outcome": "Anchor pre-retention orphaned chain links into verifiable anchors, ingest Koru/FixPlesk streams with IPv6/URN labels, and expose accurate URTLog health alerts.",
+    "nonGoals": [
+      "Modify src/urtlog/store.py",
+      "Mutate central production SQLite state without explicit owner approval"
+    ],
+    "complexity": "M",
+    "estimatedMinutes": 45,
+    "budgets": {
+      "maxImplementationFiles": 6,
+      "maxAffectedComponents": 3,
+      "maxPublicInterfaceChanges": 2,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Implement chain.anchor_orphaned_prefix and cohesive ops_ingest.py helpers invoked from cli.py without touching store.py.",
+      "components": [
+        {
+          "name": "chain-anchoring",
+          "paths": [
+            "src/urtlog/chain.py"
+          ]
+        },
+        {
+          "name": "ops-ingest-alerts",
+          "paths": [
+            "src/urtlog/ops_ingest.py",
+            "src/urtlog/cli.py",
+            "tests/test_ops_ingest_and_chain_anchor.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "Add urtlog CLI subcommands chain-anchor-orphans and health-alerts, plus ingest sources koru and fixplesk."
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert CLI subcommands and ops_ingest.py; central state migration is gated by --apply and reversible from pre-anchor SQLite backup."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "python3 -m pytest tests/test_chain.py tests/test_ops_ingest_and_chain_anchor.py -q"
+        ],
+        "evidence": "Unit tests confirm orphan prefix dry-run and --apply make verify-chain pass, and Koru/FixPlesk ingest + health-alerts emit IPv6 and URN labels."
+      }
+    ]
+  }
+}

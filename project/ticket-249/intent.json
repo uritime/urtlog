@@ -1,0 +1,25 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-249",
+  "summary": "Single-question fast D1 drift triage and teacher calibration in preprocess",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-249/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/uribus_ticket_preprocess.py",
+    "tests/test_uribus_conformal_cascade.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

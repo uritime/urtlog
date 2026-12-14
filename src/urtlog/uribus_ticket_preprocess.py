@@ -22,6 +22,7 @@ from .uribus_scope_standards import (
     _canonical_sha256,
     propose_scope_standard_adaptation,
     recalibrate_scope_conformal_policy,
+    record_conformal_calibration_sample,
     resolve_effective_scope_standards,
     upcast_ticket_envelope,
     upsert_scope_standards,
@@ -166,6 +167,42 @@ def _d1_fallback(drift_signals: list[dict[str, Any]], validation_mode: str, anom
     return "upcast_with_preserved_ext"
 
 
+def _record_drift_teacher_sample(
+    conn: Any,
+    *,
+    scope_uri: str,
+    probabilities: Mapping[str, float],
+    d1_selected: str,
+    llm_escalation: Mapping[str, Any],
+    auto_record: bool,
+) -> dict[str, Any] | None:
+    if conn is None or not auto_record or llm_escalation.get("status") != "escalated":
+        return None
+    teacher_opt = str(llm_escalation.get("selected_option") or "").strip()
+    if teacher_opt not in probabilities:
+        return None
+    nonconf = max(0.0, min(1.0, 1.0 - float(probabilities[teacher_opt])))
+    return record_conformal_calibration_sample(
+        conn,
+        scope_uri=scope_uri,
+        nonconformity=nonconf,
+        d1_selected=d1_selected,
+        resolved_option=teacher_opt,
+        escalated=True,
+        source="deepseek_teacher",
+    )
+
+
+def _derive_fit_score(res: Mapping[str, Any]) -> Any:
+    explicit = (res.get("answers") or {}).get("confidence_tier")
+    if explicit is not None:
+        return explicit
+    conf = res.get("confidence")
+    if isinstance(conf, (int, float)) and not isinstance(conf, bool):
+        return str(max(1, min(5, int(round(1.0 + 4.0 * float(conf))))))
+    return None
+
+
 def _conformal_advice(
     res: Mapping[str, Any],
     *,
@@ -174,6 +211,9 @@ def _conformal_advice(
     calibration_scores: Sequence[float] | None,
     alpha: float,
     escalate_to_llm: bool,
+    conn: Any = None,
+    d1_selected: str = "",
+    auto_record_teacher_sample: bool = True,
 ) -> dict[str, Any]:
     """Attach a calibrated conformal set (and optional LLM escalation) to a D1 reply."""
     probabilities = (res.get("probabilities") or {}).get("drift_action")
@@ -184,11 +224,22 @@ def _conformal_advice(
     extra: dict[str, Any] = {"conformal": conformal}
     if escalate_to_llm and conformal.get("escalate"):
         candidates = list(conformal.get("prediction_set") or ()) or list(_DRIFT_ACTION_OPTIONS.keys())
-        extra["llm_escalation"] = escalate_drift_to_deepseek(
+        escalation = escalate_drift_to_deepseek(
             scope_uri=scope_uri,
             drift_signals=drift_signals,
             candidate_options=candidates,
         )
+        extra["llm_escalation"] = escalation
+        sample = _record_drift_teacher_sample(
+            conn,
+            scope_uri=scope_uri,
+            probabilities=probabilities,
+            d1_selected=d1_selected,
+            llm_escalation=escalation,
+            auto_record=auto_record_teacher_sample,
+        )
+        if sample is not None:
+            extra["calibration_sample"] = sample
     return extra
 
 
@@ -203,13 +254,15 @@ def advise_drift_with_d1(
     escalate_to_llm: bool = False,
     calibration_scores: Sequence[float] | None = None,
     alpha: float = 0.10,
+    include_confidence_tier: bool = False,
+    auto_record_teacher_sample: bool = True,
 ) -> dict[str, Any]:
     """Ask local Liquid AI D1 (d1:3b) for fast drift handling guidance; fail open on unavailability."""
     from .decision import UrtDecisionAdvisor
 
     d1_cfg = dict(effective_profile.get("d1_drift_advisor") or {})
     model = str(d1_cfg.get("model") or getattr(facade, "decision_model", "d1:3b"))
-    timeout = float(d1_cfg.get("timeout_seconds") or 8.0)
+    timeout = float(d1_cfg.get("timeout_seconds") or 12.0)
     anomaly_class = str(context_summary.get("anomaly_class") or "none")
     validation_mode = str(effective_profile.get("validation_mode") or "tolerant_upcast")
     fallback_opt = _d1_fallback(drift_signals, validation_mode, anomaly_class)
@@ -237,14 +290,17 @@ def advise_drift_with_d1(
             "type": "choice",
             "question": "How should UriBus handle this ticket schema drift or anomaly without losing data?",
             "options": dict(_DRIFT_ACTION_OPTIONS),
-        },
-        {
-            "id": "confidence_tier",
-            "type": "score",
-            "question": "Rate decision confidence from 1 (low) to 5 (high).",
-            "options": ["1", "2", "3", "4", "5"],
-        },
+        }
     ]
+    if include_confidence_tier:
+        questions.append(
+            {
+                "id": "confidence_tier",
+                "type": "score",
+                "question": "Rate decision confidence from 1 (low) to 5 (high).",
+                "options": ["1", "2", "3", "4", "5"],
+            }
+        )
     advisor = UrtDecisionAdvisor(
         facade.store,
         facade.registry,
@@ -278,28 +334,31 @@ def advise_drift_with_d1(
             "grants_authority": False,
         }
 
+    conn = getattr(facade.store, "conn", None)
+    conformal_extra = _conformal_advice(
+        res,
+        scope_uri=scope_uri,
+        drift_signals=drift_signals,
+        calibration_scores=calibration_scores,
+        alpha=alpha,
+        escalate_to_llm=escalate_to_llm,
+        conn=conn,
+        d1_selected=str(res.get("selected_option") or ""),
+        auto_record_teacher_sample=auto_record_teacher_sample,
+    )
     if res.get("status") in {"proposed", "no_match", "clarify", "plan_required"} and res.get("selected_option"):
         advice = {
             "status": "d1_advised",
             "model": res.get("model", model),
             "selected_option": res["selected_option"],
             "confidence": res.get("confidence"),
-            "fit_score": (res.get("answers") or {}).get("confidence_tier"),
+            "fit_score": _derive_fit_score(res),
             "decision_event_id": res.get("decision_event_id"),
             "elapsed_ms": res.get("elapsed_ms"),
             "advisory_only": True,
             "grants_authority": False,
         }
-        advice.update(
-            _conformal_advice(
-                res,
-                scope_uri=scope_uri,
-                drift_signals=drift_signals,
-                calibration_scores=calibration_scores,
-                alpha=alpha,
-                escalate_to_llm=escalate_to_llm,
-            )
-        )
+        advice.update(conformal_extra)
         return advice
     fallback = {
         "status": "fallback",
@@ -310,16 +369,7 @@ def advise_drift_with_d1(
         "advisory_only": True,
         "grants_authority": False,
     }
-    fallback.update(
-        _conformal_advice(
-            res,
-            scope_uri=scope_uri,
-            drift_signals=drift_signals,
-            calibration_scores=calibration_scores,
-            alpha=alpha,
-            escalate_to_llm=escalate_to_llm,
-        )
-    )
+    fallback.update(conformal_extra)
     return fallback
 
 
@@ -371,6 +421,8 @@ def preprocess_ticket_context(facade: Any, ctx: AccessContext, args: Mapping[str
                 "repository": canonical.get("repository"),
             },
             effective_profile=profile,
+            escalate_to_llm=bool(args.get("escalate_to_llm", False)),
+            auto_record_teacher_sample=bool(args.get("auto_record_teacher_sample", True)),
         )
 
     ticket_urn = _ticket_urn(canonical)

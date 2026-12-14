@@ -119,6 +119,78 @@ def _collect_drift_adaptations(
     return len(rows), suggestions
 
 
+def _append_failure_cluster_anomalies(
+    anomalies: list[dict[str, Any]],
+    short_stats: Mapping[str, Any],
+    long_stats: Mapping[str, Any],
+    thresholds: Mapping[str, Any],
+) -> None:
+    cluster_min = max(1, int(thresholds.get("uri_failure_cluster_alert", 25)))
+    long_fail_by_uri = {
+        str(item["uri"]): int(item["count"])
+        for item in (long_stats.get("top_failing_uris") or ())
+        if isinstance(item, Mapping) and item.get("uri")
+    }
+    for item in list(short_stats.get("top_failing_uris") or ())[:3]:
+        short_cnt = int(item.get("count") or 0)
+        if short_cnt >= cluster_min:
+            uri = str(item.get("uri") or "unknown")
+            anomalies.append(
+                {
+                    "code": "PERSISTENT_URI_FAILURE_CLUSTER",
+                    "uri": uri,
+                    "short_count": short_cnt,
+                    "long_count": long_fail_by_uri.get(uri, 0),
+                }
+            )
+
+
+def _detect_traffic_anomalies(
+    short_stats: Mapping[str, Any],
+    long_stats: Mapping[str, Any],
+    thresholds: Mapping[str, Any],
+    drift_count: int,
+    adaptations: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    min_samples = int(thresholds["min_samples"])
+    ratio_alert = float(thresholds["baseline_ratio_alert"])
+    storm_alert = float(thresholds["storm_share_alert"])
+    conc_alert = float(thresholds.get("uri_concentration_alert", 0.30))
+    anomalies: list[dict[str, Any]] = []
+    if short_stats["failed"] >= min_samples and short_stats["error_rate"] > max(0.05, long_stats["error_rate"] * ratio_alert):
+        anomalies.append(
+            {
+                "code": "ERROR_RATE_SPIKE",
+                "short_error_rate": short_stats["error_rate"],
+                "long_error_rate": long_stats["long_error_rate"] if "long_error_rate" in long_stats else long_stats["error_rate"],
+            }
+        )
+    storm_fired = short_stats["total"] >= min_samples * 2 and short_stats["top_uri_share"] >= storm_alert
+    if storm_fired:
+        anomalies.append(
+            {
+                "code": "TRAFFIC_STORM_SURGE",
+                "uri": short_stats["top_uri"],
+                "share": short_stats["top_uri_share"],
+            }
+        )
+    elif short_stats["total"] >= max(500, min_samples * 10) and short_stats["top_uri_share"] >= conc_alert:
+        anomalies.append(
+            {
+                "code": "ELEVATED_URI_CONCENTRATION",
+                "uri": short_stats["top_uri"],
+                "share": short_stats["top_uri_share"],
+                "total": short_stats["total"],
+            }
+        )
+    if adaptations:
+        anomalies.append({"code": "SCHEMA_DRIFT_CLUSTERING", "drift_events": drift_count, "adaptations_count": len(adaptations)})
+    if long_stats["total"] >= min_samples * 2 and long_stats["error_rate"] > 0.10:
+        anomalies.append({"code": "PERSISTENT_LONG_TERM_DEGRADATION", "long_error_rate": long_stats["error_rate"]})
+    _append_failure_cluster_anomalies(anomalies, short_stats, long_stats, thresholds)
+    return anomalies
+
+
 def audit_traffic_fluctuations(facade: Any, ctx: AccessContext, args: Mapping[str, Any]) -> dict[str, Any]:
     """Continuous short-term vs long-term traffic, error, and schema-drift audit over UriBus."""
     scope_uri = str(args.get("scope_uri") or "default").strip()
@@ -155,30 +227,7 @@ def audit_traffic_fluctuations(facade: Any, ctx: AccessContext, args: Mapping[st
         since_us=now_us - long_hrs * 3600 * 1_000_000,
     )
 
-    min_samples = int(thresholds["min_samples"])
-    ratio_alert = float(thresholds["baseline_ratio_alert"])
-    storm_alert = float(thresholds["storm_share_alert"])
-    anomalies: list[dict[str, Any]] = []
-    if short_stats["failed"] >= min_samples and short_stats["error_rate"] > max(0.05, long_stats["error_rate"] * ratio_alert):
-        anomalies.append(
-            {
-                "code": "ERROR_RATE_SPIKE",
-                "short_error_rate": short_stats["error_rate"],
-                "long_error_rate": long_stats["error_rate"],
-            }
-        )
-    if short_stats["total"] >= min_samples * 2 and short_stats["top_uri_share"] >= storm_alert:
-        anomalies.append(
-            {
-                "code": "TRAFFIC_STORM_SURGE",
-                "uri": short_stats["top_uri"],
-                "share": short_stats["top_uri_share"],
-            }
-        )
-    if adaptations:
-        anomalies.append({"code": "SCHEMA_DRIFT_CLUSTERING", "drift_events": drift_count, "adaptations_count": len(adaptations)})
-    if long_stats["total"] >= min_samples * 2 and long_stats["error_rate"] > 0.10:
-        anomalies.append({"code": "PERSISTENT_LONG_TERM_DEGRADATION", "long_error_rate": long_stats["error_rate"]})
+    anomalies = _detect_traffic_anomalies(short_stats, long_stats, thresholds, drift_count, adaptations)
 
     d1_advice: dict[str, Any] | None = None
     if anomalies and bool(args.get("consult_d1", False)):

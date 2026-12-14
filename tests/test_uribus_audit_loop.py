@@ -201,3 +201,53 @@ def test_run_audit_tick_end_to_end_with_inprocess_uribus(tmp_path: Path, capsys:
     with pytest.raises(ValueError):
         main(["--api-url", "https://remote.invalid", "--no-recalibrate"])
     _ = capsys.readouterr()
+
+
+def test_run_audit_tick_optional_bridge_triz_deduplicates_codes(tmp_path: Path) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _mock_caller(uri: str, payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append((uri, payload))
+        if uri == "proc://uribus/audit/fluctuations":
+            return {
+                "ok": True,
+                "result": {
+                    "drift_events": 0,
+                    "anomalies": [
+                        {"code": "PERSISTENT_URI_FAILURE_CLUSTER", "uri": "proc://uritime/urtlog/evaluate-operation"},
+                        {"code": "PERSISTENT_URI_FAILURE_CLUSTER", "uri": "proc://subactor/onedev-agent/local_verify"},
+                        {"code": "ELEVATED_URI_CONCENTRATION", "uri": "proc://uribus/delegation/approval/register"},
+                    ],
+                    "suggested_scope_adaptations": [],
+                },
+            }
+        if uri == "proc://uribus/triz/bridge":
+            return {
+                "ok": True,
+                "result": {
+                    "source": "builtin_matrix",
+                    "recommended_paradigm": "pain_5why_rootcause",
+                    "principles": [{"id": 1, "name": "Segmentation"}],
+                },
+            }
+        if uri == CONFORMAL_RECALIBRATE:
+            return {"ok": True, "result": {"status": "cold_start_insufficient_samples"}}
+        raise AssertionError(f"unexpected URI: {uri}")
+
+    # Default bridge_triz=False makes zero TRIZ bridge calls
+    off_res = run_audit_tick(scope_uris=("default",), bridge_triz=False, caller=_mock_caller)
+    assert off_res["scopes"][0]["triz_guidance"] == []
+    assert [c[0] for c in calls] == [AUDIT_FLUCTUATIONS, CONFORMAL_RECALIBRATE]
+
+    # bridge_triz=True calls proc://uribus/triz/bridge once per distinct anomaly code
+    calls.clear()
+    on_res = run_audit_tick(scope_uris=("default",), bridge_triz=True, caller=_mock_caller)
+    triz_calls = [c for c in calls if c[0] == "proc://uribus/triz/bridge"]
+    assert [c[1]["code"] for c in triz_calls] == [
+        "PERSISTENT_URI_FAILURE_CLUSTER",
+        "ELEVATED_URI_CONCENTRATION",
+    ]
+    assert [g["code"] for g in on_res["scopes"][0]["triz_guidance"]] == [
+        "PERSISTENT_URI_FAILURE_CLUSTER",
+        "ELEVATED_URI_CONCENTRATION",
+    ]

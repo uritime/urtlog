@@ -105,6 +105,21 @@ _TRIZ_SIGNAL_MATRIX: dict[str, dict[str, Any]] = {
             {"id": 1, "name": "Segmentation", "application": "Split unrelated improvements into separate governed tickets."},
         ],
     },
+    "PERSISTENT_URI_FAILURE_CLUSTER": {
+        "recommended_paradigm": "pain_5why_rootcause",
+        "principles": [
+            {"id": 1, "name": "Segmentation", "application": "Isolate high-volume failing URI handler from noisy healthy peers."},
+            {"id": 23, "name": "Feedback", "application": "Inspect per-URI failure fingerprints and error summaries directly."},
+            {"id": 11, "name": "Beforehand Cushioning", "application": "Backoff or quarantine chronic retry loops per actor/reason."},
+        ],
+    },
+    "ELEVATED_URI_CONCENTRATION": {
+        "recommended_paradigm": "twinstudio_antifixation",
+        "principles": [
+            {"id": 19, "name": "Periodic Action", "application": "Batch repetitive control-plane registrations instead of per-cycle bursts."},
+            {"id": 2, "name": "Taking Out", "application": "Split high-frequency chatty URIs into dedicated rollup summaries."},
+        ],
+    },
 }
 
 _DEFAULT_TRIZ_PRINCIPLES: list[dict[str, Any]] = [

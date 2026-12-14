@@ -2,14 +2,14 @@
   "$schema": "https://wellmanifest.dev/schemas/deployment/v1",
   "schema": "wellmanifest.deployment/v1",
   "id": "uritime-urtlog-mesh",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "URTLog runs on nvidia-212; the willmos and Orin mesh ports relay to its origin.",
   "environment": "production",
   "source": {
     "ref": "urtlog-main",
     "repository": "https://github.com/uritime/urtlog",
-    "revision": "7959d47a977fbd09b70030ffb97324ae64d1e624",
-    "artifactDigest": "sha256:f228c217e8248e29994fba1d2ae1152b034f200b04c6675ae668fe597c00d54c",
+    "revision": "c2c214c4abc6383fe061fcb2d9f608c1424fa98c",
+    "artifactDigest": "sha256:e51213017b99f175057d36ed838ec65954dd61d70a84081b51233b08cd613c6e",
     "entrypoint": "src/urtlog/cli.py"
   },
   "target": {

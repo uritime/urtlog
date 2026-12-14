@@ -4,9 +4,14 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from typing import TYPE_CHECKING, Any, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from .security import AccessContext
+from .uribus_conformal_cascade import (
+    build_conformal_set,
+    escalate_drift_to_deepseek,
+    split_conformal_quantile,
+)
 from .uribus_continuous_audit import (
     CONTINUOUS_AUDIT_SCHEMA,
     audit_traffic_fluctuations,
@@ -151,6 +156,32 @@ def _d1_fallback(drift_signals: list[dict[str, Any]], validation_mode: str, anom
     return "upcast_with_preserved_ext"
 
 
+def _conformal_advice(
+    res: Mapping[str, Any],
+    *,
+    scope_uri: str,
+    drift_signals: Sequence[Mapping[str, Any]],
+    calibration_scores: Sequence[float] | None,
+    alpha: float,
+    escalate_to_llm: bool,
+) -> dict[str, Any]:
+    """Attach a calibrated conformal set (and optional LLM escalation) to a D1 reply."""
+    probabilities = (res.get("probabilities") or {}).get("drift_action")
+    if not isinstance(probabilities, Mapping) or not probabilities:
+        return {}
+    q_hat = split_conformal_quantile(calibration_scores, alpha)
+    conformal = build_conformal_set(probabilities, q_hat)
+    extra: dict[str, Any] = {"conformal": conformal}
+    if escalate_to_llm and conformal.get("escalate"):
+        candidates = list(conformal.get("prediction_set") or ()) or list(_DRIFT_ACTION_OPTIONS.keys())
+        extra["llm_escalation"] = escalate_drift_to_deepseek(
+            scope_uri=scope_uri,
+            drift_signals=drift_signals,
+            candidate_options=candidates,
+        )
+    return extra
+
+
 def advise_drift_with_d1(
     facade: Any,
     ctx: AccessContext,
@@ -159,6 +190,9 @@ def advise_drift_with_d1(
     drift_signals: list[dict[str, Any]],
     context_summary: Mapping[str, Any],
     effective_profile: Mapping[str, Any],
+    escalate_to_llm: bool = False,
+    calibration_scores: Sequence[float] | None = None,
+    alpha: float = 0.10,
 ) -> dict[str, Any]:
     """Ask local Liquid AI D1 (d1:3b) for fast drift handling guidance; fail open on unavailability."""
     from .decision import UrtDecisionAdvisor
@@ -235,7 +269,7 @@ def advise_drift_with_d1(
         }
 
     if res.get("status") in {"proposed", "no_match", "clarify", "plan_required"} and res.get("selected_option"):
-        return {
+        advice = {
             "status": "d1_advised",
             "model": res.get("model", model),
             "selected_option": res["selected_option"],
@@ -246,7 +280,18 @@ def advise_drift_with_d1(
             "advisory_only": True,
             "grants_authority": False,
         }
-    return {
+        advice.update(
+            _conformal_advice(
+                res,
+                scope_uri=scope_uri,
+                drift_signals=drift_signals,
+                calibration_scores=calibration_scores,
+                alpha=alpha,
+                escalate_to_llm=escalate_to_llm,
+            )
+        )
+        return advice
+    fallback = {
         "status": "fallback",
         "model": res.get("model", model),
         "selected_option": fallback_opt,
@@ -255,6 +300,17 @@ def advise_drift_with_d1(
         "advisory_only": True,
         "grants_authority": False,
     }
+    fallback.update(
+        _conformal_advice(
+            res,
+            scope_uri=scope_uri,
+            drift_signals=drift_signals,
+            calibration_scores=calibration_scores,
+            alpha=alpha,
+            escalate_to_llm=escalate_to_llm,
+        )
+    )
+    return fallback
 
 
 def _ticket_urn(canonical: Mapping[str, Any]) -> str:

@@ -265,3 +265,48 @@ class OpsIngestAndChainAnchorTest(unittest.TestCase):
                 self.assertEqual(health["metrics"]["koru_events"], 1)
                 self.assertEqual(health["metrics"]["fixplesk_events"], 1)
                 self.assertTrue(health["ok"])
+
+    def test_fixplesk_ingest_normalizes_pentest_log_event_statuses_and_timestamps(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pentest_file = root / "events.jsonl"
+            pentest_file.write_text(
+                "\n".join([
+                    json.dumps({
+                        "schema": "wellmanifest.pentest/log-event/v1",
+                        "seq": 1,
+                        "timestamp": "2026-12-13T20:19:06Z",
+                        "event_type": "audit.start",
+                        "target_id": "ecosystem",
+                        "control": "PT-009",
+                        "status": "INFO",
+                    }),
+                    json.dumps({
+                        "schema": "wellmanifest.pentest/log-event/v1",
+                        "seq": 2,
+                        "timestamp": "2026-12-13T20:19:11Z",
+                        "event_type": "target.finding",
+                        "target_id": "cybermysz-pl",
+                        "control": "PT-001",
+                        "status": "WARN",
+                    }),
+                    json.dumps({
+                        "schema": "wellmanifest.pentest/log-event/v1",
+                        "seq": 3,
+                        "timestamp": "2026-12-13T20:19:12Z",
+                        "event_type": "target.finding",
+                        "target_id": "cybermysz-pl",
+                        "control": "PT-002",
+                        "status": "FAIL",
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            recs = ops_ingest.adapt_fixplesk_uribus_jsonl(pentest_file, location_ip6="fd7a:115c:a1e0::b401:e4db")
+            self.assertEqual([(r.status, r.uri.raw, r.metadata.get("raw_status")) for r in recs], [
+                ("succeeded", "proc://fixplesk/pentest/audit.start", "INFO"),
+                ("degraded", "proc://fixplesk/pentest/target.finding", "WARN"),
+                ("failed", "proc://fixplesk/pentest/target.finding", "FAIL"),
+            ])
+            self.assertEqual(recs[0].urt.at_us, 1_797_193_146_000_000)
+            self.assertIn("PT-009", recs[0].summary)

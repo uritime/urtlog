@@ -170,6 +170,9 @@ def test_decision_cascade_singleton_escalation_and_sample_recording(
         assert ambiguous["conformal"]["cascade_route"] == "escalate_deepseek_1017"
         assert ambiguous["llm_escalation"]["status"] == "escalated"
         assert ambiguous["llm_escalation"]["selected_option"] == "propose_scope_alias_update"
+        assert ambiguous["recorded_sample"] is not None
+        assert ambiguous["recorded_sample"]["source"] == "deepseek_teacher"
+        assert ambiguous["recorded_sample"]["nonconformity"] == pytest.approx(0.33)
         assert len(deepseek_calls) == 1
         assert deepseek_calls[0]["max_tokens"] >= 512
 
@@ -242,6 +245,69 @@ def test_closed_loop_conformal_recalibration_sqlite_org_inheritance_and_replay_r
 
         eff_ws = resolve_effective_scope_standards(store.conn, ws_scope)
         assert eff_ws["conformal_policy"]["cold_start_q_hat"] == recal_ws["calibrated_q_hat"]
+
+
+def test_teacher_escalation_distillation_exits_cold_start_and_respects_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade = _facade(tmp_path, store, reg)
+        ctx = access_context()
+        ws_scope = "scope://github/acme/new-repo/ws-distill"
+
+        def _fake_deepseek(origin: str, path: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"selected_option": "upcast_with_preserved_ext", "rationale": "Lossless upcast."}
+                            )
+                        }
+                    }
+                ]
+            }
+
+        monkeypatch.setattr("urtlog.decision._post_loopback_json", _fake_deepseek)
+
+        opted_out = facade.uribus_call(
+            ctx,
+            {
+                "uri": DECISION_CASCADE,
+                "arguments": {
+                    "scope_uri": ws_scope,
+                    "auto_record_teacher_sample": False,
+                    "probabilities": {"upcast_with_preserved_ext": 0.84, "CLARIFY": 0.72},
+                },
+            },
+        )["result"]
+        assert opted_out["llm_escalation"]["status"] == "escalated"
+        assert opted_out["recorded_sample"] is None
+
+        # 30 teacher-resolved escalations automatically exit cold start without manual samples
+        for idx in range(30):
+            p_win = 0.82 + (idx % 5) * 0.02
+            res = facade.uribus_call(
+                ctx,
+                {
+                    "uri": DECISION_CASCADE,
+                    "arguments": {
+                        "scope_uri": ws_scope,
+                        "probabilities": {"upcast_with_preserved_ext": p_win, "CLARIFY": 0.72},
+                    },
+                },
+            )["result"]
+            assert res["recorded_sample"]["source"] == "deepseek_teacher"
+            assert res["recorded_sample"]["resolved_option"] == "upcast_with_preserved_ext"
+
+        recal = facade.uribus_call(
+            ctx,
+            {"uri": CONFORMAL_RECALIBRATE, "arguments": {"scope_uri": ws_scope, "apply": True}},
+        )["result"]
+        assert recal["status"] == "recalibrated_applied"
+        assert recal["calibration"]["cold_start"] is False
+        assert recal["calibration"]["sample_count"] == 30
+        assert recal["grants_authority"] is False
 
 
 def test_per_uri_failure_cluster_concentration_and_triz_bridge(tmp_path: Path) -> None:

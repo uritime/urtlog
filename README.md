@@ -87,6 +87,9 @@ Pełna analiza badawcza, porównanie baz (JSONL + SQLite WAL/FTS5 vs DuckDB/Parq
   - Operacje (stały `URI` funkcji/usługi): `op_path = op/<scheme>/<service>/<process>/<action>`
   - Zasoby: `res_path = res/<namespace>/<family>/...`
   - Ścieżka logiki: `call_path = /<plan_id>/<run_id>/<stage>`
+- **Wyszukiwanie pełnotekstowe (`--text`) a filtrowanie prefiksowe `O(log N)`:**
+  - `--op-prefix` / `--res-prefix` / `--time-prefix` / `--call-prefix` wykonują zakresowe zapytanie B-tree (`O(log N)` po strukturze ścieżki), dlatego preferuj je do filtrowania rodzin operacji (np. `--op-prefix op/proc/uribus/`).
+  - `--text` przeszukuje indeks FTS5 (`events_fts` po `uri_raw`, `summary`, `repository`, `source`, `urns`): poprawne wyrażenia logiczne FTS5 (np. `discovery NOT reopened`) są zachowywane, identyfikatory z myślnikiem (np. `uritime-urtlog`) są automatycznie cytowane, a ciągi w kształcie URI (np. `--text proc://uribus/fleet`) lub inne nieparsowalne jako FTS spadają bezpiecznie do cytowanej frazy dosłownej (`fts_query_expression`).
 - **6 faz cyklu życia pod stałym `URI` (`stage`):** `commissioned` (`PLAN`) → `input_bound` → `started` → `in_flight` (z własnym `log_type` i `log_urn` oraz osobnym ACL!) → `output_committed` → `completed`.
 - **Pełny *Chain of Custody* i monitoring dostępu (`access_audit`):** `Custody(commissioned_by, delegation_chain, executed_by, recipients)` + nierekurencyjny zapis każdego `ALLOW`/`DENY` (priorytet `DENY > ALLOW` dla grup) w osobnej tabeli `access_audit` + `audit.jsonl`, metody `logic_tree()`, `custody_chain(urn)` i `access_insights()`.
 - **Adaptery ekosystemu Heyasa (read-only):** `adapt_heyasa_urievents_sqlite`, `adapt_willman_events_sqlite`, `adapt_reflex_analysis`, `adapt_diagit_findings`, `adapt_monag_snapshot`.
@@ -96,6 +99,8 @@ Pełna analiza badawcza, porównanie baz (JSONL + SQLite WAL/FTS5 vs DuckDB/Parq
 ```bash
 PYTHONPATH=src pytest -v
 PYTHONPATH=src python3 -m urtlog.cli --state /tmp/urtlog-demo ingest --source heyasa --file ~/.local/share/heyasa/urievents.sqlite3 --limit 500
+PYTHONPATH=src python3 -m urtlog.cli --state /tmp/urtlog-demo query --op-prefix op/proc/uribus/
+PYTHONPATH=src python3 -m urtlog.cli --state /tmp/urtlog-demo query --text proc://uribus/fleet
 PYTHONPATH=src python3 -m urtlog.cli --state /tmp/urtlog-demo logic-tree --op-prefix op/heyasa/ --ascii
 PYTHONPATH=src python3 -m urtlog.cli --state /tmp/urtlog-demo brief
 ```

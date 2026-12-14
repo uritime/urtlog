@@ -170,12 +170,27 @@ def _submit_scope_proposals(
     return submitted
 
 
+def _format_triz_guidance_item(code: str, res: Mapping[str, Any]) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "code": code,
+        "source": res.get("source"),
+        "recommended_paradigm": res.get("recommended_paradigm"),
+        "principles": list(res.get("principles") or ()),
+    }
+    for key in ("conformal", "d1_advice", "llm_escalation", "calibration_sample"):
+        if res.get(key) is not None:
+            item[key] = res[key]
+    return item
+
+
 def _collect_triz_guidance(
     invoke: Callable[[str, dict[str, Any]], dict[str, Any]],
     *,
     scope_uri: str,
     anomalies: Sequence[Mapping[str, Any]],
     max_codes: int = 4,
+    triz_consult_d1: bool = False,
+    triz_escalate_llm: bool = False,
 ) -> list[dict[str, Any]]:
     seen_codes: list[str] = []
     for item in anomalies:
@@ -190,17 +205,15 @@ def _collect_triz_guidance(
             res = _unwrap_result(
                 invoke(
                     "proc://uribus/triz/bridge",
-                    {"code": code, "scope_uri": scope_uri, "consult_d1": False, "escalate_to_llm": False},
+                    {
+                        "code": code,
+                        "scope_uri": scope_uri,
+                        "consult_d1": bool(triz_consult_d1),
+                        "escalate_to_llm": bool(triz_escalate_llm),
+                    },
                 )
             )
-            guidance.append(
-                {
-                    "code": code,
-                    "source": res.get("source"),
-                    "recommended_paradigm": res.get("recommended_paradigm"),
-                    "principles": list(res.get("principles") or ()),
-                }
-            )
+            guidance.append(_format_triz_guidance_item(code, res))
         except Exception as exc:  # noqa: BLE001 - fail-open advisory TRIZ enrichment
             guidance.append({"code": code, "status": "fallback", "error": type(exc).__name__})
     return guidance
@@ -218,6 +231,8 @@ def _audit_single_scope(
     recalibrate: bool,
     apply_workspace_recalibration: bool,
     bridge_triz: bool = False,
+    triz_consult_d1: bool = False,
+    triz_escalate_llm: bool = False,
 ) -> dict[str, Any]:
     audit_res = _unwrap_result(
         invoke(
@@ -243,7 +258,13 @@ def _audit_single_scope(
         )
     triz_guidance: list[dict[str, Any]] = []
     if bridge_triz and anomalies:
-        triz_guidance = _collect_triz_guidance(invoke, scope_uri=scope_uri, anomalies=anomalies)
+        triz_guidance = _collect_triz_guidance(
+            invoke,
+            scope_uri=scope_uri,
+            anomalies=anomalies,
+            triz_consult_d1=triz_consult_d1,
+            triz_escalate_llm=triz_escalate_llm,
+        )
     recal_res: dict[str, Any] | None = None
     if recalibrate:
         recal_res = _unwrap_result(
@@ -286,6 +307,8 @@ def run_audit_tick(
     recalibrate: bool = True,
     apply_workspace_recalibration: bool = False,
     bridge_triz: bool = False,
+    triz_consult_d1: bool = False,
+    triz_escalate_llm: bool = False,
     api_url: str = "http://127.0.0.1:18799",
     actor: str = "urtlog:audit-loop",
     timeout_seconds: float = 15.0,
@@ -321,6 +344,8 @@ def run_audit_tick(
                 recalibrate=recalibrate,
                 apply_workspace_recalibration=apply_workspace_recalibration,
                 bridge_triz=bridge_triz,
+                triz_consult_d1=triz_consult_d1,
+                triz_escalate_llm=triz_escalate_llm,
             )
             proposals_total += int(report["proposals_submitted"])
             anomalies_total += int(report["anomalies_count"])
@@ -362,6 +387,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-recalibrate", action="store_true")
     parser.add_argument("--apply-workspace-recalibration", action="store_true")
     parser.add_argument("--bridge-triz", action="store_true")
+    parser.add_argument("--triz-consult-d1", action="store_true")
+    parser.add_argument("--triz-escalate-llm", action="store_true")
     parser.add_argument("--log-file", type=Path, default=None)
     parser.add_argument("--actor", default="urtlog:audit-loop")
     parser.add_argument("--timeout", type=float, default=15.0)
@@ -382,6 +409,8 @@ def main(argv: list[str] | None = None) -> int:
         recalibrate=not bool(args.no_recalibrate),
         apply_workspace_recalibration=bool(args.apply_workspace_recalibration),
         bridge_triz=bool(args.bridge_triz),
+        triz_consult_d1=bool(args.triz_consult_d1),
+        triz_escalate_llm=bool(args.triz_escalate_llm),
         api_url=args.api_url,
         actor=args.actor,
         timeout_seconds=args.timeout,

@@ -7,11 +7,14 @@ import json
 import re
 import sqlite3
 import time
+from collections.abc import Sequence
 from typing import Any, Mapping
 
+from .uribus_conformal_cascade import split_conformal_quantile
 from .uribus_vocabulary import _classify as _vocab_classify
 
 SCOPE_STANDARDS_SCHEMA = "uritime.uribus.scope-standards/v1"
+SCOPE_STANDARDS_PROPOSAL_SCHEMA = "uritime.uribus.scope-standard-proposal/v1"
 TICKET_ENVELOPE_SCHEMA = "uritime.uribus.ticket-envelope/v1"
 TICKET_BRIEF_SCHEMA = "uritime.uribus.ticket-brief/v1"
 
@@ -45,6 +48,25 @@ _DEFAULT_D1_ADVISOR: dict[str, Any] = {
     "min_confidence": 0.55,
     "timeout_seconds": 8.0,
 }
+_DEFAULT_CONFORMAL_POLICY: dict[str, Any] = {
+    "default_alpha": 0.10,
+    "contract_alpha": 0.05,
+    "min_calibration_samples": 30,
+    "cold_start_q_hat": 0.35,
+    "inherit_org_calibration": True,
+}
+_AUTO_APPLY_TIERS = frozenset({"workspace", "user"})
+_AUTO_APPLY_MIN_OCCURRENCES = 5
+_PATCH_KEYS = (
+    "validation_mode",
+    "field_aliases",
+    "state_aliases",
+    "preprocessing_steps",
+    "anomaly_thresholds",
+    "d1_drift_advisor",
+    "conformal_policy",
+    "custom_rules",
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS scope_standards_profiles (
@@ -57,6 +79,23 @@ CREATE TABLE IF NOT EXISTS scope_standards_profiles (
 
 CREATE INDEX IF NOT EXISTS idx_scope_standards_updated
     ON scope_standards_profiles(updated_at_us);
+
+CREATE TABLE IF NOT EXISTS scope_standard_proposals (
+    proposal_id TEXT PRIMARY KEY,
+    scope_uri TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    status TEXT NOT NULL,
+    occurrences INTEGER NOT NULL DEFAULT 1,
+    d1_singleton INTEGER NOT NULL DEFAULT 0,
+    patch_json TEXT NOT NULL,
+    rationale TEXT NOT NULL DEFAULT '',
+    applied_sha256 TEXT NOT NULL DEFAULT '',
+    created_at_us INTEGER NOT NULL,
+    updated_at_us INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_scope_standard_proposals_scope_status
+    ON scope_standard_proposals(scope_uri, status, updated_at_us);
 """
 
 
@@ -92,6 +131,13 @@ def scope_ancestry(scope_uri: str) -> list[str]:
     return layers
 
 
+def scope_tier(scope_uri: str) -> str:
+    """Return the governance tier of a scope URI."""
+    depth = len(scope_ancestry(scope_uri))
+    tiers = ("default", "domain", "org", "project", "workspace", "user")
+    return tiers[min(depth - 1, len(tiers) - 1)]
+
+
 def default_scope_standards(scope_uri: str = "default") -> dict[str, Any]:
     """Return baseline configurable standards profile with immutable safety floor."""
     layers = scope_ancestry(scope_uri)
@@ -104,6 +150,7 @@ def default_scope_standards(scope_uri: str = "default") -> dict[str, Any]:
         "preprocessing_steps": list(_DEFAULT_PREPROCESS_STEPS),
         "anomaly_thresholds": dict(_DEFAULT_THRESHOLDS),
         "d1_drift_advisor": dict(_DEFAULT_D1_ADVISOR),
+        "conformal_policy": dict(_DEFAULT_CONFORMAL_POLICY),
         "custom_rules": [],
         "applied_layers": ["default"],
         "safety_floor": _immutable_safety_floor(),
@@ -209,6 +256,39 @@ def validate_scope_standards_profile(raw: Mapping[str, Any]) -> dict[str, Any]:
                 raise ValueError("d1_drift_advisor.timeout_seconds must be in [0.5, 30.0]")
             d1_out["timeout_seconds"] = tout
         out["d1_drift_advisor"] = d1_out
+    if "conformal_policy" in raw and raw["conformal_policy"] is not None:
+        cp = raw["conformal_policy"]
+        if not isinstance(cp, Mapping):
+            raise ValueError("conformal_policy must be a mapping")
+        cp_out: dict[str, Any] = {}
+        for alpha_key in ("default_alpha", "contract_alpha"):
+            if alpha_key in cp:
+                if isinstance(cp[alpha_key], bool):
+                    raise ValueError(f"conformal_policy.{alpha_key} must be a float")
+                alpha_val = float(cp[alpha_key])
+                if not 0.0 < alpha_val <= 0.5:
+                    raise ValueError(f"conformal_policy.{alpha_key} must be in (0.0, 0.5]")
+                cp_out[alpha_key] = alpha_val
+        if "min_calibration_samples" in cp:
+            mcs = cp["min_calibration_samples"]
+            if isinstance(mcs, bool) or not isinstance(mcs, int) or mcs < 1:
+                raise ValueError("conformal_policy.min_calibration_samples must be an int >= 1")
+            cp_out["min_calibration_samples"] = mcs
+        if "cold_start_q_hat" in cp:
+            if isinstance(cp["cold_start_q_hat"], bool):
+                raise ValueError("conformal_policy.cold_start_q_hat must be a float")
+            q_val = float(cp["cold_start_q_hat"])
+            if not 0.0 <= q_val <= 1.0:
+                raise ValueError("conformal_policy.cold_start_q_hat must be in [0.0, 1.0]")
+            cp_out["cold_start_q_hat"] = q_val
+        if "inherit_org_calibration" in cp:
+            if not isinstance(cp["inherit_org_calibration"], bool):
+                raise ValueError("conformal_policy.inherit_org_calibration must be boolean")
+            cp_out["inherit_org_calibration"] = cp["inherit_org_calibration"]
+        for extra_k in cp:
+            if extra_k not in _DEFAULT_CONFORMAL_POLICY:
+                raise ValueError(f"unsupported conformal_policy key {extra_k!r}")
+        out["conformal_policy"] = cp_out
     if "custom_rules" in raw and raw["custom_rules"] is not None:
         rules = raw["custom_rules"]
         if not isinstance(rules, (list, tuple)) or len(rules) > 64:
@@ -265,7 +345,7 @@ def resolve_effective_scope_standards(conn: sqlite3.Connection, scope_uri: str) 
             continue
         if layer not in applied:
             applied.append(layer)
-        for dict_key in ("field_aliases", "state_aliases", "anomaly_thresholds", "d1_drift_advisor"):
+        for dict_key in ("field_aliases", "state_aliases", "anomaly_thresholds", "d1_drift_advisor", "conformal_policy"):
             if isinstance(patch.get(dict_key), Mapping):
                 effective[dict_key].update(patch[dict_key])
         for scalar_key in ("validation_mode", "preprocessing_steps"):
@@ -278,6 +358,213 @@ def resolve_effective_scope_standards(conn: sqlite3.Connection, scope_uri: str) 
     effective["safety_floor"] = _immutable_safety_floor()
     effective["content_sha256"] = _canonical_sha256(effective)
     return effective
+
+
+def resolve_conformal_calibration(
+    conn: sqlite3.Connection,
+    scope_uri: str,
+    *,
+    calibration_scores_by_scope: Mapping[str, Sequence[float]] | None = None,
+    high_stakes: bool = False,
+) -> dict[str, Any]:
+    """Resolve conformal quantile for a scope with org-level cold-start inheritance."""
+    layers = scope_ancestry(scope_uri)
+    effective = resolve_effective_scope_standards(conn, scope_uri)
+    policy = dict(effective.get("conformal_policy") or _DEFAULT_CONFORMAL_POLICY)
+    alpha = float(policy["contract_alpha"] if high_stakes else policy["default_alpha"])
+    min_samples = int(policy["min_calibration_samples"])
+    cold_start_q_hat = float(policy["cold_start_q_hat"])
+    inherit_org = bool(policy["inherit_org_calibration"])
+
+    scores_map = calibration_scores_by_scope or {}
+    target_scope = layers[-1]
+    candidate_layers = [target_scope]
+    if inherit_org and len(layers) > 3:
+        # Walk project -> org ancestors (indices 3, 2) without leaking across orgs or default
+        candidate_layers.extend(reversed(layers[2:-1]))
+
+    local_scores = list(scores_map.get(target_scope) or ())
+    for candidate in candidate_layers:
+        cand_scores = [float(s) for s in (scores_map.get(candidate) or ())]
+        if len(cand_scores) >= min_samples:
+            q_hat = split_conformal_quantile(cand_scores, alpha=alpha)
+            return {
+                "scope_uri": target_scope,
+                "source_scope_uri": candidate,
+                "inherited_from_org": candidate != target_scope and scope_tier(candidate) == "org",
+                "cold_start": False,
+                "alpha": alpha,
+                "sample_count": len(cand_scores),
+                "q_hat": q_hat,
+            }
+
+    return {
+        "scope_uri": target_scope,
+        "source_scope_uri": None,
+        "inherited_from_org": False,
+        "cold_start": True,
+        "alpha": alpha,
+        "sample_count": len(local_scores),
+        "q_hat": cold_start_q_hat,
+    }
+
+
+def _merge_scope_patch(existing: Mapping[str, Any] | None, patch: Mapping[str, Any], scope_uri: str) -> dict[str, Any]:
+    merged: dict[str, Any] = copy.deepcopy(dict(existing or {}))
+    merged["schema"] = SCOPE_STANDARDS_SCHEMA
+    merged["scope_uri"] = scope_uri
+    for dict_key in ("field_aliases", "state_aliases", "anomaly_thresholds", "d1_drift_advisor", "conformal_policy"):
+        if isinstance(patch.get(dict_key), Mapping):
+            cur = dict(merged.get(dict_key) or {})
+            cur.update(patch[dict_key])
+            merged[dict_key] = cur
+    for scalar_key in ("validation_mode", "preprocessing_steps"):
+        if patch.get(scalar_key) is not None:
+            merged[scalar_key] = copy.deepcopy(patch[scalar_key])
+    if isinstance(patch.get("custom_rules"), list):
+        rules = list(merged.get("custom_rules") or [])
+        rules.extend(copy.deepcopy(patch["custom_rules"]))
+        merged["custom_rules"] = rules
+    return merged
+
+
+def propose_scope_standard_adaptation(
+    conn: sqlite3.Connection,
+    raw: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Record a scope adaptation proposal; auto-apply only on workspace/user with >=5 hits & D1 singleton."""
+    from .approval_receipts import assert_secret_free
+
+    if not isinstance(raw, Mapping):
+        raise ValueError("scope standard proposal must be a mapping")
+    assert_secret_free(dict(raw), "scope_standard_proposal")
+
+    scope_uri = str(raw.get("scope_uri") or "").strip()
+    tier = scope_tier(scope_uri)
+
+    if any(raw.get(flag) is True for flag in ("bus_grants_authority", "grants_merge_authority", "grants_lease_authority")):
+        raise ValueError("scope standard proposals cannot grant bus, merge, or lease authority")
+    if "safety_floor" in raw and raw["safety_floor"] is not None:
+        validate_scope_standards_profile({"schema": SCOPE_STANDARDS_SCHEMA, "scope_uri": scope_uri, "safety_floor": raw["safety_floor"]})
+
+    raw_patch = raw.get("patch")
+    if raw_patch is not None:
+        if not isinstance(raw_patch, Mapping):
+            raise ValueError("proposal patch must be a mapping")
+        candidate_patch = dict(raw_patch)
+    else:
+        candidate_patch = {k: raw[k] for k in _PATCH_KEYS if k in raw and raw[k] is not None}
+
+    if not candidate_patch:
+        raise ValueError("proposal must contain a non-empty standards patch")
+
+    candidate_profile: dict[str, Any] = {
+        **candidate_patch,
+        "schema": SCOPE_STANDARDS_SCHEMA,
+        "scope_uri": scope_uri,
+    }
+    normalized_profile = validate_scope_standards_profile(candidate_profile)
+    normalized_patch = {
+        k: normalized_profile[k]
+        for k in _PATCH_KEYS
+        if k in normalized_profile and normalized_profile[k] is not None
+    }
+    if not normalized_patch:
+        raise ValueError("proposal patch contains no supported standards keys")
+
+    conformal_set = raw.get("conformal_set")
+    if isinstance(conformal_set, Mapping):
+        d1_singleton = int(conformal_set.get("set_size") or 0) == 1 and not bool(conformal_set.get("escalate", True))
+    else:
+        d1_singleton = bool(raw.get("d1_singleton", False))
+
+    supplied_occ: int | None = None
+    if "occurrences" in raw and raw["occurrences"] is not None:
+        raw_occ = raw["occurrences"]
+        if isinstance(raw_occ, bool) or not isinstance(raw_occ, int) or raw_occ < 1:
+            raise ValueError("occurrences must be a positive integer")
+        supplied_occ = raw_occ
+
+    rationale = str(raw.get("rationale") or "").strip()[:500]
+    proposal_id = f"prop-{_canonical_sha256({'scope_uri': scope_uri, 'patch': normalized_patch})[:24]}"
+    now_us = int(time.time() * 1_000_000)
+
+    existing_row = conn.execute(
+        "SELECT occurrences, created_at_us FROM scope_standard_proposals WHERE proposal_id = ?",
+        (proposal_id,),
+    ).fetchone()
+    prev_occurrences = int(existing_row[0]) if existing_row is not None else 0
+    created_at_us = int(existing_row[1]) if existing_row is not None else now_us
+    occurrences = max(prev_occurrences + 1, supplied_occ) if supplied_occ is not None else (prev_occurrences + 1)
+
+    auto_applied = (
+        tier in _AUTO_APPLY_TIERS
+        and occurrences >= _AUTO_APPLY_MIN_OCCURRENCES
+        and d1_singleton
+    )
+    applied_sha256 = ""
+    if auto_applied:
+        stored_layer_row = conn.execute(
+            "SELECT profile_json FROM scope_standards_profiles WHERE scope_uri = ?",
+            (scope_uri,),
+        ).fetchone()
+        existing_layer = json.loads(stored_layer_row[0]) if stored_layer_row is not None else None
+        merged_layer = _merge_scope_patch(existing_layer, normalized_patch, scope_uri)
+        effective_after = upsert_scope_standards(conn, merged_layer)
+        applied_sha256 = str(effective_after.get("content_sha256") or "")
+        status = "auto_applied"
+    else:
+        status = "pending_ratification"
+
+    patch_json = json.dumps(normalized_patch, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    with conn:
+        conn.execute(
+            """
+            INSERT INTO scope_standard_proposals (
+                proposal_id, scope_uri, tier, status, occurrences, d1_singleton,
+                patch_json, rationale, applied_sha256, created_at_us, updated_at_us
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(proposal_id) DO UPDATE SET
+                status = excluded.status,
+                occurrences = excluded.occurrences,
+                d1_singleton = excluded.d1_singleton,
+                rationale = CASE WHEN excluded.rationale != '' THEN excluded.rationale ELSE scope_standard_proposals.rationale END,
+                applied_sha256 = excluded.applied_sha256,
+                updated_at_us = excluded.updated_at_us
+            """,
+            (
+                proposal_id,
+                scope_uri,
+                tier,
+                status,
+                occurrences,
+                1 if d1_singleton else 0,
+                patch_json,
+                rationale,
+                applied_sha256,
+                created_at_us,
+                now_us,
+            ),
+        )
+
+    return {
+        "schema": SCOPE_STANDARDS_PROPOSAL_SCHEMA,
+        "proposal_id": proposal_id,
+        "scope_uri": scope_uri,
+        "tier": tier,
+        "status": status,
+        "auto_applied": auto_applied,
+        "occurrences": occurrences,
+        "d1_singleton": d1_singleton,
+        "patch": normalized_patch,
+        "applied_sha256": applied_sha256,
+        "rationale": rationale,
+        "advisory_only": True,
+        "grants_authority": False,
+        "grants_merge_authority": False,
+        "grants_lease_authority": False,
+    }
 
 
 def _derive_scope_from_repo(repository: str) -> str:

@@ -20,6 +20,7 @@ from .uribus_continuous_audit import (
 from .uribus_scope_standards import (
     TICKET_BRIEF_SCHEMA,
     _canonical_sha256,
+    propose_scope_standard_adaptation,
     resolve_effective_scope_standards,
     upcast_ticket_envelope,
     upsert_scope_standards,
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
 
 SCOPE_STANDARDS_SET = "proc://uribus/scope/standards/set"
 SCOPE_STANDARDS_GET = "proc://uribus/scope/standards/get"
+SCOPE_STANDARDS_PROPOSE = "proc://uribus/scope/standards/propose"
 SCOPE_SUMMARY = "proc://uribus/scope/summary"
 TICKET_PREPROCESS = "proc://uribus/ticket/preprocess"
 TICKET_BRIEF_GET = "proc://uribus/ticket/brief/get"
@@ -38,6 +40,7 @@ AUDIT_FLUCTUATIONS = "proc://uribus/audit/fluctuations"
 SCOPE_PREPROCESS_URIBUS_HANDLERS: tuple[str, ...] = (
     SCOPE_STANDARDS_SET,
     SCOPE_STANDARDS_GET,
+    SCOPE_STANDARDS_PROPOSE,
     SCOPE_SUMMARY,
     TICKET_PREPROCESS,
     TICKET_BRIEF_GET,
@@ -462,6 +465,7 @@ def register_scope_preprocessing_handlers(facade: Any, ctx_resolver: Callable[[A
     specs: tuple[tuple[str, tuple[str, ...], Any], ...] = (
         (SCOPE_STANDARDS_SET, ops_roles, lambda a, e: upsert_scope_standards(facade.store.conn, dict(a))),
         (SCOPE_STANDARDS_GET, discover_roles, lambda a, e: resolve_effective_scope_standards(facade.store.conn, str(a.get("scope_uri") or "default"))),
+        (SCOPE_STANDARDS_PROPOSE, read_roles, lambda a, e: propose_scope_standard_adaptation(facade.store.conn, dict(a))),
         (SCOPE_SUMMARY, discover_roles, lambda a, e: scope_summary(facade, ctx_resolver(e), dict(a))),
         (TICKET_PREPROCESS, read_roles, lambda a, e: preprocess_ticket_context(facade, ctx_resolver(e), dict(a))),
         (TICKET_BRIEF_GET, discover_roles, lambda a, e: _get_ticket_brief(facade, dict(a))),
@@ -477,6 +481,7 @@ __all__ = [
     "SCHEMA",
     "SCOPE_PREPROCESS_URIBUS_HANDLERS",
     "SCOPE_STANDARDS_GET",
+    "SCOPE_STANDARDS_PROPOSE",
     "SCOPE_STANDARDS_SET",
     "SCOPE_SUMMARY",
     "TICKET_BRIEF_GET",

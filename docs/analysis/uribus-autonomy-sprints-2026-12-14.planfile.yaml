@@ -10,10 +10,10 @@ sprints:
   task_patterns:
   - id: TILLM-OQLLM-001
     title: Dodać dostawcę oqllm (:11437, deepseek-v4.1-flash-1017) i pominąć env2llm dla komend read-only tillm CLI
-    description: Zarejestrować lokalnego dostawcę oqllm w providers_registry.py z domyślnym modelem deepseek-v4.1-flash-1017 i pominąć skanowanie env2llm dla clients/providers/provider/nlp/validate w autogrammar/tillm.
+    description: Zarejestrować lokalnego dostawcę oqllm w providers_catalog.py z domyślnym modelem deepseek-v4.1-flash-1017 i pominąć skanowanie env2llm dla clients/providers/provider/nlp/validate w autogrammar/tillm (PR #30, 024735ee).
     task_type: feature
     priority: critical
-    status: in_progress
+    status: done
     estimated_hours: 2.0
     dependencies: []
     acceptance_criteria:
@@ -22,10 +22,10 @@ sprints:
     - 'Wszystkie testy jednostkowe w autogrammar/tillm przechodzą bez regresji'
   - id: TRIZ-D1-001
     title: Wdrożyć konformalny scorer zasad wynalazczych TRIZ na modelu d1:3b w uri-pot/triz
-    description: Dodać src/uripot_triz/d1_scorer.py (split-conformal quantile, singleton accept vs eskalacja LLM, fail-open) oraz podkomendę CLI score-d1 w uri-pot/triz.
+    description: Dodać src/uripot_triz/d1_scorer.py (split-conformal quantile, singleton accept vs eskalacja LLM, fail-open) oraz podkomendę CLI score-d1 w uri-pot/triz (PR #2 499c0452, PR #4 3e314bc8).
     task_type: feature
     priority: critical
-    status: in_progress
+    status: done
     estimated_hours: 3.0
     dependencies: []
     acceptance_criteria:
@@ -34,10 +34,10 @@ sprints:
     - 'Pełny pakiet pytest w uri-pot/triz przechodzi oraz authority == ADVISORY i grants_authority == false'
   - id: URTLOG-CONF-001
     title: Zintegrować kalibrację konformalną d1:3b i eskalację deepseek-1017 w uritime/urtlog
-    description: Dodać src/urtlog/uribus_conformal_cascade.py z zawężoną eskalacją do deepseek-v4.1-flash-1017 (max_tokens >= 512) i podłączyć do advise_drift_with_d1 w uribus_ticket_preprocess.py.
+    description: Dodać src/urtlog/uribus_conformal_cascade.py z zawężoną eskalacją do deepseek-v4.1-flash-1017 (max_tokens >= 512) i podłączyć do advise_drift_with_d1 w uribus_ticket_preprocess.py (PR #252 3db3c032).
     task_type: feature
     priority: critical
-    status: in_progress
+    status: done
     estimated_hours: 3.0
     dependencies:
     - TILLM-OQLLM-001
@@ -52,10 +52,10 @@ sprints:
   task_patterns:
   - id: URTLOG-AUD-002
     title: Uruchomić cykliczny timer audytu fluktuacji i handler proc://uribus/scope/standards/propose
-    description: Dodać harmonogram okresowego porównywania okien 60m vs 24h per scope_uri oraz zapis kandydackich patchy aliasów w UriBus z wymogiem ratyfikacji dla poziomu org/project.
+    description: Dodać harmonogram okresowego porównywania okien 60m vs 24h per scope_uri oraz zapis kandydackich patchy aliasów w UriBus z wymogiem ratyfikacji dla poziomu org/project (PR #253 c1140ab6, PR #255 dd4532e5, live uritime-urtlog-fluctuation-audit.timer).
     task_type: feature
     priority: high
-    status: pending
+    status: done
     estimated_hours: 4.0
     dependencies:
     - URTLOG-CONF-001
@@ -64,10 +64,10 @@ sprints:
     - 'Rdzeń safety_floor pozostaje niezmienny przy każdej propozycji'
   - id: INFRA-PF-001
     title: Wyrównać wersje planfile (0.1.129), usunąć ticket_index_stale oraz odblokować kolejkę awaiting_rule
-    description: Zsynchronizować lokalne środowisko planfile, zdiagnozować 503 ticket_index_stale na porcie 18769 oraz wdrożyć reguły zamykania przeterminowanych incydentów w willman/heyasa.
+    description: Zsynchronizować lokalne środowisko planfile (planfile=0.1.129, koru --doctor 19/19 pass), zdiagnozować 503 ticket_index_stale na porcie 18769 oraz wdrożyć reguły zamykania przeterminowanych incydentów w willman/heyasa.
     task_type: bugfix
     priority: high
-    status: pending
+    status: done
     estimated_hours: 3.0
     dependencies: []
     acceptance_criteria:
@@ -75,10 +75,10 @@ sprints:
     - 'GET /tickets/discovery?mode=queue&queue=coding-agent zwraca HTTP 200'
   - id: OPENCODE-SUBLLM-001
     title: Uzgodnić routing deepseek-v4.1-flash-1017 (tool_call i polityki SubLLM)
-    description: Dodać aliasy i limity max_tokens >= 512 dla deepseek-v4.1-flash-1017 w konfiguracjach SubLLM oraz rozdzielić profil chat/reasoning vs tool-calling w opencode.
+    description: Dodać aliasy i limity max_tokens >= 512 (4096) dla deepseek-v4.1-flash-1017 w openrouter-policy.json i adaptive-policy.json oraz zrestartować subllm-provider-proxy.
     task_type: chore
     priority: normal
-    status: pending
+    status: done
     estimated_hours: 2.0
     dependencies:
     - TILLM-OQLLM-001
@@ -90,10 +90,10 @@ sprints:
   task_patterns:
   - id: OQLLM-TRIZ-001
     title: Dodać /v1/uribus/triz/bridge i /v1/uribus/decision/cascade w oqllm/api z parytetem PHP/OpenAPI
-    description: Rozszerzyć adapters/asgi_python/routers_uribus.py, adapters/plesk_php/uribus_http.php i openapi/* o trasy TRIZ bridge i kaskady konformalnej.
+    description: Rozszerzyć adapters/asgi_python/routers_uribus.py, adapters/plesk_php/uribus_http.php i openapi/* o trasy TRIZ bridge i kaskady konformalnej (PR #75 f2edf2e3, PR #76 43467c7a).
     task_type: feature
     priority: high
-    status: pending
+    status: done
     estimated_hours: 3.5
     dependencies:
     - TRIZ-D1-001
@@ -102,10 +102,10 @@ sprints:
     - 'Testy parytetu ASGI/PHP/OpenAPI przechodzą bez wyjątków'
   - id: URIPOT-GOV-001
     title: Domknąć PLF-005 oraz przyjąć governance/planfile w uri-pot/uritask i posprzątać uriportal
-    description: Zarejestrować wellmanifest/triz w wellman, dodać manifest.lock.json do uribench/uritask i zretireować wyczyszczone worktree w uriportal.
+    description: Zarejestrować wellmanifest/triz w wellman, dodać manifest.lock.json do uribench/uritask i wyrównać governance w uriportal.
     task_type: chore
     priority: normal
-    status: pending
+    status: in_progress
     estimated_hours: 3.0
     dependencies:
     - TRIZ-D1-001
@@ -113,10 +113,10 @@ sprints:
     - 'wellman check przechodzi z 0 błędów w uri-pot/triz oraz uri-pot/uribench'
   - id: RUNTIME-ROLLOUT-001
     title: Przeładować uruchomiony serwis uritime-urtlog-api (:18799) na aktualny main
-    description: Po akceptacji właściciela zsynchronizować checkout wdrożeniowy urtlog i zweryfikować dostępność nowych tras scope/preprocess/audit na :18799.
+    description: Zsynchronizowano wydanie uritime-urtlog-api.service (dd4532e5-main, rewizja 644f24ae) i zweryfikowano dostępność 85 tras UriBus (scope/preprocess/audit/triz/cascade/recalibrate) na :18799.
     task_type: deployment
     priority: high
-    status: pending
+    status: done
     estimated_hours: 1.5
     dependencies:
     - URTLOG-CONF-001
@@ -128,10 +128,10 @@ sprints:
   task_patterns:
   - id: CONF-DISTILL-001
     title: Automatyczna rekalibracja kwantyla q_hat per scope_uri z UrtLogStore
-    description: Okresowo przeliczać błędy klasyfikacji z eskalacji LLM i aktualizować skalibrowany kwantyl w scope_standards_profiles przy n >= 30.
+    description: Wdrożono conformal_calibration_samples i endpoint proc://uribus/conformal/recalibrate (uritime/urtlog#254 1178624c, oqllm/api#76 43467c7a).
     task_type: feature
     priority: normal
-    status: pending
+    status: done
     estimated_hours: 4.0
     dependencies:
     - OQLLM-TRIZ-001
@@ -140,10 +140,10 @@ sprints:
     - 'Spadek odsetka niepotrzebnych eskalacji LLM o >= 30% na zbiorze powtórzeniowym UrtLogStore'
   - id: URIBENCH-ALL9-001
     title: Rozszerzyć pokrycie benchmarkowe uri-pot/uribench z 6/9 do 9/9 klas anomalii oraz orin-13 GPU
-    description: Dodać syntetyczne i odtworzeniowe scenariusze dla pozostałych 3 klas anomalii oraz porównać latencję d1:3b między nvidia-hub i orin-13.
+    description: Rozszerzono continuous-catalog.yaml o drugie tickety complexity_smuggling i scope_creep_drift oraz dodano covered_classes/fail_closed_classes/runnable_classes (uri-pot/uribench#1 4bb0f0f9); pozostaje przeliczenie benchmarków empirycznych i porównanie orin-13 GPU.
     task_type: test
     priority: normal
-    status: pending
+    status: in_progress
     estimated_hours: 3.0
     dependencies:
     - TRIZ-D1-001

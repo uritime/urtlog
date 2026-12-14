@@ -1,0 +1,26 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-250",
+  "summary": "Add shared UrtRecorder and ASGI HTTP telemetry bridge factory (PLF-35646)",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-250/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/__init__.py",
+    "src/urtlog/http_bridge.py",
+    "tests/test_http_bridge.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

@@ -13,7 +13,16 @@ import threading
 import time
 from typing import Any, Iterable
 
-from . import chain, contracts, event_journal, settlements, sqlite_lifecycle, uribus_idempotency
+from . import (
+    chain,
+    contracts,
+    event_journal,
+    settlements,
+    sqlite_lifecycle,
+    uribus_idempotency,
+    uribus_scope_standards,
+    uribus_ticket_preprocess,
+)
 from .dsl import (
     Custody,
     DataRef,
@@ -259,6 +268,9 @@ _REQUIRED_TABLES = frozenset(
         "uribus_idempotency",
         "contracts_state",
         "contract_usage",
+        "scope_standards_profiles",
+        "ticket_briefs",
+        "schema_quarantine",
     }
 )
 _REQUIRED_EVENT_INDEXES: dict[str, str] = {
@@ -389,7 +401,14 @@ class UrtLogStore:
                     _run_with_lock_retry(_create_missing_indexes)
             else:
                 schema = (
-                    _SCHEMA_SQL + event_journal.SCHEMA + chain.SCHEMA + settlements.SCHEMA + uribus_idempotency.SCHEMA + contracts.SCHEMA
+                    _SCHEMA_SQL
+                    + event_journal.SCHEMA
+                    + chain.SCHEMA
+                    + settlements.SCHEMA
+                    + uribus_idempotency.SCHEMA
+                    + contracts.SCHEMA
+                    + uribus_scope_standards.SCHEMA
+                    + uribus_ticket_preprocess.SCHEMA
                 )
                 _run_with_lock_retry(lambda: self.conn.executescript(schema))
             contracts.backfill_contracts(self.conn)

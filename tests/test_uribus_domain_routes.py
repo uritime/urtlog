@@ -34,6 +34,7 @@ from urtlog.contracts import CONTRACT_URIBUS_HANDLERS
 from urtlog.uribus_autonomy_diagnostics import AUTONOMY_DIAGNOSTICS_HANDLERS
 from urtlog.uribus_autonomy_status import AUTONOMY_STATUS_HANDLERS
 from urtlog.uribus_delivery import DELIVERY_HANDLERS
+from urtlog.uribus_ticket_preprocess import SCOPE_PREPROCESS_URIBUS_HANDLERS
 from urtlog.uribus_vocabulary import VOCABULARY_HANDLERS
 from urtlog.uribus_device_queue import DEVICE_QUEUE_HANDLERS
 from urtlog.uribus_fleet_observability import FLEET_OBSERVABILITY_HANDLERS
@@ -145,6 +146,7 @@ def test_uribus_autonomy_profile_conformance_all_12_families_and_25_handlers(
         assert set(REQUIRED_CORE_ROUTES) <= handlers
         assert set(_PROACTIVE_PILOT_HANDLERS) <= handlers
         assert set(CONTRACT_URIBUS_HANDLERS) <= handlers
+        assert set(SCOPE_PREPROCESS_URIBUS_HANDLERS) <= handlers
         assert not (set(FORBIDDEN_BUS_ROUTES) & handlers)
 
         conf = facade.uribus_call(ctx, {"uri": "proc://uribus/profile/conformance", "arguments": {}})
@@ -165,6 +167,7 @@ def test_uribus_autonomy_profile_conformance_all_12_families_and_25_handlers(
             + len(FLEET_OBSERVABILITY_HANDLERS)
             + len(_PROACTIVE_PILOT_HANDLERS)
             + len(CONTRACT_URIBUS_HANDLERS)
+            + len(SCOPE_PREPROCESS_URIBUS_HANDLERS)
         )
         assert set(REQUIRED_ROUTE_FAMILIES) <= set(report["families_present"])
         assert report["missing_families"] == []

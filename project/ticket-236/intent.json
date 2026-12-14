@@ -1,0 +1,26 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-236",
+  "summary": "Document UriBus TRIZ+D1 schema-resilient autonomy roadmap, sprints, ecosystem audit, and decision questions",
+  "workstream": "integration",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-236/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "docs/README.md",
+    "docs/analysis/uribus-autonomy-sprints-2026-12-14.planfile.yaml",
+    "docs/analysis/uribus-schema-resilient-autonomy-triz-d1-roadmap-2026-12-14.md"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

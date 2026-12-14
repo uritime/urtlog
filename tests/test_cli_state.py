@@ -72,3 +72,31 @@ def test_serve_rest_preserves_explicit_role_without_default_ops(tmp_path, monkey
     assert len(captured) == 1
     assert captured[0].roles == frozenset({"auditor"})
     assert captured[0].groups == frozenset()
+
+
+def test_query_help_documents_fts_and_prefix_semantics(tmp_path, monkeypatch, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["query", "--help"])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "FTS5 boolean expressions" in help_text
+    assert "Hyphenated identifiers" in help_text
+    assert "quoted literal phrase" in help_text
+    assert "--text proc://uribus/fleet" in help_text
+    assert "--op-prefix op/proc/uribus/" in help_text
+    assert "O(log N)" in help_text
+
+    state = tmp_path / "query-help-examples"
+    monkeypatch.setenv("URTLOG_STATE_DIR", str(state))
+    line = (
+        "LOG URT(at=2026-12-13T10:00:00Z) URI(proc://uribus/fleet) "
+        "URN_IN(urn:uritime:fleet:in) URN_OUT(urn:uritime:fleet:out) STATUS(succeeded)"
+    )
+    assert cli.main(["append-dsl", line]) == 0
+    event_id = json.loads(capsys.readouterr().out)["event_id"]
+
+    assert cli.main(["query", "--text", "proc://uribus/fleet"]) == 0
+    assert [row["event_id"] for row in json.loads(capsys.readouterr().out)] == [event_id]
+
+    assert cli.main(["query", "--op-prefix", "op/proc/uribus/"]) == 0
+    assert [row["event_id"] for row in json.loads(capsys.readouterr().out)] == [event_id]

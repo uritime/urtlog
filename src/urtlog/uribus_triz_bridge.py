@@ -290,6 +290,52 @@ def triz_bridge_advise(facade: Any, ctx: AccessContext, args: Mapping[str, Any])
     }
 
 
+def _maybe_record_cascade_sample(
+    conn: Any,
+    *,
+    scope_uri: str,
+    args: Mapping[str, Any],
+    probabilities: Mapping[str, float] | None,
+    advice: Mapping[str, Any],
+    conformal: Mapping[str, Any] | None,
+    llm_escalation: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not probabilities:
+        return None
+    outcome = args.get("record_calibration_outcome")
+    if isinstance(outcome, Mapping):
+        resolved_opt = str(outcome.get("resolved_option") or "").strip()
+        if resolved_opt in probabilities:
+            nonconf = max(0.0, min(1.0, 1.0 - float(probabilities[resolved_opt])))
+            return record_conformal_calibration_sample(
+                conn,
+                scope_uri=scope_uri,
+                nonconformity=nonconf,
+                d1_selected=str(advice.get("selected_option") or ""),
+                resolved_option=resolved_opt,
+                escalated=bool(conformal and conformal.get("escalate")),
+                source="decision_cascade",
+            )
+    if (
+        bool(args.get("auto_record_teacher_sample", True))
+        and isinstance(llm_escalation, Mapping)
+        and llm_escalation.get("status") == "escalated"
+    ):
+        teacher_opt = str(llm_escalation.get("selected_option") or "").strip()
+        if teacher_opt in probabilities:
+            nonconf = max(0.0, min(1.0, 1.0 - float(probabilities[teacher_opt])))
+            return record_conformal_calibration_sample(
+                conn,
+                scope_uri=scope_uri,
+                nonconformity=nonconf,
+                d1_selected=str(advice.get("selected_option") or ""),
+                resolved_option=teacher_opt,
+                escalated=True,
+                source="deepseek_teacher",
+            )
+    return None
+
+
 def decision_cascade_advise(facade: Any, ctx: AccessContext, args: Mapping[str, Any]) -> dict[str, Any]:
     """Run calibrated D1 singleton-accept vs DeepSeek-1017 escalation cascade and optional sample recording."""
     from .approval_receipts import assert_secret_free
@@ -365,21 +411,15 @@ def decision_cascade_advise(facade: Any, ctx: AccessContext, args: Mapping[str, 
         conformal = advice.get("conformal") if isinstance(advice.get("conformal"), dict) else None
         llm_escalation = advice.get("llm_escalation") if isinstance(advice.get("llm_escalation"), dict) else None
 
-    recorded_sample: dict[str, Any] | None = None
-    outcome = args.get("record_calibration_outcome")
-    if isinstance(outcome, Mapping) and probabilities is not None:
-        resolved_opt = str(outcome.get("resolved_option") or "").strip()
-        if resolved_opt in probabilities:
-            nonconf = max(0.0, min(1.0, 1.0 - float(probabilities[resolved_opt])))
-            recorded_sample = record_conformal_calibration_sample(
-                facade.store.conn,
-                scope_uri=scope_uri,
-                nonconformity=nonconf,
-                d1_selected=str(advice.get("selected_option") or ""),
-                resolved_option=resolved_opt,
-                escalated=bool(conformal and conformal.get("escalate")),
-                source="decision_cascade",
-            )
+    recorded_sample = _maybe_record_cascade_sample(
+        facade.store.conn,
+        scope_uri=scope_uri,
+        args=args,
+        probabilities=probabilities,
+        advice=advice,
+        conformal=conformal,
+        llm_escalation=llm_escalation,
+    )
 
     return {
         "schema": DECISION_CASCADE_SCHEMA,

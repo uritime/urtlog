@@ -90,7 +90,7 @@ sprints:
   task_patterns:
   - id: OQLLM-TRIZ-001
     title: Dodać /v1/uribus/triz/bridge i /v1/uribus/decision/cascade w oqllm/api z parytetem PHP/OpenAPI
-    description: Rozszerzyć adapters/asgi_python/routers_uribus.py, adapters/plesk_php/uribus_http.php i openapi/* o trasy TRIZ bridge i kaskady konformalnej (PR #75 f2edf2e3, PR #76 43467c7a).
+    description: Rozszerzyć adapters/asgi_python/routers_uribus.py, adapters/plesk_php/uribus_http.php i openapi/* o trasy TRIZ bridge i kaskady konformalnej oraz wdrożyć parytet /v1/uribus/catalog w deploy_plesk_all.py (PR #75 f2edf2e3, PR #76 43467c7a, PR #78 9c658c1c).
     task_type: feature
     priority: high
     status: done
@@ -102,7 +102,7 @@ sprints:
     - 'Testy parytetu ASGI/PHP/OpenAPI przechodzą bez wyjątków'
   - id: URIPOT-GOV-001
     title: Domknąć PLF-005 oraz przyjąć governance/planfile w uri-pot/uritask i posprzątać uriportal
-    description: Wyrównano governance do 0 błędów w uri-pot/triz (3e314bc), uri-pot/uriportal#58 (8924ab79), uri-pot/uritask#14 (ad2c8a50) oraz uri-pot/uribench#2 (82519f9a); rejestracja wellmanifest/triz w wellman odroczona (uncommitted ticket-180 na registry.py w wellman).
+    description: Wyrównano governance do 0 błędów w uri-pot/triz (3e314bc), uri-pot/uriportal#58 (8924ab79), uri-pot/uritask#14 (ad2c8a50) oraz uri-pot/uribench#2 (d0f3cf49); rejestracja wellmanifest/triz w wellman odroczona (uncommitted ticket-180 na registry.py w wellman).
     task_type: chore
     priority: normal
     status: in_progress
@@ -113,7 +113,7 @@ sprints:
     - 'wellman check przechodzi z 0 błędów w uri-pot/{triz,uriportal,uritask,uribench}'
   - id: RUNTIME-ROLLOUT-001
     title: Przeładować uruchomiony serwis uritime-urtlog-api (:18799) na aktualny main
-    description: Zsynchronizowano wydanie uritime-urtlog-api.service (dd4532e5-main, rewizja 644f24ae) i zweryfikowano dostępność 85 tras UriBus (scope/preprocess/audit/triz/cascade/recalibrate) na :18799.
+    description: Zsynchronizowano wydanie uritime-urtlog-api.service (1bb3a6f9-main po PR #259/#260/#261), uruchomiono cykliczny audyt --bridge-triz oraz zweryfikowano dostępność tras UriBus (scope/preprocess/audit/triz/cascade/recalibrate) na :18799.
     task_type: deployment
     priority: high
     status: done
@@ -128,7 +128,7 @@ sprints:
   task_patterns:
   - id: CONF-DISTILL-001
     title: Automatyczna rekalibracja kwantyla q_hat per scope_uri z UrtLogStore
-    description: Wdrożono conformal_calibration_samples i endpoint proc://uribus/conformal/recalibrate (uritime/urtlog#254 1178624c, oqllm/api#76 43467c7a).
+    description: Wdrożono conformal_calibration_samples, proc://uribus/conformal/recalibrate oraz automatyczny zapis etykiet deepseek_teacher z kaskady (uritime/urtlog#254 1178624c, oqllm/api#76 43467c7a, uritime/urtlog#260 a54363e9).
     task_type: feature
     priority: normal
     status: done
@@ -149,3 +149,15 @@ sprints:
     - TRIZ-D1-001
     acceptance_criteria:
     - 'GET http://127.0.0.1:18795/healthz raportuje 8/9 klas empirycznych (9/9 z policy_fail_closed)'
+  - id: URIBUS-STORM-001
+    title: Wykrywać klastry błędów per-URI oraz wyeliminować burzę powtórnych rejestracji TellMesh
+    description: Dodano PERSISTENT_URI_FAILURE_CLUSTER, ELEVATED_URI_CONCENTRATION i --bridge-triz (uritime/urtlog#259 4a9b8b89), idempotentne register_receipt() w URTLog (uritime/urtlog#261 1bb3a6f9) oraz deduplikację TTL 3600s w HeyAsa (heyasa/heyasa#1474 e97f5c8e, #1475 c7ffdf8c, #1476 0f383360) z wdrożeniem na :18799 i usługi heyasa.
+    task_type: bugfix
+    priority: high
+    status: done
+    estimated_hours: 3.0
+    dependencies:
+    - URTLOG-AUD-002
+    - RUNTIME-ROLLOUT-001
+    acceptance_criteria:
+    - 'Powtórne rejestracje identycznych zgód TellMesh nie generują duplikatów zdarzeń proc://urtlog/approval/register ani burstów > 1x/h'

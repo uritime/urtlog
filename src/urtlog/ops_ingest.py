@@ -53,6 +53,20 @@ _FIXPLESK_SENSOR_STATUS_MAP = {
     "healthy": "ok",
     "info": "ok",
 }
+_FIXPLESK_LOG_STATUS_MAP = {
+    "info": "succeeded",
+    "pass": "succeeded",
+    "passed": "succeeded",
+    "ok": "succeeded",
+    "healthy": "succeeded",
+    "warn": "degraded",
+    "warning": "degraded",
+    "fail": "failed",
+    "failed": "failed",
+    "error": "failed",
+    "skip": "canceled",
+    "skipped": "canceled",
+}
 _SUPERVISOR_STATUS_MAP = {
     "promoted": "deployed",
     "ok": "succeeded",
@@ -245,17 +259,47 @@ def adapt_fixplesk_uribus_jsonl(
                     stage=rec.stage, log_type=rec.log_type, log_urn=rec.log_urn, custody=rec.custody,
                 )
             else:
-                at_raw = str(item.get("at") or "").strip()
+                at_raw = str(item.get("at") or item.get("timestamp") or "").strip()
                 at_us = parse_utc_us(at_raw) if at_raw else int(datetime.now(UTC).timestamp() * 1_000_000)
-                uri_raw = str(item.get("uri") or "proc://fixplesk/security/probe")
-                status = str(item.get("status") or "succeeded")
-                digest = hashlib.sha256(f"{uri_raw}|{status}|{at_raw}|{idx}".encode()).hexdigest()[:16]
+                event_type = str(item.get("event_type") or "").strip()
+                uri_raw = str(item.get("uri") or "").strip()
+                if not uri_raw:
+                    if event_type:
+                        event_slug = re.sub(r"[^a-z0-9._-]+", "-", event_type.lower()).strip("-") or "probe"
+                        uri_raw = f"proc://fixplesk/pentest/{event_slug}"
+                    else:
+                        uri_raw = "proc://fixplesk/security/probe"
+                raw_status = str(item.get("status") or "succeeded").strip() or "succeeded"
+                lower_status = raw_status.lower()
+                mapped_status = _FIXPLESK_LOG_STATUS_MAP.get(lower_status, lower_status)
+                status = mapped_status if mapped_status in VALID_STATUSES else "unknown"
+                control = str(item.get("control") or "").strip()
+                target_id = str(item.get("target_id") or "").strip()
+                summary_raw = str(item.get("summary") or "").strip()
+                if not summary_raw:
+                    summary_raw = " ".join(p for p in (event_type, control, target_id) if p) or uri_raw
+                digest = hashlib.sha256(f"{uri_raw}|{raw_status}|{at_raw}|{idx}".encode()).hexdigest()[:16]
+                meta: dict[str, Any] = {
+                    "location_ip6": loc["ip6"],
+                    "location_urn": loc["location_urn"],
+                    "host_urn": loc["host_urn"],
+                }
+                if status != raw_status:
+                    meta["raw_status"] = raw_status
+                if event_type:
+                    meta["event_type"] = event_type
+                if control:
+                    meta["control"] = control
+                if target_id:
+                    meta["target_id"] = target_id
+                if item.get("schema"):
+                    meta["schema"] = item.get("schema")
                 rec = UrtEventRecord(
                     event_id=f"fixplesk-{digest}", kind="log", source="fixplesk",
                     urt=UrtTime(at_us=at_us), uri=OperationUri.parse(uri_raw),
                     outputs=(DataRef(urn=loc["location_urn"]),), status=status, actor=principal,
-                    owner_principal=principal, summary=str(item.get("summary") or uri_raw)[:240],
-                    metadata={"location_ip6": loc["ip6"], "location_urn": loc["location_urn"], "host_urn": loc["host_urn"]},
+                    owner_principal=principal, summary=summary_raw[:240],
+                    metadata=meta,
                     custody=Custody(commissioned_by=principal, executed_by="fixplesk"),
                 )
             out.append(rec)

@@ -1,0 +1,29 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-244",
+  "summary": "detect per-uri failure clusters and triz bridge in audit",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-244/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/uribus_audit_loop.py",
+    "src/urtlog/uribus_continuous_audit.py",
+    "src/urtlog/uribus_scope_standards.py",
+    "src/urtlog/uribus_triz_bridge.py",
+    "tests/test_uribus_audit_loop.py",
+    "tests/test_uribus_triz_cascade_recalibrate.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

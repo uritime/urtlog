@@ -170,6 +170,42 @@ def _submit_scope_proposals(
     return submitted
 
 
+def _collect_triz_guidance(
+    invoke: Callable[[str, dict[str, Any]], dict[str, Any]],
+    *,
+    scope_uri: str,
+    anomalies: Sequence[Mapping[str, Any]],
+    max_codes: int = 4,
+) -> list[dict[str, Any]]:
+    seen_codes: list[str] = []
+    for item in anomalies:
+        code = str(item.get("code") or "").strip() if isinstance(item, Mapping) else ""
+        if code and code not in seen_codes:
+            seen_codes.append(code)
+        if len(seen_codes) >= max_codes:
+            break
+    guidance: list[dict[str, Any]] = []
+    for code in seen_codes:
+        try:
+            res = _unwrap_result(
+                invoke(
+                    "proc://uribus/triz/bridge",
+                    {"code": code, "scope_uri": scope_uri, "consult_d1": False, "escalate_to_llm": False},
+                )
+            )
+            guidance.append(
+                {
+                    "code": code,
+                    "source": res.get("source"),
+                    "recommended_paradigm": res.get("recommended_paradigm"),
+                    "principles": list(res.get("principles") or ()),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 - fail-open advisory TRIZ enrichment
+            guidance.append({"code": code, "status": "fallback", "error": type(exc).__name__})
+    return guidance
+
+
 def _audit_single_scope(
     invoke: Callable[[str, dict[str, Any]], dict[str, Any]],
     *,
@@ -181,6 +217,7 @@ def _audit_single_scope(
     propose_adaptations: bool,
     recalibrate: bool,
     apply_workspace_recalibration: bool,
+    bridge_triz: bool = False,
 ) -> dict[str, Any]:
     audit_res = _unwrap_result(
         invoke(
@@ -204,6 +241,9 @@ def _audit_single_scope(
             min_drift_events=int(min_drift_events),
             drift_events=drift_events,
         )
+    triz_guidance: list[dict[str, Any]] = []
+    if bridge_triz and anomalies:
+        triz_guidance = _collect_triz_guidance(invoke, scope_uri=scope_uri, anomalies=anomalies)
     recal_res: dict[str, Any] | None = None
     if recalibrate:
         recal_res = _unwrap_result(
@@ -223,6 +263,7 @@ def _audit_single_scope(
         "anomalies_count": len(anomalies),
         "proposals_submitted": len(proposals),
         "proposals": proposals,
+        "triz_guidance": triz_guidance,
         "recalibration": recal_res,
     }
 
@@ -244,6 +285,7 @@ def run_audit_tick(
     propose_adaptations: bool = True,
     recalibrate: bool = True,
     apply_workspace_recalibration: bool = False,
+    bridge_triz: bool = False,
     api_url: str = "http://127.0.0.1:18799",
     actor: str = "urtlog:audit-loop",
     timeout_seconds: float = 15.0,
@@ -278,6 +320,7 @@ def run_audit_tick(
                 propose_adaptations=propose_adaptations,
                 recalibrate=recalibrate,
                 apply_workspace_recalibration=apply_workspace_recalibration,
+                bridge_triz=bridge_triz,
             )
             proposals_total += int(report["proposals_submitted"])
             anomalies_total += int(report["anomalies_count"])
@@ -318,6 +361,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-propose", action="store_true")
     parser.add_argument("--no-recalibrate", action="store_true")
     parser.add_argument("--apply-workspace-recalibration", action="store_true")
+    parser.add_argument("--bridge-triz", action="store_true")
     parser.add_argument("--log-file", type=Path, default=None)
     parser.add_argument("--actor", default="urtlog:audit-loop")
     parser.add_argument("--timeout", type=float, default=15.0)
@@ -337,6 +381,7 @@ def main(argv: list[str] | None = None) -> int:
         propose_adaptations=not bool(args.no_propose),
         recalibrate=not bool(args.no_recalibrate),
         apply_workspace_recalibration=bool(args.apply_workspace_recalibration),
+        bridge_triz=bool(args.bridge_triz),
         api_url=args.api_url,
         actor=args.actor,
         timeout_seconds=args.timeout,

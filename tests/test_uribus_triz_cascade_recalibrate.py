@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -9,13 +10,14 @@ from typing import Any
 import pytest
 
 from tests.support import access_context
-from urtlog import ServicePermissionEngine, UnifiedRegistry, UrtLogStore, UrtServiceFacade, UrnVault
+from urtlog import OperationUri, ServicePermissionEngine, UnifiedRegistry, UrtEventRecord, UrtLogStore, UrtServiceFacade, UrtTime, UrnVault
 from urtlog.uribus_scope_standards import (
     CONFORMAL_RECALIBRATION_SCHEMA,
     resolve_conformal_calibration,
     resolve_effective_scope_standards,
 )
 from urtlog.uribus_ticket_preprocess import (
+    AUDIT_FLUCTUATIONS,
     CONFORMAL_RECALIBRATE,
     DECISION_CASCADE,
     SCOPE_PREPROCESS_URIBUS_HANDLERS,
@@ -240,3 +242,91 @@ def test_closed_loop_conformal_recalibration_sqlite_org_inheritance_and_replay_r
 
         eff_ws = resolve_effective_scope_standards(store.conn, ws_scope)
         assert eff_ws["conformal_policy"]["cold_start_q_hat"] == recal_ws["calibrated_q_hat"]
+
+
+def test_per_uri_failure_cluster_concentration_and_triz_bridge(tmp_path: Path) -> None:
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade = _facade(tmp_path, store, reg)
+        ctx = access_context()
+        now_us = int(time.time() * 1_000_000)
+
+        # 520 events in 60m: 185 approval/register (35.58%, < 50% storm_share_alert),
+        # 26 failing evaluate-operation (cluster >= 25), and 309 healthy worker events -> diluted error rate ~5.0%
+        for i in range(185):
+            store.append(
+                UrtEventRecord(
+                    event_id=f"conc-{i}",
+                    kind="log",
+                    source="heyasa",
+                    urt=UrtTime(at_us=now_us - (i % 50 + 1) * 60 * 1_000_000),
+                    uri=OperationUri.parse("proc://uribus/delegation/approval/register"),
+                    status="succeeded",
+                    actor="heyasa-orchestrator",
+                    summary="ok",
+                )
+            )
+        for i in range(26):
+            store.append(
+                UrtEventRecord(
+                    event_id=f"fail-cluster-{i}",
+                    kind="log",
+                    source="reflex",
+                    urt=UrtTime(at_us=now_us - (i % 40 + 1) * 60 * 1_000_000),
+                    uri=OperationUri.parse("proc://uritime/urtlog/evaluate-operation"),
+                    status="failed",
+                    actor="service:reflex",
+                    summary="failed score=0 next=retry",
+                )
+            )
+        for i in range(309):
+            store.append(
+                UrtEventRecord(
+                    event_id=f"healthy-{i}",
+                    kind="log",
+                    source="shs",
+                    urt=UrtTime(at_us=now_us - (i % 55 + 1) * 60 * 1_000_000),
+                    uri=OperationUri.parse(f"proc://shs/worker/heartbeat-{i % 3}"),
+                    status="succeeded",
+                    actor="shs",
+                    summary="ok",
+                )
+            )
+        # Also inject older 24h failures on the same URI so long_count > short_count
+        for i in range(10):
+            store.append(
+                UrtEventRecord(
+                    event_id=f"old-fail-{i}",
+                    kind="log",
+                    source="reflex",
+                    urt=UrtTime(at_us=now_us - (4 + i) * 3600 * 1_000_000),
+                    uri=OperationUri.parse("proc://uritime/urtlog/evaluate-operation"),
+                    status="failed",
+                    actor="service:reflex",
+                    summary="failed score=0 next=retry",
+                )
+            )
+
+        audit = facade.uribus_call(
+            ctx,
+            {"uri": AUDIT_FLUCTUATIONS, "arguments": {"scope_uri": "default", "now_us": now_us, "consult_d1": False}},
+        )["result"]
+        by_code = {a["code"]: a for a in audit["anomalies"]}
+        assert "TRAFFIC_STORM_SURGE" not in by_code
+        assert "ERROR_RATE_SPIKE" not in by_code
+        assert "PERSISTENT_URI_FAILURE_CLUSTER" in by_code
+        assert by_code["PERSISTENT_URI_FAILURE_CLUSTER"]["uri"] == "proc://uritime/urtlog/evaluate-operation"
+        assert by_code["PERSISTENT_URI_FAILURE_CLUSTER"]["short_count"] == 26
+        assert by_code["PERSISTENT_URI_FAILURE_CLUSTER"]["long_count"] == 36
+        assert "ELEVATED_URI_CONCENTRATION" in by_code
+        assert by_code["ELEVATED_URI_CONCENTRATION"]["uri"] == "proc://uribus/delegation/approval/register"
+        assert by_code["ELEVATED_URI_CONCENTRATION"]["share"] >= 0.30
+
+        # Resolve both new anomaly codes via TRIZ bridge
+        for code, expected_paradigm in (
+            ("PERSISTENT_URI_FAILURE_CLUSTER", "pain_5why_rootcause"),
+            ("ELEVATED_URI_CONCENTRATION", "twinstudio_antifixation"),
+        ):
+            bridged = facade.uribus_call(ctx, {"uri": TRIZ_BRIDGE, "arguments": {"code": code}})["result"]
+            assert bridged["source"] == "builtin_matrix"
+            assert bridged["recommended_paradigm"] == expected_paradigm
+            assert bridged["grants_authority"] is False

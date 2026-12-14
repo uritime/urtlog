@@ -43,6 +43,8 @@ _DEFAULT_THRESHOLDS: dict[str, Any] = {
     "storm_share_alert": 0.5,
     "quarantine_rate_alert": 0.05,
     "min_samples": 5,
+    "uri_failure_cluster_alert": 25,
+    "uri_concentration_alert": 0.30,
 }
 _DEFAULT_D1_ADVISOR: dict[str, Any] = {
     "enabled": True,

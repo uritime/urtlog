@@ -228,3 +228,40 @@ class OpsIngestAndChainAnchorTest(unittest.TestCase):
                 self.assertTrue(chain.verify(conn)["ok"])
                 alerts = ops_ingest.collect_health_alerts(conn, location_ip6=ip6)
                 self.assertEqual(alerts["metrics"]["supervisor_events"], 5)
+
+    def test_koru_and_fixplesk_directory_discovery_finds_workspace_and_recovery_streams(self):
+        with TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            koru_run = workspace / "org" / "repo" / ".koru" / "runs" / "run-ws-1"
+            koru_run.mkdir(parents=True)
+            (koru_run / "events.jsonl").write_text(
+                json.dumps({"at": "2026-12-14T10:00:00Z", "seq": 1, "run_id": "run-ws-1", "phase": "succeeded"}) + "\n",
+                encoding="utf-8",
+            )
+            worktree_run = workspace / "org" / "repo" / ".worktrees" / "wt-1" / ".koru" / "runs" / "run-wt"
+            worktree_run.mkdir(parents=True)
+            (worktree_run / "events.jsonl").write_text(
+                json.dumps({"at": "2026-12-14T10:00:00Z", "seq": 1, "run_id": "run-wt", "phase": "succeeded"}) + "\n",
+                encoding="utf-8",
+            )
+
+            recovery_dir = workspace / "semcod" / "fixplesk" / ".subactor" / "recovery"
+            recovery_dir.mkdir(parents=True)
+            fix_rec = _sample_record("fix-ws-1", source="cotutorial", status="succeeded").to_dict()
+            (recovery_dir / "sample.uribus.jsonl").write_text(json.dumps(fix_rec) + "\n", encoding="utf-8")
+
+            ip6 = "fd7a:115c:a1e0::b401:e4db"
+            koru_recs = ops_ingest.adapt_koru_events_jsonl(workspace, location_ip6=ip6)
+            self.assertEqual([r.run_id for r in koru_recs], ["run-ws-1"])
+
+            fix_recs = ops_ingest.adapt_fixplesk_uribus_jsonl(workspace, location_ip6=ip6)
+            self.assertEqual([(r.event_id, r.source) for r in fix_recs], [("fix-ws-1", "fixplesk")])
+
+            state_dir = workspace / "state"
+            self.assertEqual(cli_main(["--state", str(state_dir), "ingest", "--source", "koru", "--file", str(workspace), "--location-ip6", ip6]), 0)
+            self.assertEqual(cli_main(["--state", str(state_dir), "ingest", "--source", "fixplesk", "--file", str(workspace), "--location-ip6", ip6]), 0)
+            with UrtLogStore(state_dir) as store:
+                health = ops_ingest.collect_store_health_alerts(store, location_ip6=ip6)
+                self.assertEqual(health["metrics"]["koru_events"], 1)
+                self.assertEqual(health["metrics"]["fixplesk_events"], 1)
+                self.assertTrue(health["ok"])

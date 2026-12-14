@@ -13,7 +13,16 @@ from pathlib import Path
 from typing import Any
 
 from . import chain
-from .dsl import VALID_STAGES, VALID_STATUSES, Custody, DataRef, OperationUri, UrtEventRecord, UrtTime, parse_utc_us
+from .dsl import (
+    VALID_STAGES,
+    VALID_STATUSES,
+    Custody,
+    DataRef,
+    OperationUri,
+    UrtEventRecord,
+    UrtTime,
+    parse_utc_us,
+)
 from .store import _record_from_json
 
 _PROC_IF_INET6 = Path("/proc/net/if_inet6")
@@ -101,13 +110,46 @@ def anchor_store_orphans(store: Any, *, dry_run: bool = True, now_us: int | None
         return report
 
 
-def _iter_jsonl_files(path: Path) -> list[Path]:
+_SKIP_DIR_PARTS = frozenset({".git", ".worktrees", ".venv", "venv", "node_modules", "__pycache__"})
+_KORU_JSONL_PATTERNS = (
+    "events.jsonl",
+    "*/events.jsonl",
+    "runs/*/events.jsonl",
+    ".koru/runs/*/events.jsonl",
+    "*/*/.koru/runs/*/events.jsonl",
+)
+_FIXPLESK_JSONL_PATTERNS = (
+    "uribus.jsonl",
+    "*.uribus.jsonl",
+    "*/uribus.jsonl",
+    ".subactor/recovery/*.uribus.jsonl",
+    ".subactor/recovery/*/uribus.jsonl",
+    "*/*/.subactor/recovery/*.uribus.jsonl",
+    "*/*/.subactor/recovery/*/uribus.jsonl",
+    "events.jsonl",
+    "*/events.jsonl",
+)
+
+
+def _iter_jsonl_files(
+    path: Path,
+    patterns: tuple[str, ...] = ("events.jsonl", "*/events.jsonl"),
+) -> list[Path]:
     target = Path(path)
     if target.is_file():
         return [target]
     if target.is_dir():
-        found = sorted(target.glob("events.jsonl")) + sorted(target.glob("*/events.jsonl"))
-        return [p for p in found if p.is_file()]
+        seen: dict[Path, int] = {}
+        for pattern in patterns:
+            for candidate in target.glob(pattern):
+                if not candidate.is_file():
+                    continue
+                rel_parts = candidate.relative_to(target).parts
+                if any(part in _SKIP_DIR_PARTS for part in rel_parts):
+                    continue
+                if candidate not in seen:
+                    seen[candidate] = candidate.stat().st_mtime_ns
+        return [p for p, _ in sorted(seen.items(), key=lambda kv: (-kv[1], str(kv[0])))]
     raise FileNotFoundError(f"ingest path does not exist: {path}")
 
 
@@ -117,7 +159,7 @@ def adapt_koru_events_jsonl(
     """Convert Koru `.koru/runs/*/events.jsonl` streams into canonical UrtEventRecord items."""
     loc = detect_location_label(location_ip6=location_ip6)
     out: list[UrtEventRecord] = []
-    for jsonl_file in _iter_jsonl_files(path):
+    for jsonl_file in _iter_jsonl_files(path, _KORU_JSONL_PATTERNS):
         for idx, raw_line in enumerate(jsonl_file.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
             if not raw_line.strip():
                 continue
@@ -172,7 +214,7 @@ def adapt_fixplesk_uribus_jsonl(
     """Normalize FixPlesk UriBus JSONL records with canonical IPv6 + URN location bindings."""
     loc = detect_location_label(location_ip6=location_ip6)
     out: list[UrtEventRecord] = []
-    for jsonl_file in _iter_jsonl_files(path):
+    for jsonl_file in _iter_jsonl_files(path, _FIXPLESK_JSONL_PATTERNS):
         for idx, raw_line in enumerate(jsonl_file.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
             if not raw_line.strip():
                 continue

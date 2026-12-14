@@ -665,3 +665,52 @@ def test_subactor_hs256_token_and_single_use_rest_authorize(tmp_path) -> None:
             server.server_close()
         reg.close()
         store.close()
+
+
+def test_register_receipt_is_idempotent_for_identical_receipt_and_still_enforces_revocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = UrtLogStore(tmp_path / "store")
+    try:
+        now_box = [int(datetime.now(timezone.utc).timestamp() * 1_000_000)]
+        verifier = ApprovalReceiptRegistry(
+            {"tellmesh.com": "placeholder-tellmesh-hmac-secret"},
+            store=store,
+            clock=lambda: now_box[0],
+        )
+        signed = _make_receipt(
+            receipt_id="rcpt-idemp-1",
+            principal="agent:worker",
+            uri_pattern="proc://heyasa/*",
+            effects=("write",),
+            issued_at=format_utc_us(now_box[0] - 10_000_000),
+            expires_at=format_utc_us(now_box[0] + 60_000_000),
+        )
+        token = signed.encode_token()
+
+        first = verifier.register_receipt(token, actor="heyasa-orchestrator")
+        assert first.receipt_id == "rcpt-idemp-1"
+        count_after_first = store.conn.execute(
+            "SELECT COUNT(*) FROM events WHERE uri_raw = 'proc://urtlog/approval/register'"
+        ).fetchone()[0]
+        assert count_after_first == 1
+
+        # Exact-match re-registration skips _save_state() and duplicate store event
+        save_calls = [0]
+        orig_save = verifier._save_state
+        monkeypatch.setattr(verifier, "_save_state", lambda: (save_calls.__setitem__(0, save_calls[0] + 1), orig_save())[1])
+
+        second = verifier.register_receipt(token, actor="heyasa-orchestrator")
+        assert second.receipt_id == "rcpt-idemp-1"
+        assert save_calls[0] == 0
+        count_after_second = store.conn.execute(
+            "SELECT COUNT(*) FROM events WHERE uri_raw = 'proc://urtlog/approval/register'"
+        ).fetchone()[0]
+        assert count_after_second == 1
+
+        # Security checks still execute fail-closed after revocation or expiry
+        verifier.revoke("rcpt-idemp-1", revoked_by="owner:tom", reason="test")
+        with pytest.raises(PermissionError):
+            verifier.register_receipt(token, actor="heyasa-orchestrator")
+    finally:
+        store.close()

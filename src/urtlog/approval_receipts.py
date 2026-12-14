@@ -727,6 +727,10 @@ class ApprovalReceiptRegistry:
         sig_ok, sig_code, sig_reason = verify_receipt_signature(receipt, self._issuers)
         return receipt, sig_code, sig_reason, False
 
+    def _is_identically_registered(self, receipt: ApprovalReceipt) -> bool:
+        existing = self._receipts.get(receipt.receipt_id)
+        return existing is not None and existing.to_dict(include_signature=True) == receipt.to_dict(include_signature=True)
+
     def register_receipt(
         self,
         raw_receipt: ApprovalReceipt | Mapping[str, Any] | str,
@@ -748,6 +752,8 @@ class ApprovalReceiptRegistry:
             skew = SUBACTOR_CLOCK_SKEW_US if is_subactor else 0
             if cur_us > exp_us + skew if is_subactor else exp_us <= cur_us:
                 raise PermissionError(f"receipt {receipt.receipt_id!r} is expired")
+            if self._is_identically_registered(receipt):
+                return self._receipts[receipt.receipt_id]
             self._receipts[receipt.receipt_id] = receipt
             self._save_state()
             self._emit_store_event(

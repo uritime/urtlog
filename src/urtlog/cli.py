@@ -218,14 +218,35 @@ def main(argv: list[str] | None = None) -> int:
     p_ing.add_argument("--limit", type=int, default=1000)
     p_ing.add_argument("--location-ip6", default=None)
 
-    p_q = sub.add_parser("query", help="Query events with multi-parameter and prefix-family filtering")
+    p_q = sub.add_parser(
+        "query",
+        help="Query events with multi-parameter and prefix-family filtering",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Query URTLog events using exact O(log N) B-tree prefix-family filters "
+            "or full-text search (--text).\n\n"
+            "Text search semantics (--text / events_fts):\n"
+            "  - Valid FTS5 boolean expressions (e.g. 'discovery NOT reopened') are preserved.\n"
+            "  - Hyphenated identifiers (e.g. 'uritime-urtlog') are automatically quoted.\n"
+            "  - URI-shaped or non-FTS syntax (e.g. 'proc://uribus/fleet') falls back to a quoted literal phrase.\n\n"
+            "Prefix-family filtering vs literal text search:\n"
+            "  - Use --op-prefix / --res-prefix / --time-prefix / --call-prefix for structural O(log N) B-tree range lookups.\n"
+            "  - Use --text for full-text phrase or FTS5 matching across uri_raw, summary, repository, source, and urns."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  urtlog query --op-prefix op/proc/uribus/\n"
+            "  urtlog query --text proc://uribus/fleet\n"
+            "  urtlog query --op-prefix op/proc/uribus/ --text 'discovery NOT reopened'"
+        ),
+    )
     p_q.add_argument("--kind", choices=("log", "intent"))
     p_q.add_argument("--source")
     p_q.add_argument("--repo")
-    p_q.add_argument("--op-prefix")
-    p_q.add_argument("--res-prefix")
-    p_q.add_argument("--time-prefix")
-    p_q.add_argument("--call-prefix")
+    p_q.add_argument("--op-prefix", help="O(log N) B-tree operation path prefix, e.g. op/proc/uribus/")
+    p_q.add_argument("--res-prefix", help="O(log N) B-tree resource path prefix, e.g. res/demo/")
+    p_q.add_argument("--time-prefix", help="O(log N) B-tree time path prefix, e.g. t/2026/12/14/")
+    p_q.add_argument("--call-prefix", help="O(log N) B-tree logic-tree call path prefix")
     p_q.add_argument("--stage")
     p_q.add_argument("--log-type")
     p_q.add_argument("--status")
@@ -233,7 +254,13 @@ def main(argv: list[str] | None = None) -> int:
     p_q.add_argument("--output-urn")
     p_q.add_argument("--since")
     p_q.add_argument("--until")
-    p_q.add_argument("--text")
+    p_q.add_argument(
+        "--text",
+        help=(
+            "FTS5 full-text query: preserves valid FTS boolean expressions, quotes hyphenated "
+            "identifiers, and quotes URI-shaped strings like proc://uribus/fleet as literal phrases"
+        ),
+    )
     p_q.add_argument("--limit", type=int, default=50)
 
     p_tree = sub.add_parser("logic-tree", help="Render chronological Logic Tree in Time over prefix families")

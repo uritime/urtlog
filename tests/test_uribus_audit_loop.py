@@ -251,3 +251,51 @@ def test_run_audit_tick_optional_bridge_triz_deduplicates_codes(tmp_path: Path) 
         "PERSISTENT_URI_FAILURE_CLUSTER",
         "ELEVATED_URI_CONCENTRATION",
     ]
+
+
+def test_run_audit_tick_triz_consult_d1_and_escalate_llm_forwarding(tmp_path: Path) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _mock_caller(uri: str, payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append((uri, payload))
+        if uri == AUDIT_FLUCTUATIONS:
+            return {
+                "ok": True,
+                "result": {
+                    "drift_events": 0,
+                    "anomalies": [{"code": "SCHEMA_DRIFT"}],
+                    "suggested_scope_adaptations": [],
+                },
+            }
+        if uri == "proc://uribus/triz/bridge":
+            return {
+                "ok": True,
+                "result": {
+                    "source": "builtin_matrix",
+                    "recommended_paradigm": "concept_twin_triz",
+                    "principles": [{"id": 24, "name": "Intermediary"}],
+                    "conformal": {"prediction_set": ["24", "1"], "escalate": True},
+                    "d1_advice": {"status": "d1_advised", "selected_option": "24"},
+                    "llm_escalation": {"status": "escalated", "selected_option": "24"},
+                    "calibration_sample": {"source": "deepseek_teacher", "resolved_option": "24"},
+                },
+            }
+        if uri == CONFORMAL_RECALIBRATE:
+            return {"ok": True, "result": {"status": "cold_start_insufficient_samples"}}
+        raise AssertionError(f"unexpected URI: {uri}")
+
+    res = run_audit_tick(
+        scope_uris=("default",),
+        bridge_triz=True,
+        triz_consult_d1=True,
+        triz_escalate_llm=True,
+        caller=_mock_caller,
+    )
+    triz_calls = [c for c in calls if c[0] == "proc://uribus/triz/bridge"]
+    assert len(triz_calls) == 1
+    assert triz_calls[0][1]["consult_d1"] is True
+    assert triz_calls[0][1]["escalate_to_llm"] is True
+    guidance = res["scopes"][0]["triz_guidance"][0]
+    assert guidance["conformal"]["escalate"] is True
+    assert guidance["calibration_sample"]["source"] == "deepseek_teacher"
+

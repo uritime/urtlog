@@ -1,0 +1,27 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-248",
+  "summary": "Wire TRIZ bridge teacher calibration and audit D1 scoring",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-248/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/uribus_audit_loop.py",
+    "src/urtlog/uribus_triz_bridge.py",
+    "tests/test_uribus_audit_loop.py",
+    "tests/test_uribus_triz_bridge.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

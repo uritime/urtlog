@@ -182,10 +182,70 @@ def _apply_explicit_alpha(
     return updated
 
 
+def _consult_triz_d1_advisor(
+    facade: Any,
+    ctx: AccessContext,
+    *,
+    code: str,
+    scope_uri: str,
+    recommended_paradigm: str,
+    principles: Sequence[Mapping[str, Any]],
+    q_hat: float,
+    timeout_seconds: float,
+) -> tuple[dict[str, Any], dict[str, float] | None, dict[str, Any] | None]:
+    """Run fail-open advisory D1 choice selection across TRIZ inventive principles."""
+    from .decision import UrtDecisionAdvisor
+
+    options = {str(p["id"]): f"{p['name']}: {p['application']}" for p in principles if p.get("id") is not None}
+    options["CLARIFY"] = "Signal requires additional context before choosing a TRIZ principle."
+    options["NO_MATCH"] = "None of the listed TRIZ principles apply."
+    model_name = getattr(facade, "decision_model", "d1:3b")
+    advisor = UrtDecisionAdvisor(
+        facade.store,
+        facade.registry,
+        catalog=facade.catalog,
+        allowed_effects=facade.advisory_effects,
+        include_mutating_proposals=False,
+        model=model_name,
+        transport=getattr(facade, "decision_transport", "oqllm"),
+        base_url=getattr(facade, "decision_url", None),
+    )
+    try:
+        res = advisor.decide_choice_questions(
+            ctx,
+            {
+                "model": model_name,
+                "timeout": timeout_seconds,
+                "offline": True,
+                "state": {"code": code, "scope_uri": scope_uri[:160], "recommended_paradigm": recommended_paradigm},
+                "questions": [
+                    {
+                        "id": "triz_principle",
+                        "type": "choice",
+                        "question": f"Select the best TRIZ inventive principle for {code}.",
+                        "options": options,
+                    }
+                ],
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 - fail-open advisory fallback
+        return {"status": "fallback", "reason": f"d1_exception:{type(exc).__name__}"}, None, None
+
+    probs_raw = (res.get("probabilities") or {}).get("triz_principle")
+    advice = {
+        "status": "d1_advised" if res.get("selected_option") else "fallback",
+        "selected_option": res.get("selected_option"),
+        "confidence": res.get("confidence"),
+    }
+    if isinstance(probs_raw, Mapping) and probs_raw:
+        probabilities = {str(k): float(v) for k, v in probs_raw.items()}
+        return advice, probabilities, build_conformal_set(probabilities, q_hat)
+    return advice, None, None
+
+
 def triz_bridge_advise(facade: Any, ctx: AccessContext, args: Mapping[str, Any]) -> dict[str, Any]:
     """Resolve TRIZ inventive principles and optional conformal D1->DeepSeek advice for a drift/signal code."""
     from .approval_receipts import assert_secret_free
-    from .decision import UrtDecisionAdvisor
 
     if not isinstance(args, Mapping):
         raise ValueError("arguments must be a mapping")
@@ -215,53 +275,23 @@ def triz_bridge_advise(facade: Any, ctx: AccessContext, args: Mapping[str, Any])
     conformal: dict[str, Any] | None = None
     d1_advice: dict[str, Any] | None = None
     llm_escalation: dict[str, Any] | None = None
+    probabilities: dict[str, float] | None = None
 
     raw_probs = args.get("probabilities")
     if isinstance(raw_probs, Mapping) and raw_probs:
         probabilities = {str(k): float(v) for k, v in raw_probs.items()}
         conformal = build_conformal_set(probabilities, q_hat)
     elif bool(args.get("consult_d1", False)):
-        options = {str(p["id"]): f"{p['name']}: {p['application']}" for p in principles if p.get("id") is not None}
-        options["CLARIFY"] = "Signal requires additional context before choosing a TRIZ principle."
-        options["NO_MATCH"] = "None of the listed TRIZ principles apply."
-        advisor = UrtDecisionAdvisor(
-            facade.store,
-            facade.registry,
-            catalog=facade.catalog,
-            allowed_effects=facade.advisory_effects,
-            include_mutating_proposals=False,
-            model=getattr(facade, "decision_model", "d1:3b"),
-            transport=getattr(facade, "decision_transport", "oqllm"),
-            base_url=getattr(facade, "decision_url", None),
+        d1_advice, probabilities, conformal = _consult_triz_d1_advisor(
+            facade,
+            ctx,
+            code=code,
+            scope_uri=scope_uri,
+            recommended_paradigm=recommended_paradigm,
+            principles=principles,
+            q_hat=q_hat,
+            timeout_seconds=float(args.get("timeout_seconds") or 8.0),
         )
-        try:
-            res = advisor.decide_choice_questions(
-                ctx,
-                {
-                    "model": getattr(facade, "decision_model", "d1:3b"),
-                    "timeout": float(args.get("timeout_seconds") or 8.0),
-                    "offline": True,
-                    "state": {"code": code, "scope_uri": scope_uri[:160], "recommended_paradigm": recommended_paradigm},
-                    "questions": [
-                        {
-                            "id": "triz_principle",
-                            "type": "choice",
-                            "question": f"Select the best TRIZ inventive principle for {code}.",
-                            "options": options,
-                        }
-                    ],
-                },
-            )
-            probs = (res.get("probabilities") or {}).get("triz_principle")
-            d1_advice = {
-                "status": "d1_advised" if res.get("selected_option") else "fallback",
-                "selected_option": res.get("selected_option"),
-                "confidence": res.get("confidence"),
-            }
-            if isinstance(probs, Mapping) and probs:
-                conformal = build_conformal_set({str(k): float(v) for k, v in probs.items()}, q_hat)
-        except Exception as exc:  # noqa: BLE001 - fail-open advisory fallback
-            d1_advice = {"status": "fallback", "reason": f"d1_exception:{type(exc).__name__}"}
 
     if conformal is not None and conformal.get("escalate") and bool(args.get("escalate_to_llm", False)):
         candidates = list(conformal.get("prediction_set") or ()) or [str(p["id"]) for p in principles] + ["CLARIFY"]
@@ -270,6 +300,16 @@ def triz_bridge_advise(facade: Any, ctx: AccessContext, args: Mapping[str, Any])
             drift_signals=[{"code": code}],
             candidate_options=candidates,
         )
+
+    calibration_sample = _maybe_record_cascade_sample(
+        facade.store.conn,
+        scope_uri=scope_uri,
+        args=args,
+        probabilities=probabilities,
+        advice=d1_advice or {},
+        conformal=conformal,
+        llm_escalation=llm_escalation,
+    )
 
     return {
         "schema": TRIZ_BRIDGE_SCHEMA,
@@ -282,6 +322,7 @@ def triz_bridge_advise(facade: Any, ctx: AccessContext, args: Mapping[str, Any])
         "conformal": conformal,
         "d1_advice": d1_advice,
         "llm_escalation": llm_escalation,
+        "calibration_sample": calibration_sample,
         "authority": "ADVISORY",
         "advisory_only": True,
         "grants_authority": False,

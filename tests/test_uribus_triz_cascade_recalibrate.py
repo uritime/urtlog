@@ -1,0 +1,242 @@
+"""Tests for proc://uribus/triz/bridge, proc://uribus/decision/cascade, and closed-loop conformal recalibration."""
+from __future__ import annotations
+
+import json
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.support import access_context
+from urtlog import ServicePermissionEngine, UnifiedRegistry, UrtLogStore, UrtServiceFacade, UrnVault
+from urtlog.uribus_scope_standards import (
+    CONFORMAL_RECALIBRATION_SCHEMA,
+    resolve_conformal_calibration,
+    resolve_effective_scope_standards,
+)
+from urtlog.uribus_ticket_preprocess import (
+    CONFORMAL_RECALIBRATE,
+    DECISION_CASCADE,
+    SCOPE_PREPROCESS_URIBUS_HANDLERS,
+    TRIZ_BRIDGE,
+)
+from urtlog.uribus_triz_bridge import DECISION_CASCADE_SCHEMA, TRIZ_BRIDGE_SCHEMA
+
+
+def _facade(tmp_path: Path, store: UrtLogStore, reg: UnifiedRegistry) -> UrtServiceFacade:
+    return UrtServiceFacade(
+        store,
+        UrnVault(tmp_path / "vault"),
+        reg,
+        permission_engine=ServicePermissionEngine([], store=store),
+    )
+
+
+def test_triz_bridge_known_fallback_conformal_and_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade = _facade(tmp_path, store, reg)
+        ctx = access_context()
+        assert {TRIZ_BRIDGE, DECISION_CASCADE, CONFORMAL_RECALIBRATE} <= set(SCOPE_PREPROCESS_URIBUS_HANDLERS)
+        assert {TRIZ_BRIDGE, DECISION_CASCADE, CONFORMAL_RECALIBRATE} <= set(facade.uribus_status(ctx)["handlers"])
+
+        res = facade.uribus_call(
+            ctx,
+            {
+                "uri": TRIZ_BRIDGE,
+                "arguments": {"code": "QUALIFICATION_DRIFT", "scope_uri": "scope://github/acme/new-repo"},
+            },
+        )
+        assert res["ok"] is True
+        body = res["result"]
+        assert body["schema"] == TRIZ_BRIDGE_SCHEMA
+        assert body["recommended_paradigm"] == "concept_twin_triz"
+        assert [p["id"] for p in body["principles"]] == [10, 24, 15]
+        assert body["authority"] == "ADVISORY"
+        assert body["advisory_only"] is True
+        assert body["grants_authority"] is False
+
+        # Unknown signal safely falls back without failing
+        fallback = facade.uribus_call(
+            ctx,
+            {
+                "uri": TRIZ_BRIDGE,
+                "arguments": {"code": "CUSTOM_UNSEEN_SIGNAL"},
+            },
+        )["result"]
+        assert len(fallback["principles"]) >= 1
+        assert fallback["grants_authority"] is False
+
+        # Ambiguous conformal set with escalate_to_llm=True calls loopback DeepSeek (>=512 tokens)
+        deepseek_payloads: list[dict[str, Any]] = []
+
+        def _fake_deepseek(origin: str, path: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+            deepseek_payloads.append(payload)
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps({"selected_option": "24", "rationale": "Route via intermediary."})
+                        }
+                    }
+                ]
+            }
+
+        monkeypatch.setattr("urtlog.decision._post_loopback_json", _fake_deepseek)
+        escalated = facade.uribus_call(
+            ctx,
+            {
+                "uri": TRIZ_BRIDGE,
+                "arguments": {
+                    "code": "SCHEMA_DRIFT",
+                    "probabilities": {"24": 0.66, "1": 0.66, "10": 0.1},
+                    "escalate_to_llm": True,
+                },
+            },
+        )["result"]
+        assert escalated["conformal"]["escalate"] is True
+        assert escalated["llm_escalation"]["status"] == "escalated"
+        assert escalated["llm_escalation"]["selected_option"] == "24"
+        assert deepseek_payloads and deepseek_payloads[0]["max_tokens"] >= 512
+
+        # Fail-closed rejections: blank code and secret field names
+        assert facade.uribus_call(ctx, {"uri": TRIZ_BRIDGE, "arguments": {"code": "  "}})["ok"] is False
+        assert facade.uribus_call(
+            ctx,
+            {"uri": TRIZ_BRIDGE, "arguments": {"code": "SCHEMA_DRIFT", "api_key": "ext_key"}},
+        )["ok"] is False
+
+
+def test_decision_cascade_singleton_escalation_and_sample_recording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade = _facade(tmp_path, store, reg)
+        ctx = access_context()
+        deepseek_calls: list[dict[str, Any]] = []
+
+        def _fake_deepseek(origin: str, path: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+            deepseek_calls.append(payload)
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"selected_option": "propose_scope_alias_update", "rationale": "Alias foreign state."}
+                            )
+                        }
+                    }
+                ]
+            }
+
+        monkeypatch.setattr("urtlog.decision._post_loopback_json", _fake_deepseek)
+
+        # Singleton high-confidence D1 prediction accepts locally without invoking DeepSeek
+        singleton = facade.uribus_call(
+            ctx,
+            {
+                "uri": DECISION_CASCADE,
+                "arguments": {
+                    "scope_uri": "scope://github/acme/repo/ws-1",
+                    "probabilities": {"upcast_with_preserved_ext": 0.92, "CLARIFY": 0.08},
+                    "record_calibration_outcome": {"resolved_option": "upcast_with_preserved_ext"},
+                },
+            },
+        )["result"]
+        assert singleton["schema"] == DECISION_CASCADE_SCHEMA
+        assert singleton["conformal"]["cascade_route"] == "d1_singleton"
+        assert singleton["conformal"]["escalate"] is False
+        assert singleton["llm_escalation"] is None
+        assert len(deepseek_calls) == 0
+        assert singleton["recorded_sample"]["nonconformity"] == pytest.approx(0.08)
+        assert singleton["authority"] == "ADVISORY"
+        assert singleton["grants_authority"] is False
+
+        # Ambiguous distribution escalates to DeepSeek with bounded max_tokens >= 512
+        ambiguous = facade.uribus_call(
+            ctx,
+            {
+                "uri": DECISION_CASCADE,
+                "arguments": {
+                    "scope_uri": "scope://github/acme/repo/ws-1",
+                    "drift_signals": [{"code": "UNKNOWN_STATE"}],
+                    "probabilities": {"propose_scope_alias_update": 0.67, "quarantine_and_draft_rule": 0.66},
+                },
+            },
+        )["result"]
+        assert ambiguous["conformal"]["escalate"] is True
+        assert ambiguous["conformal"]["cascade_route"] == "escalate_deepseek_1017"
+        assert ambiguous["llm_escalation"]["status"] == "escalated"
+        assert ambiguous["llm_escalation"]["selected_option"] == "propose_scope_alias_update"
+        assert len(deepseek_calls) == 1
+        assert deepseek_calls[0]["max_tokens"] >= 512
+
+        # Validation fail-closed: invalid alpha and secret payload
+        assert (
+            facade.uribus_call(ctx, {"uri": DECISION_CASCADE, "arguments": {"alpha": 1.0, "probabilities": {"a": 0.9}}})[
+                "ok"
+            ]
+            is False
+        )
+        assert (
+            facade.uribus_call(ctx, {"uri": DECISION_CASCADE, "arguments": {"api_key": "ext_key"}})["ok"] is False
+        )
+
+
+def test_closed_loop_conformal_recalibration_sqlite_org_inheritance_and_replay_reduction(tmp_path: Path) -> None:
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade = _facade(tmp_path, store, reg)
+        ctx = access_context()
+        org_scope = "scope://github/acme"
+        ws_scope = "scope://github/acme/new-repo/ws-recal"
+
+        # Persist 32 tight nonconformity samples into org SQLite calibration store; org stays pending_ratification
+        org_samples = [0.05 + (i % 6) * 0.02 for i in range(32)]
+        recal_org = facade.uribus_call(
+            ctx,
+            {
+                "uri": CONFORMAL_RECALIBRATE,
+                "arguments": {
+                    "scope_uri": org_scope,
+                    "samples": org_samples,
+                    "apply": True,
+                },
+            },
+        )["result"]
+        assert recal_org["schema"] == CONFORMAL_RECALIBRATION_SCHEMA
+        assert recal_org["status"] == "pending_ratification"
+        assert recal_org["proposal"]["status"] == "pending_ratification"
+        assert recal_org["ingested_samples"] == 32
+        assert recal_org["calibration"]["cold_start"] is False
+        assert recal_org["calibrated_q_hat"] <= 0.16
+
+        # Workspace automatically inherits org calibration from SQLite without explicit calibration_scores_by_scope
+        ws_cal = resolve_conformal_calibration(store.conn, ws_scope)
+        assert ws_cal["cold_start"] is False
+        assert ws_cal["inherited_from_org"] is True
+        assert ws_cal["source_scope_uri"] == org_scope
+        assert ws_cal["sample_count"] == 32
+
+        # Replay cases: baseline q_hat=0.35 includes runner-up (p=0.72 -> 1-p=0.28 <= 0.35 -> set_size=2 -> escalate),
+        # while calibrated q_hat<=0.16 keeps top option (p=0.88 -> 1-p=0.12 <= q_hat -> singleton -> >=30% reduction)
+        replay = [{"upcast_with_preserved_ext": 0.88, "CLARIFY": 0.72} for _ in range(10)]
+        recal_ws = facade.uribus_call(
+            ctx,
+            {
+                "uri": CONFORMAL_RECALIBRATE,
+                "arguments": {
+                    "scope_uri": ws_scope,
+                    "replay_probabilities": replay,
+                    "apply": True,
+                },
+            },
+        )["result"]
+        assert recal_ws["status"] == "recalibrated_applied"
+        assert recal_ws["applied_sha256"]
+        assert recal_ws["replay_summary"]["baseline_escalations"] == 10
+        assert recal_ws["replay_summary"]["calibrated_escalations"] == 0
+        assert recal_ws["replay_summary"]["escalation_reduction_ratio"] >= 0.30
+        assert recal_ws["grants_authority"] is False
+
+        eff_ws = resolve_effective_scope_standards(store.conn, ws_scope)
+        assert eff_ws["conformal_policy"]["cold_start_q_hat"] == recal_ws["calibrated_q_hat"]

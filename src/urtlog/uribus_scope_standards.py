@@ -4,17 +4,19 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import time
 from collections.abc import Sequence
 from typing import Any, Mapping
 
-from .uribus_conformal_cascade import split_conformal_quantile
+from .uribus_conformal_cascade import build_conformal_set, split_conformal_quantile
 from .uribus_vocabulary import _classify as _vocab_classify
 
 SCOPE_STANDARDS_SCHEMA = "uritime.uribus.scope-standards/v1"
 SCOPE_STANDARDS_PROPOSAL_SCHEMA = "uritime.uribus.scope-standard-proposal/v1"
+CONFORMAL_RECALIBRATION_SCHEMA = "uritime.uribus.conformal-recalibration/v1"
 TICKET_ENVELOPE_SCHEMA = "uritime.uribus.ticket-envelope/v1"
 TICKET_BRIEF_SCHEMA = "uritime.uribus.ticket-brief/v1"
 
@@ -96,6 +98,20 @@ CREATE TABLE IF NOT EXISTS scope_standard_proposals (
 
 CREATE INDEX IF NOT EXISTS idx_scope_standard_proposals_scope_status
     ON scope_standard_proposals(scope_uri, status, updated_at_us);
+
+CREATE TABLE IF NOT EXISTS conformal_calibration_samples (
+    sample_id TEXT PRIMARY KEY,
+    scope_uri TEXT NOT NULL,
+    nonconformity REAL NOT NULL,
+    d1_selected TEXT NOT NULL DEFAULT '',
+    resolved_option TEXT NOT NULL DEFAULT '',
+    escalated INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'cascade',
+    created_at_us INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_conformal_calibration_scope_created
+    ON conformal_calibration_samples(scope_uri, created_at_us);
 """
 
 
@@ -376,16 +392,25 @@ def resolve_conformal_calibration(
     cold_start_q_hat = float(policy["cold_start_q_hat"])
     inherit_org = bool(policy["inherit_org_calibration"])
 
-    scores_map = calibration_scores_by_scope or {}
+    scores_map: Mapping[str, Sequence[float]] | None = calibration_scores_by_scope
     target_scope = layers[-1]
     candidate_layers = [target_scope]
     if inherit_org and len(layers) > 3:
         # Walk project -> org ancestors (indices 3, 2) without leaking across orgs or default
         candidate_layers.extend(reversed(layers[2:-1]))
 
-    local_scores = list(scores_map.get(target_scope) or ())
+    def _layer_scores(layer_uri: str) -> list[float]:
+        if scores_map is not None:
+            return [float(s) for s in (scores_map.get(layer_uri) or ())]
+        rows = conn.execute(
+            "SELECT nonconformity FROM conformal_calibration_samples WHERE scope_uri = ? ORDER BY created_at_us DESC LIMIT 500",
+            (layer_uri,),
+        ).fetchall()
+        return [float(r[0]) for r in rows]
+
+    local_scores = _layer_scores(target_scope)
     for candidate in candidate_layers:
-        cand_scores = [float(s) for s in (scores_map.get(candidate) or ())]
+        cand_scores = local_scores if candidate == target_scope else _layer_scores(candidate)
         if len(cand_scores) >= min_samples:
             q_hat = split_conformal_quantile(cand_scores, alpha=alpha)
             return {
@@ -406,6 +431,198 @@ def resolve_conformal_calibration(
         "alpha": alpha,
         "sample_count": len(local_scores),
         "q_hat": cold_start_q_hat,
+    }
+
+
+def record_conformal_calibration_sample(
+    conn: sqlite3.Connection,
+    *,
+    scope_uri: str,
+    nonconformity: float,
+    d1_selected: str = "",
+    resolved_option: str = "",
+    escalated: bool = False,
+    source: str = "cascade",
+    sample_id: str | None = None,
+) -> dict[str, Any]:
+    """Persist one observed nonconformity sample for closed-loop split-conformal calibration."""
+    from .approval_receipts import assert_secret_free
+
+    layers = scope_ancestry(scope_uri)
+    canonical_scope = layers[-1]
+    if isinstance(nonconformity, bool) or not isinstance(nonconformity, (int, float)):
+        raise ValueError("nonconformity must be a finite float in [0.0, 1.0]")
+    score = float(nonconformity)
+    if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+        raise ValueError("nonconformity must be in [0.0, 1.0]")
+
+    d1_str = str(d1_selected or "").strip()[:120]
+    res_str = str(resolved_option or "").strip()[:120]
+    src_str = str(source or "cascade").strip()[:64] or "cascade"
+    assert_secret_free(
+        {"scope_uri": canonical_scope, "d1_selected": d1_str, "resolved_option": res_str, "source": src_str},
+        "conformal_sample",
+    )
+    now_us = int(time.time() * 1_000_000)
+    sid = str(sample_id or "").strip() or (
+        f"cs-{_canonical_sha256({'scope': canonical_scope, 'score': round(score, 6), 'd1': d1_str, 'res': res_str, 't': now_us})[:24]}"
+    )
+    with conn:
+        conn.execute(
+            """
+            INSERT INTO conformal_calibration_samples (
+                sample_id, scope_uri, nonconformity, d1_selected, resolved_option, escalated, source, created_at_us
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sample_id) DO UPDATE SET
+                nonconformity = excluded.nonconformity,
+                d1_selected = excluded.d1_selected,
+                resolved_option = excluded.resolved_option,
+                escalated = excluded.escalated,
+                source = excluded.source,
+                created_at_us = excluded.created_at_us
+            """,
+            (sid, canonical_scope, score, d1_str, res_str, 1 if escalated else 0, src_str, now_us),
+        )
+    return {
+        "sample_id": sid,
+        "scope_uri": canonical_scope,
+        "nonconformity": score,
+        "d1_selected": d1_str,
+        "resolved_option": res_str,
+        "escalated": bool(escalated),
+        "source": src_str,
+    }
+
+
+def _evaluate_replay_escalation_reduction(
+    replay_probabilities: Sequence[Mapping[str, float]],
+    *,
+    baseline_q_hat: float,
+    calibrated_q_hat: float,
+) -> dict[str, Any]:
+    total = len(replay_probabilities)
+    base_esc = sum(1 for probs in replay_probabilities if build_conformal_set(probs, baseline_q_hat)["escalate"])
+    cal_esc = sum(1 for probs in replay_probabilities if build_conformal_set(probs, calibrated_q_hat)["escalate"])
+    base_rate = (base_esc / total) if total else 0.0
+    cal_rate = (cal_esc / total) if total else 0.0
+    reduction = ((base_esc - cal_esc) / base_esc) if base_esc > 0 else 0.0
+    return {
+        "total": total,
+        "baseline_escalations": base_esc,
+        "calibrated_escalations": cal_esc,
+        "baseline_escalation_rate": round(base_rate, 4),
+        "calibrated_escalation_rate": round(cal_rate, 4),
+        "escalation_reduction_ratio": round(reduction, 4),
+    }
+
+
+def recalibrate_scope_conformal_policy(
+    conn: sqlite3.Connection,
+    raw: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Ingest calibration samples, recompute q_hat, evaluate replay impact, and apply/propose safely."""
+    from .approval_receipts import assert_secret_free
+
+    if not isinstance(raw, Mapping):
+        raise ValueError("recalibration payload must be a mapping")
+    assert_secret_free(dict(raw), "conformal_recalibration")
+
+    scope_uri = str(raw.get("scope_uri") or "default").strip() or "default"
+    canonical_scope = scope_ancestry(scope_uri)[-1]
+    tier = scope_tier(canonical_scope)
+    high_stakes = bool(raw.get("high_stakes", False))
+
+    ingested_count = 0
+    raw_samples = raw.get("samples")
+    if raw_samples is not None:
+        if not isinstance(raw_samples, (list, tuple)):
+            raise ValueError("samples must be a sequence")
+        for idx, item in enumerate(raw_samples[:500]):
+            if isinstance(item, Mapping):
+                record_conformal_calibration_sample(
+                    conn,
+                    scope_uri=canonical_scope,
+                    nonconformity=item.get("nonconformity"),  # type: ignore[arg-type]
+                    d1_selected=str(item.get("d1_selected") or ""),
+                    resolved_option=str(item.get("resolved_option") or ""),
+                    escalated=bool(item.get("escalated", False)),
+                    source=str(item.get("source") or "recalibrate"),
+                    sample_id=str(item.get("sample_id") or "") or f"recal-{_canonical_sha256({'s': canonical_scope, 'i': idx, 't': time.time_ns()})[:20]}",
+                )
+            else:
+                record_conformal_calibration_sample(
+                    conn,
+                    scope_uri=canonical_scope,
+                    nonconformity=item,  # type: ignore[arg-type]
+                    source="recalibrate",
+                    sample_id=f"recal-{_canonical_sha256({'s': canonical_scope, 'i': idx, 't': time.time_ns()})[:20]}",
+                )
+            ingested_count += 1
+
+    eff_before = resolve_effective_scope_standards(conn, canonical_scope)
+    baseline_q_hat = float((eff_before.get("conformal_policy") or _DEFAULT_CONFORMAL_POLICY)["cold_start_q_hat"])
+    calibration = resolve_conformal_calibration(conn, canonical_scope, high_stakes=high_stakes)
+    calibrated_q_hat = float(calibration["q_hat"])
+
+    replay_summary: dict[str, Any] | None = None
+    raw_replay = raw.get("replay_probabilities")
+    if raw_replay is not None:
+        if not isinstance(raw_replay, (list, tuple)):
+            raise ValueError("replay_probabilities must be a sequence of mappings")
+        replay_summary = _evaluate_replay_escalation_reduction(
+            raw_replay,
+            baseline_q_hat=baseline_q_hat,
+            calibrated_q_hat=calibrated_q_hat,
+        )
+
+    proposal: dict[str, Any] | None = None
+    applied_sha256 = ""
+    want_apply = bool(raw.get("apply", False))
+    if calibration["cold_start"]:
+        status = "cold_start_insufficient_samples"
+    elif want_apply:
+        if tier in _AUTO_APPLY_TIERS:
+            row = conn.execute(
+                "SELECT profile_json FROM scope_standards_profiles WHERE scope_uri = ?",
+                (canonical_scope,),
+            ).fetchone()
+            existing_layer = json.loads(row[0]) if row is not None else None
+            merged = _merge_scope_patch(existing_layer, {"conformal_policy": {"cold_start_q_hat": calibrated_q_hat}}, canonical_scope)
+            eff_after = upsert_scope_standards(conn, merged)
+            applied_sha256 = str(eff_after.get("content_sha256") or "")
+            status = "recalibrated_applied"
+        else:
+            proposal = propose_scope_standard_adaptation(
+                conn,
+                {
+                    "scope_uri": canonical_scope,
+                    "patch": {"conformal_policy": {"cold_start_q_hat": calibrated_q_hat}},
+                    "rationale": f"Closed-loop conformal recalibration (n={calibration['sample_count']}, q_hat={calibrated_q_hat:.4f}).",
+                    "d1_singleton": True,
+                },
+            )
+            status = "pending_ratification"
+    else:
+        status = "recalibrated_advisory"
+
+    return {
+        "schema": CONFORMAL_RECALIBRATION_SCHEMA,
+        "scope_uri": canonical_scope,
+        "tier": tier,
+        "status": status,
+        "ingested_samples": ingested_count,
+        "baseline_q_hat": baseline_q_hat,
+        "calibrated_q_hat": calibrated_q_hat,
+        "calibration": calibration,
+        "replay_summary": replay_summary,
+        "applied_sha256": applied_sha256,
+        "proposal": proposal,
+        "authority": "ADVISORY",
+        "advisory_only": True,
+        "grants_authority": False,
+        "grants_merge_authority": False,
+        "grants_lease_authority": False,
     }
 
 

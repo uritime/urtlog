@@ -270,6 +270,7 @@ _REQUIRED_TABLES = frozenset(
         "contract_usage",
         "scope_standards_profiles",
         "scope_standard_proposals",
+        "conformal_calibration_samples",
         "ticket_briefs",
         "schema_quarantine",
     }

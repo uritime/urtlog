@@ -21,6 +21,7 @@ from .uribus_scope_standards import (
     TICKET_BRIEF_SCHEMA,
     _canonical_sha256,
     propose_scope_standard_adaptation,
+    recalibrate_scope_conformal_policy,
     resolve_effective_scope_standards,
     upcast_ticket_envelope,
     upsert_scope_standards,
@@ -36,6 +37,9 @@ SCOPE_SUMMARY = "proc://uribus/scope/summary"
 TICKET_PREPROCESS = "proc://uribus/ticket/preprocess"
 TICKET_BRIEF_GET = "proc://uribus/ticket/brief/get"
 AUDIT_FLUCTUATIONS = "proc://uribus/audit/fluctuations"
+TRIZ_BRIDGE = "proc://uribus/triz/bridge"
+DECISION_CASCADE = "proc://uribus/decision/cascade"
+CONFORMAL_RECALIBRATE = "proc://uribus/conformal/recalibrate"
 
 SCOPE_PREPROCESS_URIBUS_HANDLERS: tuple[str, ...] = (
     SCOPE_STANDARDS_SET,
@@ -45,6 +49,9 @@ SCOPE_PREPROCESS_URIBUS_HANDLERS: tuple[str, ...] = (
     TICKET_PREPROCESS,
     TICKET_BRIEF_GET,
     AUDIT_FLUCTUATIONS,
+    TRIZ_BRIDGE,
+    DECISION_CASCADE,
+    CONFORMAL_RECALIBRATE,
 )
 
 SCHEMA = """
@@ -458,6 +465,8 @@ def _get_ticket_brief(facade: Any, args: Mapping[str, Any]) -> dict[str, Any]:
 
 def register_scope_preprocessing_handlers(facade: Any, ctx_resolver: Callable[[Any], AccessContext]) -> None:
     """Register scope standards, ticket preprocessing, and continuous fluctuation audit routes on UriBus."""
+    from .uribus_triz_bridge import decision_cascade_advise, triz_bridge_advise
+
     bus = facade.uribus
     ops_roles = ("ops", "admin", "system")
     read_roles = ("ops", "admin", "system", "assistant")
@@ -470,6 +479,9 @@ def register_scope_preprocessing_handlers(facade: Any, ctx_resolver: Callable[[A
         (TICKET_PREPROCESS, read_roles, lambda a, e: preprocess_ticket_context(facade, ctx_resolver(e), dict(a))),
         (TICKET_BRIEF_GET, discover_roles, lambda a, e: _get_ticket_brief(facade, dict(a))),
         (AUDIT_FLUCTUATIONS, discover_roles, lambda a, e: audit_traffic_fluctuations(facade, ctx_resolver(e), dict(a))),
+        (TRIZ_BRIDGE, read_roles, lambda a, e: triz_bridge_advise(facade, ctx_resolver(e), dict(a))),
+        (DECISION_CASCADE, read_roles, lambda a, e: decision_cascade_advise(facade, ctx_resolver(e), dict(a))),
+        (CONFORMAL_RECALIBRATE, read_roles, lambda a, e: recalibrate_scope_conformal_policy(facade.store.conn, dict(a))),
     )
     for uri, roles, handler in specs:
         bus.register_handler(uri, handler, allowed_roles=roles, sensitivity="internal", store_result_in_vault=False)
@@ -477,7 +489,9 @@ def register_scope_preprocessing_handlers(facade: Any, ctx_resolver: Callable[[A
 
 __all__ = [
     "AUDIT_FLUCTUATIONS",
+    "CONFORMAL_RECALIBRATE",
     "CONTINUOUS_AUDIT_SCHEMA",
+    "DECISION_CASCADE",
     "SCHEMA",
     "SCOPE_PREPROCESS_URIBUS_HANDLERS",
     "SCOPE_STANDARDS_GET",
@@ -486,6 +500,7 @@ __all__ = [
     "SCOPE_SUMMARY",
     "TICKET_BRIEF_GET",
     "TICKET_PREPROCESS",
+    "TRIZ_BRIDGE",
     "advise_drift_with_d1",
     "audit_traffic_fluctuations",
     "classify_ticket_anomaly",

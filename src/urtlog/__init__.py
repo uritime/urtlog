@@ -171,6 +171,14 @@ from .uribus import (
     subject_matches,
     uri_matches,
 )
+from .http_bridge import (
+    DynamicUrtHttpAsgiMiddleware,
+    ServiceTelemetryBridge,
+    UrtRecorderBridge,
+    normalize_http_path,
+    resolve_asgi_http_uri,
+    resolve_http_uri,
+)
 from .uribus_bridge import DynamicUriBusAsgiMiddleware, UriBusBridge
 from .uribus_client import (
     UriBusAsgiMiddleware,
@@ -339,11 +347,17 @@ __all__ = [
     "register_contract_handlers",
     "validate_subdelegation_attenuation",
     "DynamicUriBusAsgiMiddleware",
+    "DynamicUrtHttpAsgiMiddleware",
+    "ServiceTelemetryBridge",
+    "UrtRecorderBridge",
     "UriBusAsgiMiddleware",
     "UriBusBridge",
     "UriBusClient",
     "UriBusConfig",
     "build_client_uribus_record",
     "flush_jsonl_to_uribus",
+    "normalize_http_path",
+    "resolve_asgi_http_uri",
+    "resolve_http_uri",
     "resolve_uribus_config",
 ]

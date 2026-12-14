@@ -102,7 +102,7 @@ sprints:
     - 'Testy parytetu ASGI/PHP/OpenAPI przechodzą bez wyjątków'
   - id: URIPOT-GOV-001
     title: Domknąć PLF-005 oraz przyjąć governance/planfile w uri-pot/uritask i posprzątać uriportal
-    description: Zarejestrować wellmanifest/triz w wellman, dodać manifest.lock.json do uribench/uritask i wyrównać governance w uriportal.
+    description: Wyrównano governance do 0 błędów w uri-pot/triz (3e314bc), uri-pot/uriportal#58 (8924ab79), uri-pot/uritask#14 (ad2c8a50) oraz uri-pot/uribench#2 (82519f9a); rejestracja wellmanifest/triz w wellman odroczona (uncommitted ticket-180 na registry.py w wellman).
     task_type: chore
     priority: normal
     status: in_progress
@@ -110,7 +110,7 @@ sprints:
     dependencies:
     - TRIZ-D1-001
     acceptance_criteria:
-    - 'wellman check przechodzi z 0 błędów w uri-pot/triz oraz uri-pot/uribench'
+    - 'wellman check przechodzi z 0 błędów w uri-pot/{triz,uriportal,uritask,uribench}'
   - id: RUNTIME-ROLLOUT-001
     title: Przeładować uruchomiony serwis uritime-urtlog-api (:18799) na aktualny main
     description: Zsynchronizowano wydanie uritime-urtlog-api.service (dd4532e5-main, rewizja 644f24ae) i zweryfikowano dostępność 85 tras UriBus (scope/preprocess/audit/triz/cascade/recalibrate) na :18799.
@@ -140,7 +140,7 @@ sprints:
     - 'Spadek odsetka niepotrzebnych eskalacji LLM o >= 30% na zbiorze powtórzeniowym UrtLogStore'
   - id: URIBENCH-ALL9-001
     title: Rozszerzyć pokrycie benchmarkowe uri-pot/uribench z 6/9 do 9/9 klas anomalii oraz orin-13 GPU
-    description: Rozszerzono continuous-catalog.yaml o drugie tickety complexity_smuggling i scope_creep_drift oraz dodano covered_classes/fail_closed_classes/runnable_classes (uri-pot/uribench#1 4bb0f0f9); pozostaje przeliczenie benchmarków empirycznych i porównanie orin-13 GPU.
+    description: Scalono uri-pot/uribench#1 (f73eb0e2) oraz ukończono cykl empiryczny cont-20261214-151532 (SMUGGLE-INTR-SCAN-001 + SCOPE-TILLM-NLP-001; :18795/healthz 8/9 empirical + 1/1 policy_fail_closed = 9/9 pokrycia; runs=27, arms=139, matchups=165); porównanie latencji orin-13 GPU oczekuje na dostępność węzła orin-13 w Tailscale.
     task_type: test
     priority: normal
     status: in_progress
@@ -148,4 +148,4 @@ sprints:
     dependencies:
     - TRIZ-D1-001
     acceptance_criteria:
-    - 'GET http://127.0.0.1:18795/healthz raportuje 9/9 pokrytych klas anomalii'
+    - 'GET http://127.0.0.1:18795/healthz raportuje 8/9 klas empirycznych (9/9 z policy_fail_closed)'

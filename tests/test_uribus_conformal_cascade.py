@@ -312,3 +312,116 @@ def test_escalation_rejects_secret_bearing_signals() -> None:
             candidate_options=["CLARIFY"],
             post_json=lambda *_a: {},
         )
+
+
+def test_advise_drift_with_d1_uses_single_question_by_default_and_derives_fit_score(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_questions: list[list[str]] = []
+
+    def _post(_origin: str, _path: str, payload: dict[str, Any], _timeout: float) -> dict[str, Any]:
+        qids = [str(q["id"]) for q in (payload.get("questions") or ())]
+        seen_questions.append(qids)
+        probs: dict[str, dict[str, float]] = {
+            "drift_action": {
+                "upcast_with_preserved_ext": 0.90,
+                "propose_scope_alias_update": 0.04,
+                "quarantine_and_draft_rule": 0.02,
+                "halt_environment_defect": 0.01,
+                "CLARIFY": 0.02,
+                "NO_MATCH": 0.01,
+            }
+        }
+        if "confidence_tier" in qids:
+            probs["confidence_tier"] = {"1": 0.02, "2": 0.03, "3": 0.15, "4": 0.65, "5": 0.15}
+        return {"model": "d1:3b", "probabilities": probs}
+
+    monkeypatch.setattr("urtlog.decision._post_loopback_json", _post)
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade = _facade(tmp_path, store, reg)
+        ctx = access_context()
+        fast = advise_drift_with_d1(
+            facade,
+            ctx,
+            scope_uri="scope://github/acme/app",
+            drift_signals=[{"code": "UNMAPPED_FIELDS"}],
+            context_summary={"anomaly_class": "contract_or_schema_drift"},
+            effective_profile={},
+        )
+        two_q = advise_drift_with_d1(
+            facade,
+            ctx,
+            scope_uri="scope://github/acme/app",
+            drift_signals=[{"code": "UNMAPPED_FIELDS"}],
+            context_summary={"anomaly_class": "contract_or_schema_drift"},
+            effective_profile={},
+            include_confidence_tier=True,
+        )
+
+    assert seen_questions == [["drift_action"], ["drift_action", "confidence_tier"]]
+    assert fast["selected_option"] == "upcast_with_preserved_ext"
+    assert fast["fit_score"] == "5"
+    assert two_q["selected_option"] == "upcast_with_preserved_ext"
+
+
+def test_preprocess_ticket_auto_records_deepseek_teacher_sample_and_honors_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "urtlog.decision._post_loopback_json",
+        lambda *_a: _d1_reply(
+            {
+                "upcast_with_preserved_ext": 0.45,
+                "propose_scope_alias_update": 0.40,
+                "quarantine_and_draft_rule": 0.15,
+                "halt_environment_defect": 0.0,
+                "CLARIFY": 0.0,
+                "NO_MATCH": 0.0,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        "urtlog.uribus_ticket_preprocess.escalate_drift_to_deepseek",
+        lambda **_kw: {"status": "escalated", "selected_option": "propose_scope_alias_update"},
+    )
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade = _facade(tmp_path, store, reg)
+        ctx = access_context()
+        scope_uri = "scope://github/acme/pre-cal"
+
+        opted_out = facade.uribus_call(
+            ctx,
+            {
+                "uri": "proc://uribus/ticket/preprocess",
+                "arguments": {
+                    "scope_uri": scope_uri,
+                    "ticket": {"issue_id": "CAL-1", "lane_state": "weird_state"},
+                    "consult_d1": True,
+                    "escalate_to_llm": True,
+                    "auto_record_teacher_sample": False,
+                },
+            },
+        )["result"]
+        assert opted_out["d1_advice"]["llm_escalation"]["status"] == "escalated"
+        assert "calibration_sample" not in opted_out["d1_advice"]
+
+        recorded = facade.uribus_call(
+            ctx,
+            {
+                "uri": "proc://uribus/ticket/preprocess",
+                "arguments": {
+                    "scope_uri": scope_uri,
+                    "ticket": {"issue_id": "CAL-2", "lane_state": "weird_state"},
+                    "consult_d1": True,
+                    "escalate_to_llm": True,
+                },
+            },
+        )["result"]
+        sample = recorded["d1_advice"]["calibration_sample"]
+        assert sample["source"] == "deepseek_teacher"
+        assert sample["resolved_option"] == "propose_scope_alias_update"
+        cnt = store.conn.execute(
+            "SELECT COUNT(*) FROM conformal_calibration_samples WHERE scope_uri = ?",
+            (scope_uri,),
+        ).fetchone()[0]
+        assert cnt == 1

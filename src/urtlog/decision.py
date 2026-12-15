@@ -1,8 +1,8 @@
-"""Fast, fail-closed decision advisor using local Liquid AI D1 (`d1:3b` / `d1-ultra`) over URTLog + UnifiedRegistry.
+"""Fast, fail-closed decision advisor using local Liquid AI D1 (`d1:2b` / `d1:3b` / `d1-ultra`) over URTLog + UnifiedRegistry.
 
 Key invariants (aligned with `heyasa/resource_decisions.py` & `subllm/decisions.py`):
 - Literal loopback HTTP origin only (no environment proxy, no redirects, no silent fallback to chat models).
-- Exhaustive decision model allowlist (`d1:3b`, `d1-ultra`).
+- Exhaustive decision model allowlist (`d1:2b`, `d1:3b`, `d1-ultra`).
 - Mandatory abstention choices (`NO_MATCH`, `CLARIFY`, `PLAN_REQUIRED`).
 - Strict probability distribution validation (`sum(p) ≈ 1.0`, unique winner).
 - Model selection is strictly ADVISORY — never grants execution authority; every decision is logged as an
@@ -29,7 +29,7 @@ from .registry import UnifiedRegistry
 from .security import AccessContext
 from .store import UrtLogStore
 
-DECISION_MODELS = frozenset({"d1:3b", "d1-ultra"})
+DECISION_MODELS = frozenset({"d1:2b", "d1:3b", "d1-ultra"})
 SUPPORTED_QUESTION_TYPES = frozenset({"choice", "score", "noul"})
 
 
@@ -183,6 +183,48 @@ def _normalize_decision_question(item: Any, seen_ids: set[str]) -> tuple[dict[st
     return {"id": qid, "type": qtype, "question": prompt[:600], "options": normalized_opts}, expected
 
 
+def _system_one_2b(post, origin, payload, timeout):
+    """Adapt validated URTLog questions to llama.cpp's native System One protocol."""
+    spec = {}
+    for q in payload["questions"]:
+        kind, opts = q["type"], q["options"]
+        question = {"type": kind, "instructions": q["question"]}
+        if kind == "choice":
+            question["criteria"] = opts if isinstance(opts, dict) else {k: k for k in opts}
+        elif kind == "score":
+            question["criteria"] = list(opts.values()) if isinstance(opts, dict) else opts
+        spec[q["id"]] = question
+    state = payload["state"]
+    body = {"model": "d1:2b", "state": state if isinstance(state, str) else json.dumps(
+        state, sort_keys=True, ensure_ascii=False, allow_nan=False), "questions": spec}
+    response = post(origin, "/v1/systemone", body, timeout)
+    if not isinstance(response, Mapping) or response.get("model") != "d1:2b" or response.get("error"):
+        raise ValueError("unexpected System One provider response")
+    answers = response.get("answers")
+    if not isinstance(answers, Mapping) or set(answers) != set(spec):
+        raise ValueError("wrong System One question set")
+    distributions = {}
+    for q in payload["questions"]:
+        name, kind, opts = q["id"], q["type"], q["options"]
+        item = answers[name]
+        if not isinstance(item, Mapping) or item.get("type") != kind:
+            raise ValueError("wrong System One answer type")
+        if kind == "noul":
+            value = item.get("noul")
+            if type(value) not in (int, float) or not 0 <= value <= 1:
+                raise ValueError("invalid noul probability")
+            scores = {"true": value, "false": 1 - value}
+        elif kind == "score":
+            raw = _validate_probabilities(item.get("probabilities"), {str(i) for i in range(len(opts))})
+            scores = {key: raw[str(i)] for i, key in enumerate(opts)}
+        else:
+            scores = _validate_probabilities(item.get("probabilities"), set(opts))
+            if scores.get(item.get("choice")) != max(scores.values()):
+                raise ValueError("choice disagrees with scores")
+        distributions[name] = scores
+    return {"probabilities": distributions}
+
+
 class UrtDecisionAdvisor:
     """Grounded decision advisor combining `UrtLogStore` brief + `UnifiedRegistry` + local Liquid AI D1."""
 
@@ -204,6 +246,14 @@ class UrtDecisionAdvisor:
             raise ValueError(f"unsupported local decision model '{model}'; allowed: {sorted(DECISION_MODELS)}")
         if transport not in {"oqllm", "ollama-systemone"}:
             raise ValueError(f"unsupported decision transport: {transport}")
+        if model == "d1:2b":
+            configured = os.environ.get("URTLOG_D1_2B_URL")
+            if not configured:
+                raise ValueError("d1:2b requires a configured local URTLOG_D1_2B_URL")
+            pinned = _validate_loopback_origin(configured)
+            if base_url and _validate_loopback_origin(base_url) != pinned:
+                raise ValueError("d1:2b endpoint differs from the configured origin")
+            base_url, transport = pinned, "ollama-systemone"
         self.store = store
         self.registry = registry
         self.catalog = catalog
@@ -214,6 +264,11 @@ class UrtDecisionAdvisor:
         default_url = oqllm_origin() if transport == "oqllm" else ollama_origin()
         self.origin = _validate_loopback_origin(base_url or default_url)
         self._post_json = post_json if post_json is not None else _post_loopback_json
+
+    def _request_decision(self, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        if self.model == "d1:2b":
+            return _system_one_2b(self._post_json, self.origin, payload, timeout)
+        return self._post_json(self.origin, "/v1/decide", payload, timeout)
 
     def build_decision_context(
         self,
@@ -335,7 +390,7 @@ class UrtDecisionAdvisor:
             return {**base_result, "reason": "empty_registry_candidates"}
 
         try:
-            if self.transport == "oqllm":
+            if self.transport == "oqllm" or self.model == "d1:2b":
                 payload = {
                     "model": self.model,
                     "offline": True,
@@ -354,7 +409,7 @@ class UrtDecisionAdvisor:
                         }
                     ],
                 }
-                reply = self._post_json(self.origin, "/v1/decide", payload, timeout_seconds)
+                reply = self._request_decision(payload, timeout_seconds)
                 raw_probs = (reply.get("probabilities") or {}).get("selected_operation")
                 scores = _validate_probabilities(raw_probs, expected_opts)
             else:
@@ -518,7 +573,7 @@ class UrtDecisionAdvisor:
             "questions": normalized_questions,
         }
         try:
-            reply = self._post_json(self.origin, "/v1/decide", req_payload, timeout_seconds)
+            reply = self._request_decision(req_payload, timeout_seconds)
             raw_probs_map = reply.get("probabilities")
             if not isinstance(raw_probs_map, Mapping):
                 raise ValueError("decision response missing probabilities map")

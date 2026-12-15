@@ -1,0 +1,74 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-253",
+  "summary": "Support explicit offline D1 2B decisions through a local System One provider",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-253/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/decision.py",
+    "tests/test_d1_systemone.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "074f3f5b4544867abb60930c4d00564491b0ddde",
+    "targetBranch": "main",
+    "outcome": "Support verified local d1:2b on the UriBus advisory route, preserve existing callers and reject absent configuration, provider mismatch or malformed responses.",
+    "nonGoals": [
+      "No authority changes, automatic merges, credential access, or unrelated worktree changes."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 24,
+    "budgets": {
+      "maxAffectedComponents": 1,
+      "maxImplementationFiles": 2,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Support verified local d1:2b on the UriBus advisory route, preserve existing callers and reject absent configuration, provider mismatch or malformed responses.",
+      "components": [
+        {
+          "name": "d1-2b-systemone",
+          "paths": [
+            "src/urtlog/decision.py",
+            "tests/test_d1_systemone.py"
+          ]
+        }
+      ],
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "responsibilityChanges": false,
+      "rollback": "Revert this ticket through protected review.",
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      }
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python -m pytest -q tests/test_d1_systemone.py",
+          "./project/governance-check.sh --base main --head HEAD"
+        ],
+        "evidence": "Advisory selection, failure and boundary tests pass under Wellman. OneDev and Validator independently check the frozen pull request."
+      }
+    ]
+  }
+}

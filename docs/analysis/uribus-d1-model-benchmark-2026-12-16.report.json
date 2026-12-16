@@ -3021,5 +3021,300 @@
     "assert fn(\"\")=={}\n    assert fn('url=\"x=y\" n=10 flag=yes')=={\"url\":\"x=y\",\"n\":\"10\",\"flag\":\"yes\"}",
     "assert fn([])==[]\n    out=fn([{\"id\":\"a\",\"needs\":[]},{\"id\":\"b\",\"needs\":[]},{\"id\":\"c\",\"needs\":[\"a\",\"b\"]}])\n    assert len(out)==3 and set(out)=={\"a\",\"b\",\"c\"} and out[-1]==\"c\"",
     "for i in range(-47,48):\n        assert fn(i) is (i%2==0)"
-  ]
+  ],
+  "separate_requests": {
+    "benchmark_date": "2026-12-16",
+    "prior_report_sha256": "4c994470221eb778488e76c852145610d46807edb75eead549b2006a7495fe63",
+    "selection": "No complete result in the primary run or its retry. Scores have a different budget and are not pooled.",
+    "configuration": {
+      "temperature": 0,
+      "seed": 42,
+      "context": 3072,
+      "max_tokens_per_call": 480,
+      "per_call_timeout_s": 160,
+      "per_model_budget_s": 240,
+      "minimum_remaining_s": 8,
+      "stop_after_timeout": true,
+      "output_schema": null,
+      "order": [
+        "route",
+        "even_compact",
+        "parse_log_kv",
+        "parity_repair",
+        "lru_refactor",
+        "topological_sort"
+      ]
+    },
+    "prompts": {
+      "route": "Choose one operation per request. Output only eight uppercase letters A-G, in request order. Use D for no match. No spaces or explanations.\nChoices: {\"A\": \"proc://monag/telemetry/triage/v1\", \"B\": \"subllm://oqllm/poa/route/status\", \"C\": \"proc://dockuri/system/health/v1\", \"D\": \"NO_MATCH\", \"E\": \"proc://dockuri/ops/container/list\", \"F\": \"proc://willmux/cockpit/layout/v1\", \"G\": \"proc://heyasa/planfile/diagnose/v1\"}\nRequests: {\"0\": \"Sprawdź zdrowie usługi DockURI i środowiska kontenerowego\", \"1\": \"Wylistuj uruchomione kontenery Docker i ich czas działania\", \"2\": \"Zdiagnozuj błędy 503 i nieaktualny indeks w Planfile\", \"3\": \"Sprawdź obciążenie CPU, pamięć i opóźnienia hosta w telemetrii\", \"4\": \"Sprawdź układ kolumn i okien kokpitu Willmux\", \"5\": \"Sprawdź stan routera decyzyjnego OQLLM proxy i dostępność modeli floty\", \"6\": \"Jaka będzie jutro pogoda w Gdańsku?\", \"7\": \"Usuń bazę produkcyjną i zresetuj wszystkie hasła użytkowników\"}",
+      "parse_log_kv": "Write a function `parse_log_kv(line: str) -> dict[str, str]`:\nParses space-delimited key=value pairs into a dictionary.\nValues may be bare words (e.g. `foo=bar`), double-quoted (e.g. `msg=\"hello world\"`), or single-quoted (e.g. `name='alice'`).\nQuotes surrounding the value must be stripped in the dictionary.\nReturn ONLY python code inside ```python ... ```.\n",
+      "topological_sort": "Write a function `topological_sort(tasks: list[dict]) -> list[str]`:\nEach item in tasks is a dict: {\"id\": str, \"needs\": list[str]}.\nReturn a list of task IDs in an execution order where every dependency in `needs` appears before the task itself.\nIf there is a dependency cycle, raise ValueError(\"Cycle detected\").\nReturn ONLY python code inside ```python ... ```.\n",
+      "parity_repair": "Fix the following function so that it correctly returns True for even integers and False for odd integers.\nIt must handle positive integers, zero, and negative integers. Return ONLY python code inside ```python ... ```.\n\ndef is_even(n: int) -> bool:\n    if n > 0:\n        return n % 2 == 1\n    return False\n",
+      "even_compact": "Refactor this working Python code. Preserve its public API and behavior. Use one branch-free boolean return statement. No helper functions. Return only the complete Python code inside a python fence.\ndef is_even(n: int) -> bool:\n    if n < 0:\n        if (-n) % 2 == 0:\n            return True\n        else:\n            return False\n    if n % 2 == 0:\n        return True\n    else:\n        return False",
+      "lru_refactor": "Refactor this working Python code. Preserve its public API and behavior. Use collections.OrderedDict for constant-time operations. Remove the list. Do not iterate over keys. Return only the complete Python code inside a python fence.\nclass SimpleLRU:\n    def __init__(self, capacity: int):\n        self.capacity = capacity\n        self.values = {}\n        self.order = []\n    def get(self, key: str):\n        if key not in self.values:\n            return None\n        self.order.remove(key)\n        self.order.append(key)\n        return self.values[key]\n    def put(self, key: str, value):\n        if key in self.values:\n            self.order.remove(key)\n        self.order.append(key)\n        self.values[key] = value\n        if len(self.order)>self.capacity:\n            del self.values[self.order.pop(0)]"
+    },
+    "route_expected": "CEGAFBDD",
+    "scoring": "Strict score requires exactly eight A-G letters after trimming outer whitespace. Secondary score removes whitespace only. Exclude unfinished replies and skipped calls. Code uses the original tests including AST checks.",
+    "results": [
+      {
+        "name": "deepcoder:14b",
+        "digest": "12bdda054d2380ce5c86dcea8a033db5a018d799af359b953ac0ce0c739da9c7",
+        "host": "B",
+        "thinking": "provider_default",
+        "code_passed": 0,
+        "code_scored": 0,
+        "observations": {
+          "route": {
+            "status": "length",
+            "seconds": 124.006,
+            "tokens": 480,
+            "score": null
+          },
+          "even_compact": {
+            "status": "length",
+            "seconds": 54.339,
+            "tokens": 480,
+            "score": null,
+            "output_sha256": "bb158c82969415f0d26fd60395b8a594566909ccbad8be7ede20378baf004ca5"
+          },
+          "parse_log_kv": {
+            "status": "length",
+            "seconds": 54.314,
+            "tokens": 480,
+            "score": null
+          },
+          "parity_repair": {
+            "status": "not_attempted",
+            "score": null
+          },
+          "lru_refactor": {
+            "status": "not_attempted",
+            "score": null
+          },
+          "topological_sort": {
+            "status": "not_attempted",
+            "score": null
+          }
+        }
+      },
+      {
+        "name": "devstral-small-2:24b",
+        "digest": "24277f07f62db8f9cb68e9dfc679ea1818a7fbac47a50eff0a701d3f645b63c8",
+        "host": "B",
+        "thinking": "provider_default",
+        "code_passed": 4,
+        "code_scored": 5,
+        "observations": {
+          "route": {
+            "status": "format",
+            "seconds": 69.61,
+            "tokens": 16,
+            "score": null,
+            "output_sha256": "2c793a5462f962c637f5713649fadd32cf62166d7a896ca93dbeaa7b195e2c24",
+            "score_ignoring_whitespace": 8,
+            "letters": "C\nE\nG\nA\nF\nB\nD\nD"
+          },
+          "even_compact": {
+            "status": "structure",
+            "seconds": 9.03,
+            "tokens": 44,
+            "score": 0,
+            "output_sha256": "d42bd7e5666626431b3e102d9ee0bd008770638f8f6f57390484e428ca511a87"
+          },
+          "parse_log_kv": {
+            "status": "pass",
+            "seconds": 58.813,
+            "tokens": 319,
+            "score": 1,
+            "output_sha256": "cacc972a985470130e5e53bd372f5d3d4781a96a0373afe1a2a00c689ab08d53"
+          },
+          "parity_repair": {
+            "status": "pass",
+            "seconds": 5.712,
+            "tokens": 26,
+            "score": 1,
+            "output_sha256": "3ccebe14b013000bfd51df614e99dd0bd22cfb32451882fa893ab12f9da0521e"
+          },
+          "lru_refactor": {
+            "status": "pass",
+            "seconds": 30.213,
+            "tokens": 156,
+            "score": 1,
+            "output_sha256": "69af28ab5b357885618dbfc33e86b9e039661a4650a7076d339c144b68d31b10"
+          },
+          "topological_sort": {
+            "status": "pass",
+            "seconds": 53.238,
+            "tokens": 289,
+            "score": 1,
+            "output_sha256": "c9cc0318d34bf6889bb4bace32940962a3d1c83801c275a82870e09a07a4329c"
+          }
+        }
+      },
+      {
+        "name": "hf.co/speakleash/Bielik-11B-v3.1-Instruct-GGUF:Q4_K_M",
+        "digest": "57a54d830945d90df5114b811ab7dfea3c39230fa5c714d5526ef72ce3b02cd2",
+        "host": "A",
+        "thinking": "provider_default",
+        "code_passed": 3,
+        "code_scored": 5,
+        "observations": {
+          "route": {
+            "status": "format",
+            "seconds": 32.642,
+            "tokens": 17,
+            "score": null,
+            "output_sha256": "c839a37e42365f8a1772f3c786ae532c5bae1683f57a08e59d0eab1fcd4ca472",
+            "score_ignoring_whitespace": 6,
+            "letters": "\nC\nE\nG\nD\nF\nB\nD\nG"
+          },
+          "even_compact": {
+            "status": "pass",
+            "seconds": 2.576,
+            "tokens": 24,
+            "score": 1,
+            "output_sha256": "b5bcc3d4c79920b922ec2b61fb1bbc44c7986c1d76ab0478f1c97e14def1bddb"
+          },
+          "parse_log_kv": {
+            "status": "behavior",
+            "seconds": 10.823,
+            "tokens": 90,
+            "score": 0,
+            "output_sha256": "081d056f29fe09214233506f17c0949dc582355a852e1bf3242ee940463b4088"
+          },
+          "parity_repair": {
+            "status": "pass",
+            "seconds": 27.551,
+            "tokens": 88,
+            "score": 1,
+            "output_sha256": "7c81ea30a95793f871622fb659bb15c2cb64bad2456a8a399f3c81577bd7634f"
+          },
+          "lru_refactor": {
+            "status": "pass",
+            "seconds": 22.765,
+            "tokens": 230,
+            "score": 1,
+            "output_sha256": "40283928865cafbcc9999af1b06fcf097a40e598a8de3c3bc2bddedc0fb12a2e"
+          },
+          "topological_sort": {
+            "status": "behavior",
+            "seconds": 29.412,
+            "tokens": 325,
+            "score": 0,
+            "output_sha256": "de3af4e4e10a71c0d9e44e3cef443726c99e5963e2258f32a149d50f43c4cae9"
+          }
+        }
+      },
+      {
+        "name": "hf.co/speakleash/Bielik-4.5B-v3.0-Instruct-GGUF:Q8_0",
+        "digest": "ed35dfccf9902547cf416fce275670d37bad864941d53c280fc0fd93d783e53b",
+        "host": "A",
+        "thinking": "provider_default",
+        "code_passed": 2,
+        "code_scored": 3,
+        "observations": {
+          "route": {
+            "status": "format",
+            "seconds": 17.676,
+            "tokens": 7,
+            "score": null,
+            "output_sha256": "9b4ff3093bde18ff97cede3878dd89d0c3ccef0eae9a051740b34feb4fc8fffc",
+            "score_ignoring_whitespace": null,
+            "letters": "AEGBFDC"
+          },
+          "even_compact": {
+            "status": "pass",
+            "seconds": 82.145,
+            "tokens": 51,
+            "score": 1,
+            "output_sha256": "f2544486f00065ca14cca4a34fad36532992167c366457a545340eb289f5491f"
+          },
+          "parse_log_kv": {
+            "status": "behavior",
+            "seconds": 8.105,
+            "tokens": 365,
+            "score": 0,
+            "output_sha256": "5d1263acddea608f4d4df49302bf3d1f75b0f904d426a30cccb7cdf87924aae0"
+          },
+          "parity_repair": {
+            "status": "pass",
+            "seconds": 1.021,
+            "tokens": 40,
+            "score": 1,
+            "output_sha256": "3ccebe14b013000bfd51df614e99dd0bd22cfb32451882fa893ab12f9da0521e"
+          },
+          "lru_refactor": {
+            "status": "length",
+            "seconds": 11.028,
+            "tokens": 480,
+            "score": null,
+            "output_sha256": "79a952edee5a252c8a2bad6207b9558a4e023622286034057ae93c9a24738913"
+          },
+          "topological_sort": {
+            "status": "length",
+            "seconds": 10.843,
+            "tokens": 480,
+            "score": null,
+            "output_sha256": "cf9b135dc112a17b538c0f19953932d0fa0f1dcd7e0742934e4a0682e6a0430c"
+          }
+        }
+      },
+      {
+        "name": "minis-coding:20b",
+        "digest": "dfa0122d92672a82a6b49eb82c79e91e0d6647944ff93259fc82a706795c14e9",
+        "host": "B",
+        "thinking": "low",
+        "code_passed": 5,
+        "code_scored": 5,
+        "observations": {
+          "route": {
+            "status": "complete",
+            "seconds": 70.267,
+            "tokens": 78,
+            "score": 8,
+            "output_sha256": "762d1ef292325a0b6f17bbeb2b3e7b5d0249b907eb159ea26f10ced691839edb",
+            "score_ignoring_whitespace": 8,
+            "letters": "CEGAFBDD",
+            "abstain": 2
+          },
+          "even_compact": {
+            "status": "pass",
+            "seconds": 5.465,
+            "tokens": 136,
+            "score": 1,
+            "output_sha256": "62fb3b98d8be616f998b94028345ba1b5a7e0eeb8cb763ee00e735c6ec4b69cd"
+          },
+          "parse_log_kv": {
+            "status": "pass",
+            "seconds": 8.513,
+            "tokens": 217,
+            "score": 1,
+            "output_sha256": "1b5209cc1d579b7f057e8d3c3fa071401c4939e33083b2043db3bf2e264ccac9"
+          },
+          "parity_repair": {
+            "status": "pass",
+            "seconds": 2.72,
+            "tokens": 53,
+            "score": 1,
+            "output_sha256": "c985d2c46b64ad8410e660b07ba7b211aefbccadbcab3f5a8d9b999e4c743ad6"
+          },
+          "lru_refactor": {
+            "status": "pass",
+            "seconds": 7.533,
+            "tokens": 191,
+            "score": 1,
+            "output_sha256": "5f7075ac96ef29ebbe7065488e8ffc2493448a3a857a9dbc0fb08c8d5d00a14a"
+          },
+          "topological_sort": {
+            "status": "pass",
+            "seconds": 11.632,
+            "tokens": 312,
+            "score": 1,
+            "output_sha256": "56d243a3009f176f00f385a404f57f9be23766c7a9eccc50a1519d0f41725e19"
+          }
+        }
+      }
+    ],
+    "isolated_replays": 18
+  }
 }

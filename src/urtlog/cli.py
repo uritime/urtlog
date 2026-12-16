@@ -445,7 +445,7 @@ def main(argv: list[str] | None = None) -> int:
             from .facts import retry_facts
             results = retry_facts(store, principal=ctx.principal, limit=args.limit)
             print(json.dumps({"facts": results}, indent=2))
-            return int(any("error" in r or r.get("advice") == "pending" for r in results))
+            return int(any("error" in r or r.get("advice") in {"pending", "blocked"} for r in results))
         if args.cmd == "ingest":
             if args.advise_facts and args.source != "reflex":
                 parser.error("--advise-facts requires --source reflex")

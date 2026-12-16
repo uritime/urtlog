@@ -452,3 +452,40 @@ def test_facts_validates_loopback_oqllm_origin_and_normalizes_trailing_slash(tmp
         err = store.get_record(rejected["error_event_id"])
         assert err.metadata["failure_kind"] == "invalid_response"
     assert seen == [("http://127.0.0.1:19437", "/v1/decide")]
+
+
+def test_http_410_is_not_retried_on_same_profile_and_other_facts_continue(tmp_path, monkeypatch):
+    now = [1_800_000_000_000_000_000]
+    monkeypatch.setattr("urtlog.facts.time.time_ns", lambda: now[0])
+    calls = []
+
+    def gone(origin, path, packet, timeout):
+        calls.append(packet["model"])
+        raise HTTPError(origin + path, 410, "private provider message", {}, None)
+
+    with UrtLogStore(tmp_path) as store:
+        first = observe_check(store, sample(), principal="ops", post_json=gone)
+        assert (first["advice"], first["http_status"], first["model"]) == ("blocked", 410, "d1:2b")
+        failed = store.get_record(first["error_event_id"])
+        assert failed.metadata["retry_policy"] == "decision_profile_change"
+        assert "retry_not_before_us" not in failed.metadata
+        assert "private provider message" not in str(failed)
+        queued = observe_check(store, sample(2, operation="dev.build"), principal="ops", defer_advice=True)
+
+    now[0] += 60_000_000_000
+    with UrtLogStore(tmp_path) as store:
+        sent = []
+        next_fact, = retry_facts(store, principal="ops", limit=1, post_json=decisions(sent))
+        assert next_fact["episode"] == queued["episode"]
+        assert calls == ["d1:2b"]
+        assert len(sent) == 1
+        assert retry_facts(store, principal="ops", post_json=gone) == []
+
+        monkeypatch.setenv("URTLOG_OQLLM_URL", "http://127.0.0.1:11438")
+        def changed_profile(origin, path, packet, timeout):
+            assert origin == "http://127.0.0.1:11438"
+            return {"probabilities": {"diagnosis": {k: int(k == "CHECK_PRODUCER") for k in OPTIONS}}}
+
+        retry, = retry_facts(store, principal="ops", post_json=changed_profile)
+        assert (retry["episode"], retry["advice"]) == (first["episode"], "received")
+        assert retry_facts(store, principal="ops", post_json=gone) == []

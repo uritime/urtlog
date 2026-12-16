@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from contextlib import closing
+from hashlib import sha256
+import json
 from pathlib import Path
 
 import pytest
@@ -22,9 +24,91 @@ from urtlog import (
 )
 
 from tests.support import access_context
+from urtlog import registry as registry_module
+from urtlog.dsl import format_utc_us
+from urtlog.polyglot_catalog import PolyglotUriCatalog, ResolvedCapability
+from urtlog.uribus_task_bridge import FACADE_URIBUS_HANDLERS, _resolve_caller_ctx
 
 _ctx = access_context
-from urtlog.uribus_task_bridge import FACADE_URIBUS_HANDLERS, _resolve_caller_ctx
+
+
+def test_uribus_apifit_catalog_uses_fresh_authorized_bindings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 1_798_000_000_000_000
+    valid, disabled, mismatch, absent, untrusted = (
+        f"proc://heyasa/status/{part}/v1" for part in ("inspect", "disabled", "mismatch", "no-binding", "untrusted")
+    )
+    schemas = {"inputSchema": {"type": "object"}, "outputSchema": {"type": "string"}}
+    ctx = _ctx(roles=frozenset({"assistant"}), groups=frozenset({"inspect:read"}))
+    unauthorized = _ctx(roles=frozenset({"assistant"}), groups=frozenset())
+    request = {"uri": "proc://uribus/registry/poa", "arguments": {"view": "apifit"}}
+    catalog = PolyglotUriCatalog()
+
+    def forbidden(*args: object) -> None:
+        pytest.fail("Catalog discovery called an executor")
+
+    def make_snapshot(version: str) -> dict:
+        doc = {
+            "schema": "oqllm.poa.catalog/v1", "issuer": "oqllm/proxy",
+            "declarations": [
+                {"uri": uri, "system": "heyasa", "kind": "proc", "desc": "Inspect",
+                 "effects": ["read"], "aliases": [], "canonical": True, **schemas,
+                 "version": version if uri == valid else "wrong"}
+                for uri in (valid, disabled, mismatch, absent)
+            ],
+        }
+        encoded = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        return {**doc, "revision": "sha256:" + sha256(encoded).hexdigest(),
+                "issued_at": format_utc_us(now), "expires_at": format_utc_us(now + 60_000_000)}
+
+    def register(version: str) -> None:
+        for uri in (valid, mismatch, untrusted):
+            catalog.register_python(uri, forbidden, version=version, effects=("read",),
+                                    required_permissions=("inspect:read",))
+
+    register("1")
+    disabled_binding = ResolvedCapability(
+        uri=disabled, runtime="python", language="python", target="fixture",
+        effects=("read",), handler=forbidden, version="wrong", metadata={"status": "disabled", **schemas},
+    )
+    catalog.register(disabled_binding)
+    monkeypatch.setattr(registry_module, "_utc_now_us", lambda: now)
+    published = make_snapshot("1")
+    monkeypatch.setattr(registry_module, "fetch_poa_catalog", lambda _: published)
+
+    with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:
+        facade = UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg, catalog)
+        reg.upsert(RegistryEntry("untrusted", "uri", untrusted, effects=("read",), metadata=schemas))
+        reg.refresh_poa_catalog()
+        first = facade.uribus_call(ctx, request)["result"]
+        assert first["schema"] == "urtlog.apifit-catalog/v1"
+        assert first["operations"] == [{
+            "id": f"oqllm/proxy:{valid}", "uri": valid, "owner": "oqllm/proxy", "version": "1",
+            "effects": ["read"], "requiredPermissions": ["inspect:read"], "executorState": "available", **schemas,
+        }]
+        assert first["ttlSeconds"] == 60 and first["executionAllowed"] is False
+        fields = {key: value for key, value in first.items() if key != "catalogDigest"}
+        digest = sha256(json.dumps(fields, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+        assert first["catalogDigest"] == "sha256:" + digest
+        assert facade.uribus_call(ctx, request)["result"]["catalogDigest"] == first["catalogDigest"]
+        assert facade.uribus_call(unauthorized, request)["result"]["operations"] == []
+        assert facade.uribus_call(ctx, {"uri": request["uri"]})["result"]["object"] == "poa.registry"
+        assert facade.uribus_call(ctx, {**request, "idempotency_key": "catalog-read"})["ok"] is False
+
+        now += 1_000_000
+        published = make_snapshot("2")
+        reg.refresh_poa_catalog()
+        assert facade.uribus_call(ctx, request)["result"]["operations"] == []
+        catalog = PolyglotUriCatalog()
+        register("2")
+        updated = UrtServiceFacade(store, UrnVault(tmp_path / "vault"), reg, catalog)
+        second = updated.uribus_call(ctx, request)["result"]
+        assert second["operations"][0]["version"] == "2"
+        assert second["catalogDigest"] != first["catalogDigest"]
+
+        now += 60_000_000
+        expired = updated.uribus_call(ctx, request)["result"]
+        assert expired["operations"] == []
+        assert expired["expiresAt"] is None
 
 
 def _seeded_facade(tmp_path: Path, store: UrtLogStore, reg: UnifiedRegistry) -> tuple[UrtServiceFacade, list[dict[str, object]]]:

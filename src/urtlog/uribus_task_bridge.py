@@ -76,6 +76,13 @@ def _dispatch_uribus_decide_d1(facade: Any, ctx: AccessContext, params: dict[str
     return facade.decide_d1(ctx, params)
 
 
+def _dispatch_poa_registry(facade: Any, args: dict[str, Any], envelope: Any) -> dict[str, Any]:
+    view = args.get("view", "poa")
+    if view == "apifit" and envelope.idempotency_key:
+        raise ValueError("ApiFit discovery requires a fresh read without an idempotency key")
+    return facade.poa_registry(_resolve_caller_ctx(envelope), limit=int(args.get("limit", 64)), view=view)
+
+
 def register_facade_uribus_handlers(facade: Any) -> None:
     """Expose unified service/device/app/code operations on UriBus with PLAN->LOG auditing."""
     bus = facade.uribus
@@ -95,7 +102,7 @@ def register_facade_uribus_handlers(facade: Any) -> None:
         ("proc://uribus/delegation/approval/register", ops_roles, lambda a, e: facade.register_approval_receipt(_resolve_caller_ctx(e), dict(a))),
         ("proc://uribus/delegation/approval/revoke", ops_roles, lambda a, e: facade.revoke_approval_receipt(_resolve_caller_ctx(e), dict(a))),
         ("proc://uribus/registry/search", discover_roles, lambda a, e: facade.registry_search(_resolve_caller_ctx(e), dict(a))),
-        ("proc://uribus/registry/poa", discover_roles, lambda a, e: facade.poa_registry(_resolve_caller_ctx(e), limit=int(a.get("limit", 64)))),
+        ("proc://uribus/registry/poa", discover_roles, lambda a, e: _dispatch_poa_registry(facade, a, e)),
         ("proc://uribus/task/plan", read_roles, lambda a, e: facade.task_plan(_resolve_caller_ctx(e), dict(a))),
         ("proc://uribus/task/execute", ops_roles, lambda a, e: facade.task_execute(_resolve_caller_ctx(e), dict(a))),
         ("proc://uribus/task/status", read_roles, lambda a, e: facade.task_status(_resolve_caller_ctx(e), dict(a))),

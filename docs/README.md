@@ -4,6 +4,7 @@ Indeks dokumentacji technicznej i analiz operacyjnych repozytorium `uritime/urtl
 
 ## Zapis i weryfikacja operacji
 
+- [D1 w UriBus i lokalne modele do kodu](analysis/uribus-d1-model-benchmark-2026-12-16.md) — 30 scenariuszy decyzji oraz testy generowania, naprawy i refaktoryzacji kodu dla 31 modeli. [Dane pomiarowe](analysis/uribus-d1-model-benchmark-2026-12-16.report.json).
 - [Pochodzenie zdarzeń i adresy wejścia oraz wyjścia](INFORMATION/EVENT_PROVENANCE.md) — jak powiązać obserwację sensora z wykonaniem procesu i odczytać wynik z CLI.
 - [Retencja uribus co 12 h i wygasanie archiwów po 3 dniach](FEATURE/URIBUS_RETENTION_ARCHIVE_EXPIRY.md) — `--archive-keep-days`, kotwice łańcucha i jednostki retencji hosta (2026-12-11).
 - [Podgląd i zapis w uribus procesów cyklicznych i zaplanowanych](FEATURE/SCHEDULE_INVENTORY.md) — `urtlog.schedule_inventory show|record|units` (2026-12-11).

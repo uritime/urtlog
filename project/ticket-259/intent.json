@@ -1,0 +1,26 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-259",
+  "summary": "Stop retrying retired fact-advice models until the decision profile changes",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-259/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/cli.py",
+    "src/urtlog/facts.py",
+    "tests/test_facts.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

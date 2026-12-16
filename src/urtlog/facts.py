@@ -23,6 +23,8 @@ from .dsl import DataRef, OperationUri, UrtEventRecord, UrtTime, parse_utc_us
 from .store import UrtLogStore
 
 SOURCE = "reflex-check"
+ADVICE_MODEL = "d1:2b"
+ADVICE_PATH = "/v1/decide"
 ADVICE_TIMEOUT_SECONDS = 35
 ADVICE_BACKOFF_US = 60_000_000
 MAX_ADVICE_BACKOFF_US = 1_800_000_000
@@ -87,11 +89,28 @@ def _episode_attempt_state(store: UrtLogStore, episode_id: str) -> tuple[int | N
     return row[0], int(row[1] or 0)
 
 
+def _permanent_advice_failure(store, episode_id, profile):
+    row = store.conn.execute(
+        """SELECT event_id FROM events
+            WHERE source='oqllm-fact-attempt' AND run_id=? AND status='failed'
+              AND json_extract(record_json, '$.metadata.advice_profile')=?
+              AND json_extract(record_json, '$.metadata.http_status')=410
+            ORDER BY seq DESC LIMIT 1""",
+        (episode_id, profile),
+    ).fetchone()
+    return row[0] if row else None
+
+
 def _advise(store, first, post_json):
     receipt_id = "fact-advice-" + first.event_id
     existing = store.get_record(receipt_id)
     if existing:
         return {"advice": "recorded", "receipt": receipt_id, "choice": existing.metadata["choice"]}
+    configured_origin = oqllm_origin()
+    profile = _id(configured_origin.strip().rstrip("/"), ADVICE_PATH, ADVICE_MODEL)
+    if failure_id := _permanent_advice_failure(store, first.event_id, profile):
+        return {"advice": "blocked", "reason": "decision_profile_gone", "error_event_id": failure_id,
+                "model": ADVICE_MODEL, "http_status": 410}
     now = time.time_ns() // 1000
     last, failed_count = _episode_attempt_state(store, first.event_id)
     if last is not None and now - last < _advice_backoff_us(failed_count):
@@ -110,7 +129,7 @@ def _advise(store, first, post_json):
     if "failure_category" in fields:
         state["failure_category"] = fields["failure_category"]
     packet = {
-        "model": "d1:2b", "offline": True, "timeout": ADVICE_TIMEOUT_SECONDS,
+        "model": ADVICE_MODEL, "offline": True, "timeout": ADVICE_TIMEOUT_SECONDS,
         "state": state,
         "questions": [{"id": "diagnosis", "type": "choice", "options": OPTIONS,
                        "question": "Which diagnostic should the owner perform first for this observed failure?"}],
@@ -119,8 +138,8 @@ def _advise(store, first, post_json):
     started_ns = time.monotonic_ns()
     failure = None
     try:
-        origin = _validate_loopback_origin(oqllm_origin())
-        reply = post_json(origin, "/v1/decide", packet, ADVICE_TIMEOUT_SECONDS)
+        origin = _validate_loopback_origin(configured_origin)
+        reply = post_json(origin, ADVICE_PATH, packet, ADVICE_TIMEOUT_SECONDS)
         scores = _validate_probabilities(reply.get("probabilities", {}).get("diagnosis"), set(OPTIONS))
     except (ValueError, AttributeError, TypeError, OverflowError, OSError, HTTPException) as exc:
         failure = _advice_failure(exc)
@@ -131,7 +150,11 @@ def _advise(store, first, post_json):
     timing = {"attempt_id": attempt_id, "elapsed_ms": elapsed_ms, "timeout_seconds": ADVICE_TIMEOUT_SECONDS}
     if failure is not None:
         next_failures = failed_count + 1
-        next_backoff_us = _advice_backoff_us(next_failures)
+        permanent = failure.get("http_status") == 410
+        retry = {"retry_policy": "decision_profile_change"} if permanent else {
+            "backoff_seconds": _advice_backoff_us(next_failures) // 1_000_000,
+            "retry_not_before_us": now + _advice_backoff_us(next_failures),
+        }
         error_id = attempt_id + "-failed"
         store.append(UrtEventRecord(
             event_id=error_id, kind="log", source="oqllm-fact-attempt", urt=interval, uri=uri,
@@ -141,19 +164,25 @@ def _advise(store, first, post_json):
             metadata={
                 **timing,
                 **failure,
+                **retry,
+                "model": ADVICE_MODEL,
+                "advice_profile": profile,
                 "consecutive_failures": next_failures,
-                "backoff_seconds": next_backoff_us // 1_000_000,
-                "retry_not_before_us": now + next_backoff_us,
             },
         ))
-        return {"advice": "pending", "reason": failure["error_type"], "error_event_id": error_id,
-                "attempt_id": attempt_id, "elapsed_ms": elapsed_ms}
+        result = {"advice": "blocked" if permanent else "pending",
+                  "reason": "decision_profile_gone" if permanent else failure["error_type"],
+                  "error_event_id": error_id, "attempt_id": attempt_id,
+                  "elapsed_ms": elapsed_ms, "model": ADVICE_MODEL}
+        if "http_status" in failure:
+            result["http_status"] = failure["http_status"]
+        return result
     winners = [key for key, prob in scores.items() if prob == max(scores.values())]
     choice = winners[0] if len(winners) == 1 else "CLARIFY"
     store.append(UrtEventRecord(
         event_id=receipt_id, kind="log", source="oqllm-fact-advice", urt=interval,
         uri=uri, status="succeeded", run_id=first.event_id,
-        repository=first.repository, actor="model:d1:2b", owner_principal=first.owner_principal,
+        repository=first.repository, actor=f"model:{ADVICE_MODEL}", owner_principal=first.owner_principal,
         causation_id=first.event_id, log_type="audit", inputs=first.outputs,
         outputs=(DataRef(urn=f"urn:uritime:fact-advice:{first.event_id}", role="verdict"),),
         summary=choice, metadata={**timing, "choice": choice, "probabilities": scores,
@@ -348,6 +377,9 @@ def retry_facts(store, *, principal, limit=20, post_json=_post_loopback_json):
         advice = _advise_active(store, scope, eid, post_json)
         if not advice or advice.get("reason") == "retry_backoff":
             continue
+        # A previously reported terminal refusal must not consume the batch limit.
+        if advice.get("advice") == "blocked" and "attempt_id" not in advice:
+            continue
         results.append({"episode": eid, **advice})
         if len(results) >= limit:
             break
@@ -370,5 +402,5 @@ def stream_facts(store, stream: TextIO, output: TextIO, *, principal, defer_advi
         except ValueError as exc:
             result = {"error": str(exc)}
         print(json.dumps(result), file=output, flush=True)
-        failed |= "error" in result or result.get("advice") == "pending"
+        failed |= "error" in result or result.get("advice") in {"pending", "blocked"}
     return int(failed)

@@ -3,20 +3,21 @@
   "schema": "wellmanifest.docs/document/v1",
   "id": "uribus-d1-model-benchmark-2026-12-16",
   "kind": "analysis",
-  "version": 1,
+  "version": 2,
   "title": "D1 w UriBus i lokalne modele do kodu",
   "status": "implemented",
   "owner": "uritime/urtlog",
   "created": "2026-12-16",
   "updated": "2026-12-16",
   "review_after": "2027-01-16",
-  "source_revision": "8bd27acd2fe9a066646dc35d507d855cb17ecbde",
+  "source_revision": "557dfabf879d922bd498eed5ccb825ecab41bfc7",
   "scope": "repository",
   "affected_repositories": [
     "uritime/urtlog"
   ],
   "evidence": [
     "https://github.com/uritime/urtlog/pull/269",
+    "https://github.com/uritime/urtlog/pull/270",
     "https://github.com/uritime/urtlog/blob/fa0c528d3c179f2ac20503f262a48d4d0e8a092b/src/urtlog/benchmark.py",
     "https://github.com/dockuri/willbench/blob/3b5b4d86078d389a3c651ce80bac6880be1546e5/willbench/code_bench.py",
     "https://huggingface.co/LiquidAI/d1-2B-GGUF"
@@ -206,6 +207,28 @@ Modelom bez pełnego wyniku w pierwszej serii ani w powtórce zadano osiem pyta�
 Dla 9 modeli z pełną odpowiedzią w obu wariantach suma trafień w zadaniu łączonym wyniosła 37/72, a po zmianie przypisania liter i skróceniu polecenia 29/72.
 
 Żaden z czterech wyróżnionych modeli do kodu nie ukończył kontroli przy limicie 64 tokenów i 55 sekund. Niepełna odpowiedź może wynikać z limitu czasu lub tokenów. Tych prób nie liczono jako błędnych wyborów i nie wykorzystano do ustalenia zwycięzcy w podejmowaniu decyzji.
+
+### Osobne zapytania do pięciu modeli bez pełnego wyniku
+
+Model `minis-coding:20b` wybrał poprawnie wszystkie osiem operacji lub odmów i przeszedł pięć testów kodu. W pierwszej serii wyczerpał limit 820 tokenów. Ten wynik uzasadnia sprawdzenie modelu przy pracy nad pojedynczymi zadaniami.
+
+Każdy z pięciu modeli miał do 240 sekund. Najpierw dostał osiem intencji w jednym zapytaniu, z przypisaniem liter z próby kontrolnej. Kolejne zapytania dotyczyły pojedynczych zadań w Pythonie. Na jedną odpowiedź przypadało do 480 tokenów i do 160 sekund w ramach pozostałego czasu. Po przekroczeniu czasu lub przy zapasie krótszym niż osiem sekund kończyliśmy serię dla danego modelu.
+
+Usunęliśmy wymóg JSON. Dla `minis-coding:20b`, który należy do rodziny GPT-OSS, ustawiliśmy niski poziom rozumowania. Pozostałe modele korzystały z ustawień domyślnych dostawcy. Zmieniło się kilka warunków jednocześnie, więc wyniki pozostają poza rankingiem serii łączonej.
+
+| Model | Decyzje /8 | Bez białych znaków /8 | Parser | Sortowanie | Naprawa | Uproszczenie | LRU | Kod zaliczony / oceniony |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `minis-coding:20b` | 8 | 8 | 1 | 1 | 1 | 1 | 1 | 5/5 |
+| `devstral-small-2:24b` | — | 8 | 1 | 1 | 1 | 0 | 1 | 4/5 |
+| `Bielik-11B-v3.1-Instruct-GGUF:Q4_K_M` | — | 6 | 0 | 0 | 1 | 1 | 1 | 3/5 |
+| `Bielik-4.5B-v3.0-Instruct-GGUF:Q8_0` | — | — | 0 | — | 1 | 1 | — | 2/3 |
+| `deepcoder:14b` | — | — | — | — | — | — | — | — |
+
+W kolumnie „Decyzje” wymagamy ciągu ośmiu liter od A do G po usunięciu białych znaków z obu końców. Druga kolumna liczbowa pomija także białe znaki w środku odpowiedzi. Devstral i Bielik 11B zwróciły litery w osobnych wierszach. Bielik 4.5B zwrócił siedem liter. Nie uzupełnialiśmy brakującej decyzji.
+
+W testach kodu 1 oznacza zaliczenie, a 0 oznacza błąd działania, składni lub wymaganej struktury. Kreska oznacza brak oceny. Devstral poprawnie sprawdzał parzystość, ale nie spełnił wymogu uproszczenia funkcji. Dwie odpowiedzi Bielika 4.5B osiągnęły limit tokenów. DeepCoder wyczerpał limit 480 tokenów w każdej z trzech prób. Na kolejną pozostało mniej niż osiem sekund, więc trzy pozostałe zadania pominęliśmy.
+
+Ponowna ocena w izolacji odtworzyła wszystkie wyniki dla 18 ukończonych odpowiedzi kodowych. W pliku z danymi sekcja `separate_requests` zawiera polecenia, parametry, stan każdej próby, czasy i skróty odpowiedzi.
 
 <!-- docs:section hypotheses -->
 ## Co może wyjaśniać różnice

@@ -1,0 +1,74 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-255",
+  "summary": "Measure individual routing and code prompts for the five incomplete local benchmark models",
+  "workstream": "integration",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-255/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "docs/analysis/uribus-d1-model-benchmark-2026-12-16.md",
+    "docs/analysis/uribus-d1-model-benchmark-2026-12-16.report.json"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "557dfabf879d922bd498eed5ccb825ecab41bfc7",
+    "targetBranch": "main",
+    "outcome": "Measure individual routing and code prompts for the five incomplete local benchmark models",
+    "nonGoals": [
+      "No deployment, model or access changes."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 24,
+    "budgets": {
+      "maxAffectedComponents": 1,
+      "maxImplementationFiles": 3,
+      "maxPublicInterfaceChanges": 1,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Measure individual routing and code prompts for the five incomplete local benchmark models",
+      "components": [
+        {
+          "name": "d1-split",
+          "paths": [
+            "docs/analysis/uribus-d1-model-benchmark-2026-12-16.md",
+            "docs/analysis/uribus-d1-model-benchmark-2026-12-16.report.json"
+          ]
+        }
+      ],
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "responsibilityChanges": false,
+      "rollback": "Revert this ticket through protected review before publishing.",
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      }
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python -m json.tool docs/analysis/uribus-d1-model-benchmark-2026-12-16.report.json",
+          "git diff --check"
+        ],
+        "evidence": "Check all five model digests against the incomplete cohort, replay available code responses in Willbench and preserve original results and missing data separately."
+      }
+    ]
+  }
+}

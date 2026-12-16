@@ -256,7 +256,13 @@ class UrtServiceFacade:
             limit=int(params.get("limit", 200)),
         )
 
-    def poa_registry(self, ctx: AccessContext, *, limit: int = 64) -> dict[str, Any]:
+    def poa_registry(self, ctx: AccessContext, *, limit: int = 64, view: str = "poa") -> dict[str, Any]:
+        if view == "apifit":
+            return self.registry.export_apifit_catalog(
+                ctx, self.catalog, allowed_effects=self.advisory_effects, limit=limit,
+            )
+        if view != "poa":
+            raise ValueError("unknown POA registry view")
         return self.registry.export_poa_registry(
             ctx, catalog=self.catalog, allowed_effects=self.advisory_effects,
             include_mutating_proposals=self.include_mutating_proposals, limit=limit,

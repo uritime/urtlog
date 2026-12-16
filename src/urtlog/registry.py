@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
@@ -33,6 +34,30 @@ from .store import (
 
 _DEFAULT_REGISTRY_JOURNAL_SIZE_LIMIT_BYTES = 8 * 1024 * 1024
 _MAX_POA_REGISTRY_BYTES = 1_048_576
+_APIFIT_CATALOG_LIMIT = 64
+_APIFIT_OPERATION_SCHEMA_BYTES = 8_192
+
+
+def _canonical_json(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _apifit_schemas(cap: ResolvedCapability, declaration: dict[str, Any]) -> dict[str, Any] | None:
+    keys = ("inputSchema", "outputSchema")
+    binding = {key: cap.metadata[key] for key in keys if key in cap.metadata}
+    published = {key: declaration[key] for key in keys if key in declaration}
+    if published and declaration.get("version") != cap.version:
+        return None
+    schemas = binding or published
+    if len(schemas) != len(keys) or not all(isinstance(value, dict) for value in schemas.values()):
+        return None
+    try:
+        encoded = _canonical_json(schemas)
+        if binding and published and encoded != _canonical_json(published):
+            return None
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return json.loads(encoded) if len(encoded) <= _APIFIT_OPERATION_SCHEMA_BYTES else None
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -472,6 +497,48 @@ class UnifiedRegistry:
             if len(out) >= limit:
                 break
         return out
+
+    def export_apifit_catalog(
+        self, ctx: AccessContext, catalog: PolyglotUriCatalog, *,
+        allowed_effects: frozenset[str], limit: int,
+    ) -> dict[str, Any]:
+        """Project explicit contracts for fresh, authorized local read bindings."""
+        snapshot = self._current_poa_snapshot()
+        operations: list[dict[str, Any]] = []
+        if snapshot is not None:
+            declarations = json.loads(snapshot["declarations_json"])
+            for declaration in sorted(declarations, key=lambda row: row["uri"]):
+                if len(operations) >= min(limit, _APIFIT_CATALOG_LIMIT):
+                    break
+                _, cap = self._qualify_decision_candidate(
+                    declaration, ctx, catalog, allowed_effects & ADVISORY_EFFECTS, False, None,
+                )
+                if cap is None or not cap.version or not set(cap.required_permissions) <= ctx.all_memberships:
+                    continue
+                if cap.proposal_only:
+                    continue
+                schemas = _apifit_schemas(cap, declaration)
+                if schemas is None:
+                    continue
+                operations.append({
+                    "id": f"{ISSUER}:{cap.uri}",
+                    "uri": cap.uri,
+                    "owner": cap.admission_owner or ISSUER,
+                    "version": cap.version,
+                    "effects": sorted(cap.effects),
+                    "requiredPermissions": sorted(cap.required_permissions),
+                    "executorState": "available",
+                    **schemas,
+                })
+        projection = {
+            "schema": "urtlog.apifit-catalog/v1",
+            "revision": snapshot["revision"] if snapshot is not None else None,
+            "expiresAt": format_utc_us(snapshot["expires_us"]) if snapshot is not None else None,
+            "ttlSeconds": (snapshot["expires_us"] - snapshot["issued_us"]) // 1_000_000 if snapshot is not None else 0,
+            "operations": operations,
+            "executionAllowed": False,
+        }
+        return {**projection, "catalogDigest": "sha256:" + sha256(_canonical_json(projection)).hexdigest()}
 
     def import_poa_registry(self, payload: dict[str, Any]) -> int:
         """Import live Heyasa/OQLLM `/v1/poa/registry` payload (`operations` list)."""

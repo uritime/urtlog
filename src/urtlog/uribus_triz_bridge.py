@@ -199,7 +199,7 @@ def _consult_triz_d1_advisor(
     options = {str(p["id"]): f"{p['name']}: {p['application']}" for p in principles if p.get("id") is not None}
     options["CLARIFY"] = "Signal requires additional context before choosing a TRIZ principle."
     options["NO_MATCH"] = "None of the listed TRIZ principles apply."
-    model_name = getattr(facade, "decision_model", "d1:3b")
+    model_name = getattr(facade, "decision_model", "d1:2b")
     advisor = UrtDecisionAdvisor(
         facade.store,
         facade.registry,
@@ -422,7 +422,7 @@ def decision_cascade_advise(facade: Any, ctx: AccessContext, args: Mapping[str, 
         d1_selected = conformal["prediction_set"][0] if conformal["prediction_set"] else "CLARIFY"
         advice = {
             "status": "d1_advised",
-            "model": str(args.get("model") or "d1:3b"),
+            "model": str(args.get("model") or "d1:2b"),
             "selected_option": d1_selected,
             "conformal": conformal,
             "advisory_only": True,

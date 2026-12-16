@@ -48,7 +48,7 @@ _DEFAULT_THRESHOLDS: dict[str, Any] = {
 }
 _DEFAULT_D1_ADVISOR: dict[str, Any] = {
     "enabled": True,
-    "model": "d1:3b",
+    "model": "d1:2b",
     "min_confidence": 0.55,
     "timeout_seconds": 8.0,
 }

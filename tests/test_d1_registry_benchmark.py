@@ -62,7 +62,7 @@ def test_run_d1_registry_benchmark_end_to_end_accuracy_and_bounded_slice(tmp_pat
     report = run_d1_registry_benchmark(
         post_json=_routing_mock_post,
         state_dir=tmp_path / "bench",
-        model="d1:3b",
+        model="d1:2b",
     )
     assert report["schema"] == BENCHMARK_SCHEMA
     assert report["registered_processes"] == len(FLEET_BENCHMARK_PROCESSES)

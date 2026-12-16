@@ -1,4 +1,4 @@
-"""UriBus ticket preprocessing and Liquid D1 (d1:3b) drift advisor."""
+"""UriBus ticket preprocessing and Liquid D1 (d1:2b) drift advisor."""
 from __future__ import annotations
 
 import hashlib
@@ -257,11 +257,11 @@ def advise_drift_with_d1(
     include_confidence_tier: bool = False,
     auto_record_teacher_sample: bool = True,
 ) -> dict[str, Any]:
-    """Ask local Liquid AI D1 (d1:3b) for fast drift handling guidance; fail open on unavailability."""
+    """Ask local Liquid AI D1 (d1:2b) for fast drift handling guidance; fail open on unavailability."""
     from .decision import UrtDecisionAdvisor
 
     d1_cfg = dict(effective_profile.get("d1_drift_advisor") or {})
-    model = str(d1_cfg.get("model") or getattr(facade, "decision_model", "d1:3b"))
+    model = str(d1_cfg.get("model") or getattr(facade, "decision_model", "d1:2b"))
     timeout = float(d1_cfg.get("timeout_seconds") or 12.0)
     anomaly_class = str(context_summary.get("anomaly_class") or "none")
     validation_mode = str(effective_profile.get("validation_mode") or "tolerant_upcast")

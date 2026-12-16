@@ -34,7 +34,7 @@ def _facade(tmp_path: Path, store: UrtLogStore, reg: UnifiedRegistry) -> UrtServ
 
 def _d1_reply(drift_action: dict[str, float]) -> dict[str, Any]:
     return {
-        "model": "d1:3b",
+        "model": "d1:2b",
         "probabilities": {
             "drift_action": drift_action,
             "confidence_tier": {"1": 0.02, "2": 0.03, "3": 0.15, "4": 0.65, "5": 0.15},
@@ -334,7 +334,7 @@ def test_advise_drift_with_d1_uses_single_question_by_default_and_derives_fit_sc
         }
         if "confidence_tier" in qids:
             probs["confidence_tier"] = {"1": 0.02, "2": 0.03, "3": 0.15, "4": 0.65, "5": 0.15}
-        return {"model": "d1:3b", "probabilities": probs}
+        return {"model": "d1:2b", "probabilities": probs}
 
     monkeypatch.setattr("urtlog.decision._post_loopback_json", _post)
     with closing(UrtLogStore(tmp_path / "store")) as store, closing(UnifiedRegistry(tmp_path / "reg")) as reg:

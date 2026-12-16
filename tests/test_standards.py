@@ -119,7 +119,7 @@ def test_decide_standards_reviews_only_undecided_items(tmp_path):
 
 def test_d1_endpoint_and_model_come_from_the_environment(monkeypatch):
     from urtlog.decision import d1_model, oqllm_origin
-    assert (oqllm_origin(), d1_model()) == ("http://127.0.0.1:11437", "d1:3b")
+    assert (oqllm_origin(), d1_model()) == ("http://127.0.0.1:11437", "d1:2b")
     monkeypatch.setenv("URTLOG_OQLLM_URL", "http://127.0.0.1:19999")
     monkeypatch.setenv("URTLOG_D1_MODEL", "d1-ultra")
     seen = {}

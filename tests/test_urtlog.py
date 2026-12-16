@@ -1118,14 +1118,14 @@ def test_v3_unified_registry_d1_advisor_rest_mcp_and_sdk(tmp_path: Path, monkeyp
         # 3. Liquid D1 advisor (deterministic mock transport verifying strict distribution & immutable audit log)
         def fake_d1_post(origin: str, path: str, payload: dict, timeout: float) -> dict:
             assert path == "/v1/decide"
-            assert payload["model"] == "d1:3b"
+            assert payload["model"] == "d1:2b"
             opts = payload["questions"][0]["options"]
             assert isinstance(opts, dict)
             target_key = next(k for k, desc in opts.items() if "proc://heyasa/planfile/diagnose/v1" in desc)
             probs = {k: 0.0 for k in opts}
             probs[target_key] = 0.88
             probs["NO_MATCH"] = 0.12
-            return {"model": "d1:3b", "provider": "ollama", "probabilities": {"selected_operation": probs}}
+            return {"model": "d1:2b", "provider": "ollama", "probabilities": {"selected_operation": probs}}
 
         advisor = UrtDecisionAdvisor(client.store, client.registry, catalog=catalog, post_json=fake_d1_post)
         verdict = advisor.decide_next_operation(HEYASA, "Diagnose Planfile 503 staleness")

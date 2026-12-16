@@ -3,8 +3,11 @@ from __future__ import annotations
 
 from contextlib import closing
 from hashlib import sha256
+from http.client import HTTPConnection
 import json
 from pathlib import Path
+from threading import Thread
+from urllib.parse import urlencode
 
 import pytest
 
@@ -27,9 +30,56 @@ from tests.support import access_context
 from urtlog import registry as registry_module
 from urtlog.dsl import format_utc_us
 from urtlog.polyglot_catalog import PolyglotUriCatalog, ResolvedCapability
+from urtlog.server import build_rest_server
+from urtlog.uribus import UriBusConflictError
 from urtlog.uribus_task_bridge import FACADE_URIBUS_HANDLERS, _resolve_caller_ctx
 
 _ctx = access_context
+
+
+def _assert_read_only_rest_preview(facade, ctx, catalog, uri):
+    params = {"uri": uri, "operation_id": f"oqllm/proxy:{uri}", "catalog_digest": catalog["catalogDigest"]}
+    before = facade.store.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+    with build_rest_server(facade, port=0, default_ctx=ctx) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with closing(HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)) as http:
+                http.request("GET", "/v1/poa/registry?view=apifit")
+                response = http.getresponse()
+                assert response.status == 200 and response.getheader("Cache-Control") == "no-store"
+                assert json.loads(response.read()) == catalog
+
+                endpoint = "/v1/poa/preview?"
+                http.request("GET", endpoint + urlencode(params))
+                response = http.getresponse()
+                assert response.status == 200 and response.getheader("Cache-Control") == "no-store"
+                preview = json.loads(response.read())
+                assert preview["schema"] == "urtlog.apifit-operation-preview/v1"
+                assert preview["catalogDigest"] == catalog["catalogDigest"]
+                assert preview["operation"] == catalog["operations"][0]
+                assert preview["executionAllowed"] is False and preview["executed"] is False
+
+                http.request("GET", endpoint + urlencode({**params, "uri": "proc://heyasa/status/unknown/v1"}))
+                response = http.getresponse()
+                assert response.status == 404 and json.loads(response.read())["code"] == "OPERATION_NOT_FOUND"
+
+                http.request("GET", endpoint + urlencode({**params, "arguments": "{}"}))
+                response = http.getresponse()
+                assert response.status == 400 and json.loads(response.read())["error"] == "invalid_catalog_preview"
+
+                http.request("GET", endpoint + urlencode(params), headers={"X-Urtlog-Groups": "no-inspect"})
+                response = http.getresponse()
+                assert response.status == 409 and json.loads(response.read())["code"] == "CATALOG_CHANGED"
+
+                http.request("GET", endpoint + urlencode(params), headers={"X-Urtlog-Roles": "guest"})
+                response = http.getresponse()
+                assert response.status == 403
+                response.read()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+    assert facade.store.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == before
 
 
 def test_uribus_apifit_catalog_uses_fresh_authorized_bindings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -93,6 +143,7 @@ def test_uribus_apifit_catalog_uses_fresh_authorized_bindings(tmp_path: Path, mo
         assert facade.uribus_call(unauthorized, request)["result"]["operations"] == []
         assert facade.uribus_call(ctx, {"uri": request["uri"]})["result"]["object"] == "poa.registry"
         assert facade.uribus_call(ctx, {**request, "idempotency_key": "catalog-read"})["ok"] is False
+        _assert_read_only_rest_preview(facade, ctx, first, valid)
 
         now += 1_000_000
         published = make_snapshot("2")
@@ -104,11 +155,19 @@ def test_uribus_apifit_catalog_uses_fresh_authorized_bindings(tmp_path: Path, mo
         second = updated.uribus_call(ctx, request)["result"]
         assert second["operations"][0]["version"] == "2"
         assert second["catalogDigest"] != first["catalogDigest"]
+        with pytest.raises(UriBusConflictError, match="CATALOG_CHANGED"):
+            updated.preview_catalog_operation(
+                ctx, operation_id=f"oqllm/proxy:{valid}", uri=valid, catalog_digest=first["catalogDigest"],
+            )
 
         now += 60_000_000
         expired = updated.uribus_call(ctx, request)["result"]
         assert expired["operations"] == []
         assert expired["expiresAt"] is None
+        with pytest.raises(UriBusConflictError, match="CATALOG_CHANGED"):
+            updated.preview_catalog_operation(
+                ctx, operation_id=f"oqllm/proxy:{valid}", uri=valid, catalog_digest=second["catalogDigest"],
+            )
 
 
 def _seeded_facade(tmp_path: Path, store: UrtLogStore, reg: UnifiedRegistry) -> tuple[UrtServiceFacade, list[dict[str, object]]]:

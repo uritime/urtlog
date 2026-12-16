@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import sqlite_lifecycle
 from .adapters import PolyglotUriCatalog
 from .approval_receipts import ApprovalReceiptRegistry
-from .decision import UrtDecisionAdvisor
+from .decision import UrtDecisionAdvisor, d1_model
 from .delegation import DelegationTask, compile_task_mcp_registry
 from .delegation_runtime import (
     ArgumentConstraintError,
@@ -144,7 +144,7 @@ class UrtServiceFacade:
         allowed_effects: frozenset[str] = frozenset({"pure", "read"}),
         advisory_effects: frozenset[str] | None = None,
         include_mutating_proposals: bool = False,
-        decision_model: str = "d1:3b",
+        decision_model: str | None = None,
         decision_transport: str = "oqllm",
         decision_url: str | None = None,
         permission_engine: ServicePermissionEngine | None = None,
@@ -157,7 +157,7 @@ class UrtServiceFacade:
         self.allowed_effects = frozenset(allowed_effects)
         self.advisory_effects = self.allowed_effects if advisory_effects is None else advisory_effects
         self.include_mutating_proposals = bool(include_mutating_proposals)
-        self.decision_model = decision_model
+        self.decision_model = decision_model or d1_model()
         self.decision_transport = decision_transport
         self.decision_url = decision_url
         eff_verifier = receipt_verifier or ApprovalReceiptRegistry.from_env(store=self.store)
@@ -1211,7 +1211,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "urtlog_decide_d1",
-        "description": "Ask local Liquid AI D1 (d1:3b/d1-ultra) for an advisory operation selection over live URTLog + UnifiedRegistry.",
+        "description": "Ask local Liquid AI D1 (d1:2b/d1-ultra) for an advisory operation selection over live URTLog + UnifiedRegistry.",
         "inputSchema": {"type": "object", "required": ["goal"], "properties": {"goal": {"type": "string"}, "repository": {"type": "string"}, "op_prefix": {"type": "string"}}},
     },
     {

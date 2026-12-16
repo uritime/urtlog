@@ -97,7 +97,7 @@ def _advise(store, first, post_json):
     if last is not None and now - last < _advice_backoff_us(failed_count):
         return {"advice": "pending", "reason": "retry_backoff"}
     attempt_id = f"fact-attempt-{_id(first.event_id, str(now))}"
-    uri = OperationUri.parse("subllm://decision/d1_3b/fact-review")
+    uri = OperationUri.parse("subllm://decision/d1_2b/fact-review")
     store.append(UrtEventRecord(
         event_id=attempt_id, kind="log", source="oqllm-fact-attempt",
         urt=UrtTime(at_us=now), uri=uri,
@@ -110,7 +110,7 @@ def _advise(store, first, post_json):
     if "failure_category" in fields:
         state["failure_category"] = fields["failure_category"]
     packet = {
-        "model": "d1:3b", "offline": True, "timeout": ADVICE_TIMEOUT_SECONDS,
+        "model": "d1:2b", "offline": True, "timeout": ADVICE_TIMEOUT_SECONDS,
         "state": state,
         "questions": [{"id": "diagnosis", "type": "choice", "options": OPTIONS,
                        "question": "Which diagnostic should the owner perform first for this observed failure?"}],
@@ -153,7 +153,7 @@ def _advise(store, first, post_json):
     store.append(UrtEventRecord(
         event_id=receipt_id, kind="log", source="oqllm-fact-advice", urt=interval,
         uri=uri, status="succeeded", run_id=first.event_id,
-        repository=first.repository, actor="model:d1:3b", owner_principal=first.owner_principal,
+        repository=first.repository, actor="model:d1:2b", owner_principal=first.owner_principal,
         causation_id=first.event_id, log_type="audit", inputs=first.outputs,
         outputs=(DataRef(urn=f"urn:uritime:fact-advice:{first.event_id}", role="verdict"),),
         summary=choice, metadata={**timing, "choice": choice, "probabilities": scores,

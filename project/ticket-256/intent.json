@@ -1,0 +1,39 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-256",
+  "summary": "Route URTLog and UriBus D1 decisions through OQLLM with D1 2B defaults",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-256/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/cli.py",
+    "src/urtlog/d1_registry_benchmark.py",
+    "src/urtlog/decision.py",
+    "src/urtlog/facts.py",
+    "src/urtlog/server.py",
+    "src/urtlog/uribus_conformal_cascade.py",
+    "src/urtlog/uribus_scope_standards.py",
+    "src/urtlog/uribus_ticket_preprocess.py",
+    "src/urtlog/uribus_triz_bridge.py",
+    "tests/test_controlled_execution_canary.py",
+    "tests/test_d1_registry_benchmark.py",
+    "tests/test_d1_systemone.py",
+    "tests/test_standards.py",
+    "tests/test_uribus_conformal_cascade.py",
+    "tests/test_uribus_scope_preprocessing.py",
+    "tests/test_urtlog.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

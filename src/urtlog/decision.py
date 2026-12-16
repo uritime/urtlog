@@ -1,8 +1,8 @@
-"""Fast, fail-closed decision advisor using local Liquid AI D1 (`d1:2b` / `d1:3b` / `d1-ultra`) over URTLog + UnifiedRegistry.
+"""Fast, fail-closed decision advisor using local Liquid AI D1 (`d1:2b` / `d1-ultra`) over URTLog + UnifiedRegistry.
 
 Key invariants (aligned with `heyasa/resource_decisions.py` & `subllm/decisions.py`):
 - Literal loopback HTTP origin only (no environment proxy, no redirects, no silent fallback to chat models).
-- Exhaustive decision model allowlist (`d1:2b`, `d1:3b`, `d1-ultra`).
+- Exhaustive decision model allowlist (`d1:2b`, `d1-ultra`).
 - Mandatory abstention choices (`NO_MATCH`, `CLARIFY`, `PLAN_REQUIRED`).
 - Strict probability distribution validation (`sum(p) ≈ 1.0`, unique winner).
 - Model selection is strictly ADVISORY — never grants execution authority; every decision is logged as an
@@ -29,13 +29,18 @@ from .registry import UnifiedRegistry
 from .security import AccessContext
 from .store import UrtLogStore
 
-DECISION_MODELS = frozenset({"d1:2b", "d1:3b", "d1-ultra"})
+DECISION_MODELS = frozenset({"d1:2b", "d1-ultra"})
 SUPPORTED_QUESTION_TYPES = frozenset({"choice", "score", "noul"})
+
+
+def _current_model(model: str) -> str:
+    """Map old caller settings to the supported role before any dispatch."""
+    return "d1:2b" if model.strip().lower() in {"d1:3b", "d1-3b"} else model
 
 
 def d1_model() -> str:
     """Default local decision model; override with URTLOG_D1_MODEL (must stay in DECISION_MODELS)."""
-    return os.getenv("URTLOG_D1_MODEL", "d1:3b")
+    return _current_model(os.getenv("URTLOG_D1_MODEL", "d1:2b"))
 
 
 def oqllm_origin() -> str:
@@ -241,15 +246,13 @@ class UrtDecisionAdvisor:
         base_url: str | None = None,
         post_json: Callable[[str, str, dict[str, Any], float], dict[str, Any]] | None = None,
     ) -> None:
-        model = model or d1_model()
+        model = _current_model(model or d1_model())
         if model not in DECISION_MODELS:
             raise ValueError(f"unsupported local decision model '{model}'; allowed: {sorted(DECISION_MODELS)}")
         if transport not in {"oqllm", "ollama-systemone"}:
             raise ValueError(f"unsupported decision transport: {transport}")
-        if model == "d1:2b":
-            configured = os.environ.get("URTLOG_D1_2B_URL")
-            if not configured:
-                raise ValueError("d1:2b requires a configured local URTLOG_D1_2B_URL")
+        configured = os.environ.get("URTLOG_D1_2B_URL")
+        if model == "d1:2b" and configured is not None:
             pinned = _validate_loopback_origin(configured)
             if base_url and _validate_loopback_origin(base_url) != pinned:
                 raise ValueError("d1:2b endpoint differs from the configured origin")
@@ -263,12 +266,17 @@ class UrtDecisionAdvisor:
         self.transport = transport
         default_url = oqllm_origin() if transport == "oqllm" else ollama_origin()
         self.origin = _validate_loopback_origin(base_url or default_url)
+        if model == "d1:2b" and urlsplit(self.origin).port in {11433, 18862}:
+            raise ValueError("d1:2b requires an OQLLM gateway, not a private backend")
         self._post_json = post_json if post_json is not None else _post_loopback_json
 
     def _request_decision(self, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
-        if self.model == "d1:2b":
+        if self.model == "d1:2b" and self.transport == "ollama-systemone":
             return _system_one_2b(self._post_json, self.origin, payload, timeout)
-        return self._post_json(self.origin, "/v1/decide", payload, timeout)
+        reply = self._post_json(self.origin, "/v1/decide", payload, timeout)
+        if isinstance(reply, Mapping) and reply.get("model") and reply["model"] != self.model:
+            raise ValueError("unexpected decision model from OQLLM")
+        return reply
 
     def build_decision_context(
         self,

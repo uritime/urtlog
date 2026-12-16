@@ -346,9 +346,9 @@ def main(argv: list[str] | None = None) -> int:
     p_imp.add_argument("--dry-run", action="store_true", help="Validate and count sources without creating state files")
     p_imp.add_argument("--strict", action="store_true", help="Fail if any POA source or catalog refresh fails")
 
-    p_dec = sub.add_parser("decide-d1", help="Invoke local Liquid AI D1 (d1:3b/d1-ultra) over live URTLog + Registry")
+    p_dec = sub.add_parser("decide-d1", help="Invoke local Liquid AI D1 (d1:2b/d1-ultra) over live URTLog + Registry")
     p_dec.add_argument("goal")
-    p_dec.add_argument("--model", help="Decision model (default: URTLOG_D1_MODEL or d1:3b)")
+    p_dec.add_argument("--model", help="Decision model (default: URTLOG_D1_MODEL or d1:2b)")
     p_dec.add_argument("--transport", default="oqllm", choices=("oqllm", "ollama-systemone"))
     p_dec.add_argument("--base-url")
     p_dec.add_argument("--repo")

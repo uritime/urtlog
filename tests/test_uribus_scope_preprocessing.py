@@ -1,4 +1,4 @@
-"""Tests for scope-configurable ticket preprocessing, continuous fluctuation audit, and Liquid d1:3b advisor."""
+"""Tests for scope-configurable ticket preprocessing, continuous fluctuation audit, and Liquid d1:2b advisor."""
 from __future__ import annotations
 
 import json
@@ -116,7 +116,7 @@ def test_lossless_matryoshka_upcast_and_d1_advisor(tmp_path: Path, monkeypatch: 
     def _fake_d1(origin: str, path: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
         d1_calls.append(payload)
         return {
-            "model": "d1:3b",
+            "model": "d1:2b",
             "probabilities": {
                 "drift_action": {
                     "upcast_with_preserved_ext": 0.12,

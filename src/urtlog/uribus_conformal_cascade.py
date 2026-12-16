@@ -1,6 +1,6 @@
 """Conformal set-size calibration and DeepSeek reasoning escalation for UriBus drift triage.
 
-Stdlib-only. The fatigue of a small local D1 (``d1:3b``) advisor is mitigated by
+Stdlib-only. The fatigue of a small local D1 (``d1:2b``) advisor is mitigated by
 two independent, advisory-only stages:
 
 1. A finite-sample split-conformal threshold (:func:`split_conformal_quantile`)

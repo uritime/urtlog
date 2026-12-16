@@ -75,7 +75,7 @@ def test_canary_happy_path_advisory_admission_execute_once_and_restart_idempoten
         rest = [k for k in opts if k != chosen]
         probs = {chosen: 0.91, **{k: round(0.09 / len(rest), 6) for k in rest}}
         probs[rest[0]] += round(1.0 - sum(probs.values()), 6)
-        return {"model": "d1:3b", "probabilities": {"selected_operation": probs}}
+        return {"model": "d1:2b", "probabilities": {"selected_operation": probs}}
 
     with UrtClient(state_dir, source="heyasa", repository="heyasa/heyasa") as client:
         rev = _seed_snapshot(client, decls)

@@ -11,6 +11,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import sys
 import threading
@@ -57,13 +58,18 @@ from .table_view import (
     render_event_table,
     resolve_terminal_width,
 )
-from .uribus import PayloadTooLargeError, UriBus, UriBusError
+from .uribus import PayloadTooLargeError, UriBus, UriBusConflictError, UriBusError, UriBusNotFoundError
 from .uribus_autonomy_diagnostics import AUTONOMY_DIAGNOSTICS_HANDLERS
 from .uribus_autonomy_status import AUTONOMY_STATUS_HANDLERS
 from .uribus_device_queue import DEVICE_QUEUE_HANDLERS
 from .uribus_fleet_observability import FLEET_OBSERVABILITY_HANDLERS
 from .uribus_observability import OBSERVABILITY_URIBUS_HANDLERS
 from .uribus_task_bridge import active_caller_context, register_facade_uribus_handlers
+
+
+_POA_DISCOVERY_URI = "proc://uribus/registry/poa"
+_POA_READ_PATHS = ("/v1/poa/registry", "/v1/poa/preview")
+_CATALOG_DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
 
 
 def package_version() -> str:
@@ -267,6 +273,31 @@ class UrtServiceFacade:
             ctx, catalog=self.catalog, allowed_effects=self.advisory_effects,
             include_mutating_proposals=self.include_mutating_proposals, limit=limit,
         )
+
+    def preview_catalog_operation(
+        self, ctx: AccessContext, *, uri: str, operation_id: str, catalog_digest: str, limit: int = 64,
+    ) -> dict[str, Any]:
+        """Verify one current discovery binding without planning or invoking it."""
+        self.uribus.authorize_handler_roles(_POA_DISCOVERY_URI, ctx.roles)
+        if not (uri and operation_id and _CATALOG_DIGEST.fullmatch(catalog_digest) and 1 <= limit <= 64):
+            raise ValueError("invalid_catalog_preview")
+        catalog = self.poa_registry(ctx, limit=limit, view="apifit")
+        if not catalog["expiresAt"] or catalog["catalogDigest"] != catalog_digest:
+            raise UriBusConflictError("CATALOG_CHANGED", "Refresh the caller's ApiFit catalog")
+        operation = next(
+            (row for row in catalog["operations"] if row["uri"] == uri and row["id"] == operation_id), None,
+        )
+        if operation is None:
+            raise UriBusNotFoundError("OPERATION_NOT_FOUND", "Operation unavailable in the caller's catalog")
+        return {
+            "schema": "urtlog.apifit-operation-preview/v1",
+            "catalogDigest": catalog["catalogDigest"],
+            "revision": catalog["revision"],
+            "expiresAt": catalog["expiresAt"],
+            "operation": operation,
+            "executed": False,
+            "executionAllowed": False,
+        }
 
     def compile_task_registry(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
         if "grants" in params or "capability_grants" in params:
@@ -854,7 +885,7 @@ def build_rest_server(
     req_lock = getattr(facade, "_store_lock", None) or threading.RLock()
     known_locked_get_paths = frozenset(
         {
-            "/v1/poa/registry",
+            *_POA_READ_PATHS,
             "/v1/mcp/registry",
             "/v1/resource-access/catalog",
             "/v1/registry",
@@ -918,6 +949,8 @@ def build_rest_server(
             try:
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
+                if self.path.partition("?")[0] in _POA_READ_PATHS:
+                    self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -984,7 +1017,17 @@ def build_rest_server(
                     return self._send(404, {"error": "not_found", "path": parsed.path})
                 with req_lock:
                     if parsed.path == "/v1/poa/registry":
-                        return self._send(200, facade.poa_registry(ctx, limit=int(q.get("limit", 64))))
+                        view = q.get("view", "poa")
+                        if view == "apifit":
+                            facade.uribus.authorize_handler_roles(_POA_DISCOVERY_URI, ctx.roles)
+                        return self._send(200, facade.poa_registry(ctx, limit=int(q.get("limit", 64)), view=view))
+                    if parsed.path == "/v1/poa/preview":
+                        if set(q) - {"uri", "operation_id", "catalog_digest", "limit"}:
+                            raise ValueError("invalid_catalog_preview")
+                        return self._send(200, facade.preview_catalog_operation(
+                            ctx, uri=q.get("uri", ""), operation_id=q.get("operation_id", ""),
+                            catalog_digest=q.get("catalog_digest", ""), limit=int(q.get("limit", 64)),
+                        ))
                     if parsed.path == "/v1/mcp/registry":
                         return self._send(200, facade.registry.export_wellmanifest_mcp_registry(ctx, limit=int(q.get("limit", 64))))
                     if parsed.path == "/v1/resource-access/catalog":

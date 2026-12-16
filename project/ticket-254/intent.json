@@ -1,0 +1,76 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-254",
+  "summary": "Report measured D1 routing, local coding and refactoring benchmark outcomes",
+  "workstream": "integration",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-254/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "docs/analysis/uribus-d1-model-benchmark-2026-12-16.md",
+    "docs/analysis/uribus-d1-model-benchmark-2026-12-16.report.json",
+    "docs/README.md"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "8bd27acd2fe9a066646dc35d507d855cb17ecbde",
+    "targetBranch": "main",
+    "outcome": "Report measured D1 routing, local coding and refactoring benchmark outcomes",
+    "nonGoals": [
+      "No deployment, model or access changes."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 24,
+    "budgets": {
+      "maxAffectedComponents": 1,
+      "maxImplementationFiles": 3,
+      "maxPublicInterfaceChanges": 1,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Report measured D1 routing, local coding and refactoring benchmark outcomes",
+      "components": [
+        {
+          "name": "d1-comparison",
+          "paths": [
+            "docs/analysis/uribus-d1-model-benchmark-2026-12-16.md",
+            "docs/analysis/uribus-d1-model-benchmark-2026-12-16.report.json",
+            "docs/README.md"
+          ]
+        }
+      ],
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "responsibilityChanges": false,
+      "rollback": "Revert this ticket through protected review before publishing.",
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      }
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python -m json.tool docs/analysis/uribus-d1-model-benchmark-2026-12-16.report.json",
+          "./project/governance-check.sh --base main --head HEAD"
+        ],
+        "evidence": "Check trial counts, per-model digests, raw result totals and separation of timeouts. Validate with OneDev and an independent reviewer. The adopted documentation policy requires linking the new benchmark analysis from the repository documentation index. Update only its index entry."
+      }
+    ]
+  }
+}

@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 from http.client import HTTPException
 import json
+import os
 import re
 import time
 from typing import TextIO
@@ -37,6 +38,14 @@ OPTIONS = {
 }
 
 
+FINDING_SCHEMA = "subactor.diagnostic-finding/v1"
+FINDING_TTL_US = 3_600_000_000
+PROFILE_GONE = "decision_profile_gone"
+# Reflex qualifies a shared fingerprint only with these shapes (subactor/reflex incident_recurrence).
+_FINDING_KEY = re.compile(r"[a-z][a-z0-9_.-]{0,99}")
+_FINDING_REPO = re.compile(r"[a-z0-9][a-z0-9_.-]{0,99}/[a-z0-9][a-z0-9_.-]{0,99}")
+
+
 def _id(*parts: str) -> str:
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
 
@@ -55,6 +64,54 @@ def _latest(store: UrtLogStore, scope: str) -> UrtEventRecord | None:
         (SOURCE, scope),
     ).fetchone()
     return store.get_record(row[0]) if row else None
+
+
+def _ni(*values) -> str:
+    # Same encoding as Observability canonical(): equal to JSON.stringify for these values.
+    encoded = json.dumps(list(values), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return "ni:///sha-256;" + hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _stamp(at_us: int) -> str:
+    seconds, micros = divmod(at_us, 1_000_000)
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + f".{micros:06d}Z"
+
+
+def profile_gone_finding(repository, profile, episode_id, event_id, at_us):
+    """Shared D03 incident record for a retired decision profile, or None.
+
+    Owner and environment come from URTLOG_INCIDENT_OWNER and
+    URTLOG_INCIDENT_ENVIRONMENT; without them no record is emitted. Every
+    failure and the recovery of one profile share a fingerprint (Observability
+    services/ops-observer/src/incident-evidence.mjs), and only the occurrence differs.
+    """
+    owner = os.environ.get("URTLOG_INCIDENT_OWNER", "")
+    environment = os.environ.get("URTLOG_INCIDENT_ENVIRONMENT", "")
+    if not (_FINDING_KEY.fullmatch(owner) and _FINDING_KEY.fullmatch(environment)
+            and isinstance(repository, str) and _FINDING_REPO.fullmatch(repository)
+            and isinstance(profile, str) and re.fullmatch("[0-9a-f]{64}", profile)):
+        return None
+    return {
+        "schema": FINDING_SCHEMA, "producer": "oqllm-fact-attempt", "repository": repository,
+        "owner": owner, "environment": environment, "resource": "advice-" + profile,
+        "cause": PROFILE_GONE, "impact": "normal", "next_action": "change-decision-profile",
+        "observed_at": _stamp(at_us), "valid_until": _stamp(at_us + FINDING_TTL_US),
+        "occurrence": _ni(event_id), "evidence": _ni(event_id, profile, 410), "trace": _ni(episode_id),
+        "expected": _ni("decision-profile", "available"), "observed": _ni("decision-profile", PROFILE_GONE),
+    }
+
+
+def _unresolved_profile_failure(store, episode_id):
+    """The latest 410 failure of this episode that no recovery record resolves yet."""
+    row = store.conn.execute(
+        """SELECT f.event_id, json_extract(f.record_json, '$.metadata.advice_profile') FROM events f
+            WHERE f.source='oqllm-fact-attempt' AND f.run_id=? AND f.status='failed'
+              AND json_extract(f.record_json, '$.metadata.http_status')=410
+              AND NOT EXISTS (SELECT 1 FROM events r WHERE r.event_id=f.event_id || '-resolved')
+            ORDER BY f.seq DESC LIMIT 1""",
+        (episode_id,),
+    ).fetchone()
+    return row if row and row[1] else None
 
 
 def _advice_failure(exc):
@@ -156,6 +213,7 @@ def _advise(store, first, post_json):
             "retry_not_before_us": now + _advice_backoff_us(next_failures),
         }
         error_id = attempt_id + "-failed"
+        finding = profile_gone_finding(first.repository, profile, first.event_id, error_id, end_us) if permanent else None
         store.append(UrtEventRecord(
             event_id=error_id, kind="log", source="oqllm-fact-attempt", urt=interval, uri=uri,
             repository=first.repository, actor=first.actor, owner_principal=first.owner_principal,
@@ -168,6 +226,7 @@ def _advise(store, first, post_json):
                 "model": ADVICE_MODEL,
                 "advice_profile": profile,
                 "consecutive_failures": next_failures,
+                **({"diagnostic_finding": finding} if finding else {}),
             },
         ))
         result = {"advice": "blocked" if permanent else "pending",
@@ -177,6 +236,18 @@ def _advise(store, first, post_json):
         if "http_status" in failure:
             result["http_status"] = failure["http_status"]
         return result
+    if gone := _unresolved_profile_failure(store, first.event_id):
+        # Advice through a new profile resolves the retired one; Reflex marks it recovered.
+        failed_id, old_profile = gone
+        resolved = profile_gone_finding(first.repository, old_profile, first.event_id, failed_id + "-resolved", end_us)
+        store.append(UrtEventRecord(
+            event_id=failed_id + "-resolved", kind="log", source="oqllm-fact-attempt", urt=interval, uri=uri,
+            repository=first.repository, actor=first.actor, owner_principal=first.owner_principal,
+            status="succeeded", causation_id=failed_id, run_id=first.event_id, inputs=first.outputs,
+            summary="recovered",
+            metadata={**timing, "model": ADVICE_MODEL, "advice_profile": old_profile, "resolved_cause": PROFILE_GONE,
+                      **({"diagnostic_finding": resolved} if resolved else {})},
+        ))
     winners = [key for key, prob in scores.items() if prob == max(scores.values())]
     choice = winners[0] if len(winners) == 1 else "CLARIFY"
     store.append(UrtEventRecord(

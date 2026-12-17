@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from urtlog import ops_ingest
 from urtlog.dsl import OperationUri, UrtEventRecord, UrtTime
 from urtlog.retention import compact_store, main
 from urtlog.store import UrtLogStore
@@ -165,3 +166,50 @@ def test_store_created_before_expiry_tables_existed(tmp_path):
         verification = reopened.verify_chain()
         assert verification["ok"], verification
         assert verification["expired_archives"] == report.archives_expired
+
+
+def test_orphan_anchor_audit_row_does_not_collide_with_expired_checkpoint(tmp_path):
+    store = UrtLogStore(tmp_path)
+    for i in range(5):
+        store.append(_rec(f"ev-{i}", T0 + i * HOUR))
+    with store._event_connection() as conn, store._event_transaction(conn):
+        conn.execute("DELETE FROM events WHERE event_id IN ('ev-0', 'ev-1')")
+    applied = ops_ingest.anchor_store_orphans(store, dry_run=False, now_us=T0 + DAY)
+    assert applied["anchored"]
+    assert applied["verify"]["ok"], applied["verify"]
+
+    compact_store(store, keep_days=0.5, now_us=T0 + 2 * DAY, vacuum=False)
+    store.append(_rec("new", T0 + 2 * DAY + HOUR))
+    report = compact_store(store, archive_keep_days=1, now_us=T0 + 10 * DAY, vacuum=False)
+
+    assert report.archives_expired == 1
+    verification = store.verify_chain()
+    assert verification["ok"], verification
+    audit = store.conn.execute(
+        "SELECT checkpoint_seq FROM event_chain_expired WHERE archive_path LIKE 'orphan-prefix://%'"
+    ).fetchone()
+    assert audit is not None and audit[0] < 0
+
+
+def test_expiry_renumbers_existing_orphan_audit_sequence_collision(tmp_path):
+    store = UrtLogStore(tmp_path)
+    for i in range(3):
+        store.append(_rec(f"ev-{i}", T0 + i * HOUR))
+    compact_store(store, keep_days=0.5, now_us=T0 + DAY, vacuum=False)
+    store.append(_rec("new", T0 + 2 * DAY))
+    cp = store.conn.execute("SELECT seq FROM event_chain_checkpoints ORDER BY seq LIMIT 1").fetchone()[0]
+    store.conn.execute(
+        "INSERT INTO event_chain_expired VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (cp, T0, T0, 0, 0, 0, "orphan-prefix://urtlog/seq-0-0", "0" * 64),
+    )
+    store.conn.commit()
+
+    report = compact_store(store, archive_keep_days=1, now_us=T0 + 10 * DAY, vacuum=False)
+
+    assert report.archives_expired == 1
+    rows = dict(store.conn.execute("SELECT checkpoint_seq, archive_path FROM event_chain_expired").fetchall())
+    assert rows[cp].endswith(".jsonl.gz")
+    audit_seqs = [seq for seq, path in rows.items() if path.startswith("orphan-prefix://")]
+    assert len(audit_seqs) == 1 and audit_seqs[0] < 0
+    verification = store.verify_chain()
+    assert verification["ok"], verification

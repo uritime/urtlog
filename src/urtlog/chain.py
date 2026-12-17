@@ -290,6 +290,12 @@ def _anchored(conn: sqlite3.Connection, item: dict[str, Any], previous_seq: int)
     return row is not None
 
 
+def _next_orphan_audit_seq(conn: sqlite3.Connection) -> int:
+    """Allocate a negative sequence for synthetic orphan-prefix audit rows."""
+    lowest = conn.execute("SELECT min(checkpoint_seq) FROM event_chain_expired").fetchone()[0]
+    return min(0, int(lowest if lowest is not None else 0)) - 1
+
+
 def expire_archives(
     conn: sqlite3.Connection, archive_dir: Path, cutoff_us: int, expired_us: int, *, dry_run: bool = False
 ) -> dict[str, Any]:
@@ -352,6 +358,18 @@ def expire_archives(
     # An older anchor directly before a newly expired run no longer precedes a retained link.
     conn.executemany("DELETE FROM event_chain_anchors WHERE chain_seq=?", ((first - 1,) for first, _, _ in merged))
     for seq, created, removed, first, last, name, digest in expired:
+        collision = conn.execute(
+            "SELECT archive_path FROM event_chain_expired WHERE checkpoint_seq=?", (seq,)
+        ).fetchone()
+        if collision is not None:
+            if not str(collision[0]).startswith("orphan-prefix://"):
+                raise ValueError(
+                    f"URTLOG-CHAIN-EXPIRED-CONFLICT checkpoint={seq} archive={collision[0]}"
+                )
+            conn.execute(
+                "UPDATE event_chain_expired SET checkpoint_seq=? WHERE checkpoint_seq=?",
+                (_next_orphan_audit_seq(conn), seq),
+            )
         conn.execute(
             "INSERT INTO event_chain_expired VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (seq, expired_us, created, removed, first, last, name, digest),
@@ -419,9 +437,7 @@ def anchor_orphaned_prefix(
         "INSERT OR IGNORE INTO event_chain_anchors(chain_seq, chain_hash) VALUES (?, ?)",
         anchors,
     )
-    max_cp = conn.execute("SELECT coalesce(max(seq), 0) FROM event_chain_checkpoints").fetchone()[0]
-    max_exp = conn.execute("SELECT coalesce(max(checkpoint_seq), 0) FROM event_chain_expired").fetchone()[0]
-    audit_seq = max(int(max_cp), int(max_exp)) + 1
+    audit_seq = _next_orphan_audit_seq(conn)
     summary = json.dumps(
         {"first_chain_seq": first_seq, "last_chain_seq": last_seq, "orphaned_links": len(rows), "boundary_seqs": [s for s, _ in anchors]},
         sort_keys=True,

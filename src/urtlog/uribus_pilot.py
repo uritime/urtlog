@@ -224,9 +224,17 @@ def compute_plan_to_log_metrics(
     source: str | None = "uribus",
     exclude_plan_id: str | None = None,
     limit: int = 1000,
+    stale_after_seconds: int = 120,
 ) -> dict[str, Any]:
-    """Compute ACL-filtered PLAN->LOG conversion, latency percentiles, blockers, and pending plans."""
-    since_us = _now_us() - max(1, int(window_seconds)) * 1_000_000
+    """Compute ACL-filtered PLAN->LOG conversion, latency percentiles, blockers, and pending plans.
+
+    ``unsettled_pending`` counts every plan without a terminal log, including one that
+    started a moment ago. ``unsettled_stale`` counts only plans older than
+    ``stale_after_seconds``; health gates should use it so in-flight work is not an outage.
+    """
+    now_us = _now_us()
+    stale_after = max(0, int(stale_after_seconds))
+    since_us = now_us - max(1, int(window_seconds)) * 1_000_000
     bounded = max(1, min(int(limit), 5000))
     plan_cols = (
         "e.at_us, json_extract(e.record_json, '$.metadata.tenant') AS tenant_val"
@@ -255,6 +263,8 @@ def compute_plan_to_log_metrics(
             "settled_failed": 0,
             "settled_canceled": 0,
             "unsettled_pending": 0,
+            "unsettled_stale": 0,
+            "stale_after_seconds": stale_after,
             "conversion_rate": 0.0,
             "success_rate": 0.0,
             "median_plan_to_log_ms": None,
@@ -318,6 +328,9 @@ def compute_plan_to_log_metrics(
                 blocker_counts[code] += 1
         else:
             counts["pending"] += 1
+            plan_us = int(row["at_us"] or 0)
+            if plan_us <= 0 or now_us - plan_us > stale_after * 1_000_000:
+                counts["stale"] += 1
             if len(unsettled_plan_ids) < 50:
                 unsettled_plan_ids.append(pid)
 
@@ -337,6 +350,8 @@ def compute_plan_to_log_metrics(
         "settled_failed": counts["failed"],
         "settled_canceled": counts["canceled"],
         "unsettled_pending": counts["pending"],
+        "unsettled_stale": counts["stale"],
+        "stale_after_seconds": stale_after,
         "conversion_rate": round(settled_total / plans_total, 4) if plans_total else 0.0,
         "success_rate": round(counts["succeeded"] / plans_total, 4) if plans_total else 0.0,
         "median_plan_to_log_ms": median_ms,
@@ -478,6 +493,7 @@ def register_uribus_pilot_handlers(bus: Any) -> None:
             source=args.get("source", "uribus"),
             exclude_plan_id=env.causation_id,
             limit=int(args.get("limit", 1000)),
+            stale_after_seconds=int(args.get("stale_after_seconds", 120)),
         ),
         allowed_roles=("assistant", "ops", "admin", "node", "system"),
         sensitivity="internal",

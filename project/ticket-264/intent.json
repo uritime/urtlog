@@ -30,7 +30,7 @@
       "Change how plans settle, recover or are counted in unsettled_pending.",
       "Change Heyasa; that is a separate ticket."
     ],
-    "complexity": "XS",
+    "complexity": "S",
     "estimatedMinutes": 30,
     "budgets": {
       "maxAffectedComponents": 1,

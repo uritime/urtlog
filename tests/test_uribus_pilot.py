@@ -314,6 +314,13 @@ def test_plan_to_log_metrics_and_rest_mcp_cli_pilot(tmp_path: Path) -> None:
             assert m["settled_failed"] == 1
             assert m["unsettled_pending"] == 1
             assert pending["plan_event_id"] in m["unsettled_plan_ids"]
+            # The plan was made a moment ago: pending, but not stale.
+            assert m["unsettled_stale"] == 0
+            assert m["stale_after_seconds"] == 120
+            strict = client.call("proc://uribus/metrics/plan-to-log",
+                                 {"window_seconds": 3600, "stale_after_seconds": 0})["result"]
+            assert strict["unsettled_pending"] == 1
+            assert strict["unsettled_stale"] == 1
             assert m["blocker_counts"].get("EXECUTION_ERROR", 0) == 1
         finally:
             srv.shutdown()

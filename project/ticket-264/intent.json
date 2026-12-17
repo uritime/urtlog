@@ -1,0 +1,77 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-264",
+  "summary": "Report plans unsettled past a grace window separately from in-flight plans",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-264/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/uribus_pilot.py",
+    "tests/test_uribus_pilot.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "9b9cb41c8a1a445365e218af63e48fd9cfdce3fe",
+    "targetBranch": "main",
+    "outcome": "proc://uribus/metrics/plan-to-log reports unsettled_stale (plans without a terminal log older than stale_after_seconds, default 120) next to unsettled_pending, so health gates can ignore in-flight plans.",
+    "nonGoals": [
+      "Change how plans settle, recover or are counted in unsettled_pending.",
+      "Change Heyasa; that is a separate ticket."
+    ],
+    "complexity": "XS",
+    "estimatedMinutes": 30,
+    "budgets": {
+      "maxAffectedComponents": 1,
+      "maxImplementationFiles": 2,
+      "maxPublicInterfaceChanges": 1,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Add two additive fields and an optional stale_after_seconds argument to the existing metrics handler; existing fields keep their meaning.",
+      "components": [
+        {
+          "name": "uribus-pilot-metrics",
+          "paths": [
+            "src/urtlog/uribus_pilot.py",
+            "tests/test_uribus_pilot.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "plan-to-log-metrics/v1 gains unsettled_stale and stale_after_seconds (additive)."
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the commit; consumers that ignore the new fields are unaffected."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=. .venv/bin/python -m pytest -q tests",
+          "./project/governance-check.sh"
+        ],
+        "evidence": "768 tests pass; governance gate passes."
+      }
+    ]
+  }
+}

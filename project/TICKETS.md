@@ -258,4 +258,8 @@ The native allocator maintains this ticket index.
 | **ticket-255** | [`README.md`](./ticket-255/README.md) | - | - | - | - | - |
 | **ticket-256** | [`README.md`](./ticket-256/README.md) | - | - | - | - | - |
 | **ticket-257** | [`README.md`](./ticket-257/README.md) | - | - | - | - | - |
+| **ticket-259** | [`README.md`](./ticket-259/README.md) | - | - | - | - | - |
+| **ticket-260** | [`README.md`](./ticket-260/README.md) | - | - | - | - | - |
+| **ticket-261** | [`README.md`](./ticket-261/README.md) | - | - | - | - | - |
+| **ticket-262** | [`README.md`](./ticket-262/README.md) | - | - | - | - | - |
 <!-- AUTO:TICKET_INDEX:END -->

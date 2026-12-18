@@ -165,6 +165,16 @@ def archive_removed(
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS retention_removed(event_id TEXT PRIMARY KEY)")
     conn.execute("DELETE FROM temp.retention_removed")
     conn.executemany("INSERT OR IGNORE INTO temp.retention_removed VALUES (?)", ((i,) for i in ids))
+    # Retention deletes by requested ID, but the archive's inner joins omit missing
+    # records or links. Check each selected ID under the same write lock before
+    # opening any file, even when both endpoints passed the startup probe.
+    matched = conn.execute(
+        "SELECT count(*) FROM temp.retention_removed r "
+        "WHERE EXISTS (SELECT 1 FROM event_chain c WHERE c.event_id = r.event_id) "
+        "AND EXISTS (SELECT 1 FROM events e WHERE e.event_id = r.event_id)"
+    ).fetchone()[0]
+    if matched != len(ids):
+        raise ValueError(f"URTLOG-CHAIN-UNLINKED: retention requested={len(ids)} matched={matched}")
     rows = conn.execute(
         "SELECT c.chain_seq, c.event_id, c.prev_hash, c.chain_hash, e.record_json "
         "FROM event_chain c JOIN temp.retention_removed r ON r.event_id = c.event_id "

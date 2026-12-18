@@ -163,6 +163,9 @@ def _now_us() -> int:
 
 def classify_failure_class(reason_code: str, detail: str = "") -> str:
     """Map an execution reason code and bounded diagnostic text to a canonical failure class."""
+    # This diagnosis disables retries. A mention in free-form details is insufficient.
+    if reason_code == "URTLOG-CHAIN-UNLINKED":
+        return "state_corruption"
     combined = f"{reason_code or ''} {detail or ''}".strip().casefold()
     if not combined:
         return "unknown"

@@ -49,6 +49,46 @@ def test_classify_failure_class_covers_all_systemic_blockers():
     assert classify_failure_class("something_completely_novel") == "unknown"
 
 
+def test_unlinked_chain_classification_requires_the_exact_reason_code():
+    code = "URTLOG-CHAIN-UNLINKED"
+    assert classify_failure_class(code) == "state_corruption"
+    assert classify_failure_class(code, "timeout during follow-up") == "state_corruption"
+    assert classify_failure_class("OTHER", f"observed {code}") == "unknown"
+    assert classify_failure_class(f"NOT-{code}") == "unknown"
+    assert classify_failure_class(f"{code}-RECOVERED") == "unknown"
+    assert classify_failure_class("connection_reset", code) == "transient_infra"
+
+
+def test_unlinked_chain_evaluation_stops_automatic_retry(tmp_path):
+    base_us = 1_795_640_000_000_000
+    params = {
+        "subject_event_id": "retention-1",
+        "target_urn": "urn:uritime:test:retention",
+        "repository": "uritime/urtlog",
+        "executor": "test:retention",
+        "reason_code": "URTLOG-CHAIN-UNLINKED",
+        "detail": "retention requested=6 matched=5",
+        "duration_ms": 1.0,
+    }
+    ev = build_operation_evaluation(**params, outcome="failed")
+    assert ev.failure_class == "state_corruption"
+    assert build_operation_evaluation(**params, outcome="succeeded").failure_class == "none"
+    override = build_operation_evaluation(**params, outcome="failed", failure_class="code_defect")
+    assert override.failure_class == "code_defect"
+
+    with UrtLogStore(tmp_path) as store:
+        record = record_operation_evaluation(store, ev, owner_principal="heyasa", at_us=base_us)
+        assert record.metadata["failure_class"] == "state_corruption"
+        assert record.metadata["reason_code"] == params["reason_code"]
+        verdict = evaluate_circuit_breaker(
+            store, _ctx(), target_urn=ev.target_urn, repository=ev.repository, now_us=base_us + 1
+        )
+        assert verdict["latest_failure_class"] == "state_corruption"
+        assert verdict["tripped"] is True
+        assert verdict["allow_retry"] is False
+        assert verdict["recommended_action"] == "run_deterministic_repair"
+
+
 def test_compute_operation_score_ordering_and_clamping():
     perfect = compute_operation_score(
         outcome="succeeded",

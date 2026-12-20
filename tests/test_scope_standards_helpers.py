@@ -3,7 +3,12 @@ from __future__ import annotations
 
 import pytest
 
-from urtlog.uribus_scope_standards import SCOPE_STANDARDS_SCHEMA, validate_scope_standards_profile
+from urtlog.uribus_scope_standards import (
+    SCOPE_STANDARDS_SCHEMA,
+    TICKET_ENVELOPE_SCHEMA,
+    upcast_ticket_envelope,
+    validate_scope_standards_profile,
+)
 
 
 def _valid_profile() -> dict:
@@ -79,3 +84,47 @@ def test_validate_scope_standards_profile_rejects_invalid_inputs(mutator, patter
     candidate = mutator(_valid_profile())
     with pytest.raises(ValueError, match=pattern):
         validate_scope_standards_profile(candidate)
+
+
+def test_upcast_ticket_envelope_aliasing_label_repo_and_determinism() -> None:
+    profile = validate_scope_standards_profile(_valid_profile())
+    raw = {
+        "schema_version": "planfile.ticket/v1",
+        "api_body": {
+            "id": "PLF-900",
+            "labels": ["github-repository:uritime/urtlog", "p1"],
+            "execution": {"queue": "coding-agent"},
+            "status": "done",
+            "summary": "Verify upcast parity",
+            "outcome": "failed",
+            "custom_extra": {"nested": 42},
+        },
+    }
+    env1 = upcast_ticket_envelope(raw, profile)
+    env2 = upcast_ticket_envelope(raw, profile)
+    assert env1 == env2
+    assert env1["schema"] == TICKET_ENVELOPE_SCHEMA
+    assert env1["quarantined"] is False
+    assert env1["canonical"]["ticket_id"] == "PLF-900"
+    assert env1["canonical"]["repository"] == "uritime/urtlog"
+    assert env1["canonical"]["state"] == "completed"
+    codes = [d["code"] for d in env1["drift_signals"]]
+    assert "MISSING_FAILURE_CLASS" in codes
+    assert "UNMAPPED_FIELDS" in codes
+    assert env1["preserved_extensions"]["custom_extra"] == {"nested": 42}
+
+
+def test_upcast_ticket_envelope_strict_quarantine_and_ambiguous_executor() -> None:
+    profile = validate_scope_standards_profile({**_valid_profile(), "validation_mode": "strict_quarantine"})
+    raw = {
+        "executor": {"handler": "worker-a"},
+        "execution": {"assigned_to": "worker-b", "queue": "default"},
+        "state": "totally_unknown_xyz_state",
+    }
+    env = upcast_ticket_envelope(raw, profile)
+    codes = [d["code"] for d in env["drift_signals"]]
+    assert env["quarantined"] is True
+    assert "MISSING_TICKET_ID" in codes
+    assert "MISSING_REPOSITORY" in codes
+    assert "AMBIGUOUS_EXECUTOR_QUEUE" in codes
+    assert "UNKNOWN_STATE" in codes

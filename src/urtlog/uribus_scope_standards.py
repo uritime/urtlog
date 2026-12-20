@@ -892,6 +892,166 @@ def _normalize_attachments(
     return out
 
 
+_CANONICAL_TICKET_KEYS = frozenset({
+    "schema", "schema_version", "ticket_id", "id", "ticket", "key", "repository", "repo",
+    "scope_uri", "state", "status", "execution_state", "queue", "executor", "execution",
+    "assignee", "title", "name", "summary", "description", "task", "body", "detail",
+    "labels", "attachments", "failure_class", "reason_code", "outcome", "api_body",
+})
+
+
+def _first_text(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> str:
+    for key in keys:
+        val = mapping.get(key)
+        if isinstance(val, str):
+            text = val.strip()
+            if text:
+                return text
+        elif val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def _unwrap_and_alias_ticket_fields(
+    raw: Mapping[str, Any],
+    effective_profile: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], str, dict[str, str]]:
+    working: dict[str, Any] = dict(raw)
+    source_schema = _first_text(working, ("schema", "schema_version")) or "foreign.unstandardized/v0"
+    api_body = working.get("api_body")
+    if isinstance(api_body, Mapping):
+        for k, v in api_body.items():
+            working.setdefault(str(k), v)
+
+    field_aliases = dict(effective_profile.get("field_aliases") or {})
+    mapped: dict[str, Any] = {}
+    for src_key, val in working.items():
+        canon_key = field_aliases.get(src_key, src_key)
+        if canon_key not in mapped or mapped[canon_key] in (None, "", []):
+            mapped[canon_key] = val
+    return working, mapped, source_schema, field_aliases
+
+
+def _extract_repo_from_labels(labels: list[str]) -> str:
+    for lbl in labels:
+        if lbl.startswith(("repository:", "github-repository:")):
+            return lbl.split(":", 1)[1].strip()
+    return ""
+
+
+def _normalize_label_list(raw_labels: Any) -> list[str]:
+    result: list[str] = []
+    for item in raw_labels or ():
+        text = str(item).strip()
+        if text:
+            result.append(text)
+    return result
+
+
+def _resolve_ticket_scope_uri(
+    mapped: Mapping[str, Any],
+    effective_profile: Mapping[str, Any],
+    repository: str,
+) -> str:
+    scope_uri = _first_text(mapped, ("scope_uri",)) or str(effective_profile.get("scope_uri") or "").strip()
+    if not scope_uri or scope_uri == "default":
+        return _derive_scope_from_repo(repository)
+    return scope_uri
+
+
+def _extract_ticket_identity(
+    mapped: Mapping[str, Any],
+    effective_profile: Mapping[str, Any],
+    drift_signals: list[dict[str, Any]],
+) -> tuple[str, str, str, list[str]]:
+    ticket_id = _first_text(mapped, ("ticket_id", "id", "ticket", "key"))
+    if not ticket_id:
+        drift_signals.append({"code": "MISSING_TICKET_ID"})
+
+    labels = _normalize_label_list(mapped.get("labels"))
+    repository = _first_text(mapped, ("repository", "repo")) or _extract_repo_from_labels(labels)
+    if not repository:
+        drift_signals.append({"code": "MISSING_REPOSITORY"})
+
+    scope_uri = _resolve_ticket_scope_uri(mapped, effective_profile, repository)
+    return ticket_id, repository, scope_uri, labels
+
+
+def _extract_executor_parts(mapped: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    raw_executor = mapped.get("executor")
+    executor_obj = raw_executor if isinstance(raw_executor, Mapping) else {}
+    execution_obj = mapped.get("execution") if isinstance(mapped.get("execution"), Mapping) else {}
+    handler = _first_text(executor_obj, ("handler",))
+    assigned_to = _first_text(execution_obj, ("assigned_to",))
+    str_executor = raw_executor.strip() if isinstance(raw_executor, str) else ""
+    queue = _first_text(execution_obj, ("queue",)) or _first_text(mapped, ("queue",))
+    return handler, assigned_to, str_executor, queue
+
+
+def _extract_ticket_executor_and_queue(
+    mapped: Mapping[str, Any],
+    drift_signals: list[dict[str, Any]],
+) -> tuple[str, str]:
+    handler, assigned_to, str_executor, queue = _extract_executor_parts(mapped)
+    executor = handler or assigned_to or str_executor or _first_text(mapped, ("assignee",))
+    if handler and assigned_to and handler != assigned_to:
+        drift_signals.append(
+            {"code": "AMBIGUOUS_EXECUTOR_QUEUE", "handler": handler, "assigned_to": assigned_to}
+        )
+    return executor, queue
+
+
+def _resolve_ticket_state(
+    mapped: Mapping[str, Any],
+    effective_profile: Mapping[str, Any],
+    drift_signals: list[dict[str, Any]],
+) -> tuple[str, str]:
+    raw_state = _first_text(mapped, ("state", "status", "execution_state"))
+    state_aliases = {
+        str(k).casefold(): str(v)
+        for k, v in (effective_profile.get("state_aliases") or {}).items()
+    }
+    if not raw_state:
+        drift_signals.append({"code": "MISSING_STATE"})
+        return "unknown", raw_state
+    if raw_state.casefold() in state_aliases:
+        return state_aliases[raw_state.casefold()], raw_state
+    state, matched_by = _vocab_classify("ticket_state", raw_state)
+    if state == "unknown" or matched_by == "unknown":
+        drift_signals.append({"code": "UNKNOWN_STATE", "raw_state": raw_state})
+    return state, raw_state
+
+
+def _extract_ticket_text_and_failure(
+    mapped: Mapping[str, Any],
+    ticket_id: str,
+    drift_signals: list[dict[str, Any]],
+) -> tuple[str, str, str | None, str | None]:
+    raw_fc = mapped.get("failure_class")
+    if mapped.get("outcome") == "failed" and (not raw_fc or raw_fc == "none"):
+        drift_signals.append({"code": "MISSING_FAILURE_CLASS"})
+    title = (_first_text(mapped, ("title", "name", "summary")) or ticket_id or "untitled")[:200]
+    desc = _first_text(mapped, ("description", "task", "body", "detail"))
+    reason_code = str(mapped["reason_code"]) if mapped.get("reason_code") else None
+    failure_class = str(raw_fc) if raw_fc else None
+    return title, desc, failure_class, reason_code
+
+
+def _collect_preserved_extensions(
+    working: Mapping[str, Any],
+    field_aliases: Mapping[str, str],
+    drift_signals: list[dict[str, Any]],
+) -> dict[str, Any]:
+    preserved = {
+        k: copy.deepcopy(v)
+        for k, v in working.items()
+        if k not in _CANONICAL_TICKET_KEYS and field_aliases.get(k, k) not in _CANONICAL_TICKET_KEYS
+    }
+    if preserved:
+        drift_signals.append({"code": "UNMAPPED_FIELDS", "fields": sorted(preserved)[:20]})
+    return preserved
+
+
 def upcast_ticket_envelope(
     raw: Mapping[str, Any],
     effective_profile: Mapping[str, Any],
@@ -905,119 +1065,40 @@ def upcast_ticket_envelope(
         raise ValueError("raw ticket payload must be a mapping")
     assert_secret_free(dict(raw), "ticket_payload")
 
-    # Unwrap Planfile strict_v1 api_body or trigger_events if present
-    working: dict[str, Any] = dict(raw)
-    source_schema = str(working.get("schema") or working.get("schema_version") or "foreign.unstandardized/v0")
-    if isinstance(working.get("api_body"), Mapping):
-        for k, v in working["api_body"].items():
-            working.setdefault(str(k), v)
-
-    # Apply scope-configured field aliases without destroying original keys
-    field_aliases = dict(effective_profile.get("field_aliases") or {})
-    mapped: dict[str, Any] = {}
-    used_source_keys: set[str] = set()
-    for src_key, val in working.items():
-        canon_key = field_aliases.get(src_key, src_key)
-        if canon_key not in mapped or mapped[canon_key] in (None, "", []):
-            mapped[canon_key] = val
-        used_source_keys.add(src_key)
-
+    working, mapped, source_schema, field_aliases = _unwrap_and_alias_ticket_fields(raw, effective_profile)
     drift_signals: list[dict[str, Any]] = []
-    ticket_id = str(
-        mapped.get("ticket_id") or mapped.get("id") or mapped.get("ticket") or mapped.get("key") or ""
-    ).strip()
-    if not ticket_id:
-        drift_signals.append({"code": "MISSING_TICKET_ID"})
-
-    repository = str(mapped.get("repository") or mapped.get("repo") or "").strip()
-    labels = [str(x).strip() for x in (mapped.get("labels") or ()) if str(x).strip()]
-    if not repository:
-        for lbl in labels:
-            if lbl.startswith(("repository:", "github-repository:")):
-                repository = lbl.split(":", 1)[1].strip()
-                break
-    if not repository:
-        drift_signals.append({"code": "MISSING_REPOSITORY"})
-
-    scope_uri = str(mapped.get("scope_uri") or effective_profile.get("scope_uri") or "").strip()
-    if not scope_uri or scope_uri == "default":
-        scope_uri = _derive_scope_from_repo(repository)
-
-    # Reconcile queue / executor / handler from Subactor envelope-v2 or flat ticket
-    executor_obj = mapped.get("executor") if isinstance(mapped.get("executor"), Mapping) else {}
-    execution_obj = mapped.get("execution") if isinstance(mapped.get("execution"), Mapping) else {}
-    executor = str(
-        executor_obj.get("handler")
-        or execution_obj.get("assigned_to")
-        or (mapped.get("executor") if isinstance(mapped.get("executor"), str) else "")
-        or mapped.get("assignee")
-        or ""
-    ).strip()
-    queue = str(execution_obj.get("queue") or mapped.get("queue") or "").strip()
-    if executor_obj.get("handler") and execution_obj.get("assigned_to") and executor_obj.get("handler") != execution_obj.get("assigned_to"):
-        drift_signals.append(
-            {
-                "code": "AMBIGUOUS_EXECUTOR_QUEUE",
-                "handler": str(executor_obj.get("handler")),
-                "assigned_to": str(execution_obj.get("assigned_to")),
-            }
-        )
-
-    raw_state = str(mapped.get("state") or mapped.get("status") or mapped.get("execution_state") or "").strip()
-    state_aliases = {str(k).casefold(): str(v) for k, v in (effective_profile.get("state_aliases") or {}).items()}
-    if not raw_state:
-        state = "unknown"
-        drift_signals.append({"code": "MISSING_STATE"})
-    elif raw_state.casefold() in state_aliases:
-        state = state_aliases[raw_state.casefold()]
-    else:
-        state, matched_by = _vocab_classify("ticket_state", raw_state)
-        if state == "unknown" or matched_by == "unknown":
-            drift_signals.append({"code": "UNKNOWN_STATE", "raw_state": raw_state})
-
-    raw_fc = mapped.get("failure_class")
-    if mapped.get("outcome") == "failed" and (not raw_fc or raw_fc == "none"):
-        drift_signals.append({"code": "MISSING_FAILURE_CLASS"})
-
-    title = str(mapped.get("title") or mapped.get("name") or mapped.get("summary") or ticket_id or "untitled").strip()[:200]
-    desc = str(mapped.get("description") or mapped.get("task") or mapped.get("body") or mapped.get("detail") or "").strip()
+    ticket_id, repository, scope_uri, labels = _extract_ticket_identity(mapped, effective_profile, drift_signals)
+    executor, queue = _extract_ticket_executor_and_queue(mapped, drift_signals)
+    state, raw_state = _resolve_ticket_state(mapped, effective_profile, drift_signals)
+    title, desc, failure_class, reason_code = _extract_ticket_text_and_failure(mapped, ticket_id, drift_signals)
     attachments = _normalize_attachments(mapped.get("attachments"), ticket_id=ticket_id, vault=vault, drift_signals=drift_signals)
-
-    known_canonical = {
-        "schema", "schema_version", "ticket_id", "id", "ticket", "key", "repository", "repo",
-        "scope_uri", "state", "status", "execution_state", "queue", "executor", "execution",
-        "assignee", "title", "name", "summary", "description", "task", "body", "detail",
-        "labels", "attachments", "failure_class", "reason_code", "outcome", "api_body",
-    }
-    preserved_extensions = {k: copy.deepcopy(v) for k, v in working.items() if k not in known_canonical and field_aliases.get(k, k) not in known_canonical}
-    if preserved_extensions:
-        drift_signals.append({"code": "UNMAPPED_FIELDS", "fields": sorted(preserved_extensions)[:20]})
+    preserved_extensions = _collect_preserved_extensions(working, field_aliases, drift_signals)
 
     validation_mode = str(effective_profile.get("validation_mode") or "tolerant_upcast")
-    fatal_drift = any(d["code"] in {"MISSING_TICKET_ID", "UNKNOWN_STATE", "AMBIGUOUS_EXECUTOR_QUEUE"} for d in drift_signals)
-    quarantined = validation_mode == "strict_quarantine" and fatal_drift
-
-    canonical = {
-        "ticket_id": ticket_id or "unidentified",
-        "scope_uri": scope_uri,
-        "repository": repository,
-        "state": state,
-        "raw_state": raw_state,
-        "queue": queue,
-        "executor": executor,
-        "title": title,
-        "description_summary": desc[:600],
-        "labels": labels,
-        "failure_class": str(raw_fc) if raw_fc else None,
-        "reason_code": str(mapped.get("reason_code")) if mapped.get("reason_code") else None,
-        "attachments": attachments,
-    }
+    fatal_drift = any(
+        d["code"] in {"MISSING_TICKET_ID", "UNKNOWN_STATE", "AMBIGUOUS_EXECUTOR_QUEUE"}
+        for d in drift_signals
+    )
     envelope = {
         "schema": TICKET_ENVELOPE_SCHEMA,
         "source_schema": source_schema,
         "validation_mode": validation_mode,
-        "quarantined": quarantined,
-        "canonical": canonical,
+        "quarantined": validation_mode == "strict_quarantine" and fatal_drift,
+        "canonical": {
+            "ticket_id": ticket_id or "unidentified",
+            "scope_uri": scope_uri,
+            "repository": repository,
+            "state": state,
+            "raw_state": raw_state,
+            "queue": queue,
+            "executor": executor,
+            "title": title,
+            "description_summary": desc[:600],
+            "labels": labels,
+            "failure_class": failure_class,
+            "reason_code": reason_code,
+            "attachments": attachments,
+        },
         "drift_signals": drift_signals,
         "preserved_extensions": preserved_extensions,
         "advisory_only": True,

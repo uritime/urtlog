@@ -154,6 +154,24 @@ from .service_permissions import (
     register_service_permission_handler,
 )
 from .shs_twinpilot import adapt_shs_incidents, adapt_twinpilot_observations
+from .bitemporal import (
+    event_time_us,
+    knowledge_sequence,
+    knowledge_time_us,
+    replay_bitemporal,
+)
+from .causality import (
+    audit_causality,
+    record_aggregate_identity,
+    record_causation_id,
+    record_correlation_id,
+)
+from .corrections import (
+    correction_chain,
+    make_correction,
+    make_supersession,
+    resolve_corrections,
+)
 from .store import UrtLogStore
 from .uribus import (
     URIBUS_SCHEMA,
@@ -360,4 +378,16 @@ __all__ = [
     "resolve_asgi_http_uri",
     "resolve_http_uri",
     "resolve_uribus_config",
+    "audit_causality",
+    "record_aggregate_identity",
+    "record_causation_id",
+    "record_correlation_id",
+    "event_time_us",
+    "knowledge_sequence",
+    "knowledge_time_us",
+    "replay_bitemporal",
+    "correction_chain",
+    "make_correction",
+    "make_supersession",
+    "resolve_corrections",
 ]

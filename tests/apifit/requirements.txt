@@ -1,0 +1,3 @@
+# Offline pin for optional ApiFit integration tests (install from local wheelhouse)
+--no-index
+apifit==0.4.1

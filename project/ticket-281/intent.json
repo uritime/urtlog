@@ -1,0 +1,83 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-281",
+  "summary": "Export additive URTLog hardening APIs",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P2",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-281/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/__init__.py",
+    "tests/test_public_additive_exports.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "3e7b8044d285fabe21b957dda300d59793ff702c",
+    "outcome": "Expose stable additive hardening APIs from urtlog.__init__ without removing or renaming existing exports.",
+    "nonGoals": [
+      "No behavior changes to hardening modules.",
+      "No new runtime dependency."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 15,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 1,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Re-export tested public symbols from projections, agent_context, otel, jsonl_stream, upcast, storage_benchmark and backup; keep all existing exports intact.",
+      "components": [
+        {
+          "name": "urtlog-public-exports",
+          "paths": [
+            "src/urtlog/__init__.py",
+            "tests/test_public_additive_exports.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "Additive urtlog package-level exports for hardening modules; existing __all__ entries unchanged."
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-281 commit; new exports are additive only."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_public_additive_exports.py"
+        ],
+        "evidence": "New exports import and preserve existing public symbols."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "Full URTLog suite passes."
+      }
+    ]
+  }
+}

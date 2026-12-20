@@ -1,0 +1,74 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-276",
+  "summary": "URTLog Python compatibility CI matrix",
+  "workstream": "infrastructure",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-276/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    ".github/workflows/urtlog-compatibility.yml"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "78cdc0f539247518099b378fa3b28cf1fc11c328",
+    "outcome": "Add pinned-action GitHub workflow running the URTLog test suite across Python 3.11, 3.12 and 3.13 for push and pull requests to main.",
+    "nonGoals": [
+      "No publish/tag/release job and no secret usage.",
+      "No change to runtime source or dependencies.",
+      "No package publication or push."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 15,
+    "budgets": {
+      "maxImplementationFiles": 1,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Add .github/workflows/urtlog-compatibility.yml with pinned checkout and setup-python SHAs and a 3.11/3.12/3.13 test matrix.",
+      "components": [
+        {
+          "name": "urtlog-ci-matrix",
+          "paths": [
+            ".github/workflows/urtlog-compatibility.yml"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-276 commit; workflow is additive."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "./project/governance-check.sh --base main",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "Governance gate and full URTLog suite pass; workflow YAML is valid and pinned."
+      }
+    ]
+  }
+}

@@ -480,6 +480,157 @@ class Custody:
         }
 
 
+_DEFAULT_ANCHOR_BY_KIND = {"template": "template", "trigger": "reactive", "sensor": "sensor"}
+_DEFAULT_STATUS_BY_KIND = {
+    "intent": "planned",
+    "log": "succeeded",
+    "template": "active",
+    "trigger": "armed",
+    "sensor": "ok",
+    "contract": "proposed",
+}
+
+
+def _optional_field(data: dict[str, Any], snake: str, camel: str) -> Any:
+    """Return explicit snake_case field if present, preserving falsy/None values before camelCase fallback."""
+    return data.get(snake) if snake in data else data.get(camel)
+
+
+def _str_tuple(raw: Any) -> tuple[str, ...]:
+    """Convert an optional iterable of values into a tuple of strings."""
+    return tuple(str(x) for x in (raw or ()))
+
+
+def _resolve_urt_at_us(raw_urt: dict[str, Any], kind: str) -> int:
+    """Extract microsecond timestamp from a mapping ``urt`` block or reactive default."""
+    at_us = raw_urt.get("at_us")
+    if isinstance(at_us, bool) or not isinstance(at_us, int):
+        at_raw = raw_urt.get("at")
+        if isinstance(at_raw, str):
+            return parse_utc_us(at_raw)
+        if kind in _DEFAULT_ANCHOR_BY_KIND:
+            return int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+        raise ValueError("urt.at_us or urt.at is required")
+    return at_us
+
+
+def _parse_urt_from_mapping(raw_urt: dict[str, Any], kind: str) -> UrtTime:
+    """Parse a dictionary ``urt`` block into ``UrtTime``."""
+    at_us = _resolve_urt_at_us(raw_urt, kind)
+    start_us = raw_urt.get("start_us")
+    if start_us is None and isinstance(raw_urt.get("start"), str):
+        start_us = parse_utc_us(raw_urt["start"])
+    end_us = raw_urt.get("end_us")
+    if end_us is None and isinstance(raw_urt.get("end"), str):
+        end_us = parse_utc_us(raw_urt["end"])
+    return UrtTime(
+        at_us=at_us,
+        start_us=start_us,
+        end_us=end_us,
+        step_seconds=int(raw_urt.get("step_seconds") or 0),
+        anchor=raw_urt.get("anchor") or _DEFAULT_ANCHOR_BY_KIND.get(kind),
+        tzid=str(raw_urt.get("tzid") or "UTC"),
+    )
+
+
+def _parse_urt_from_record_dict(data: dict[str, Any], kind: str) -> UrtTime:
+    """Resolve ``UrtTime`` from structured ``urt`` dict, top-level timestamps, or reactive defaults."""
+    raw_urt = data.get("urt")
+    if isinstance(raw_urt, dict):
+        return _parse_urt_from_mapping(raw_urt, kind)
+    at_raw = data.get("occurredAt") or data.get("at") or data.get("at_us")
+    if isinstance(at_raw, int) and not isinstance(at_raw, bool):
+        return UrtTime(at_us=at_raw)
+    if isinstance(at_raw, str):
+        return UrtTime(at_us=parse_utc_us(at_raw))
+    if kind in _DEFAULT_ANCHOR_BY_KIND:
+        return UrtTime(
+            at_us=int(datetime.now(timezone.utc).timestamp() * 1_000_000),
+            anchor=_DEFAULT_ANCHOR_BY_KIND[kind],
+        )
+    raise ValueError("record timestamp is required")
+
+
+def _parse_record_uri(data: dict[str, Any]) -> OperationUri:
+    """Parse canonical string or ``{"raw": ...}`` URI field into ``OperationUri``."""
+    raw_uri = data.get("uri")
+    raw_uri_str = raw_uri.get("raw") if isinstance(raw_uri, dict) else raw_uri
+    if not isinstance(raw_uri_str, str) or not raw_uri_str.strip():
+        raise ValueError("record uri is required")
+    return OperationUri.parse(raw_uri_str)
+
+
+def _parse_data_refs(raw_items: Any, *, sensitivity: str, planned: bool) -> tuple[DataRef, ...]:
+    """Deserialize an optional sequence of ``DataRef`` dictionaries."""
+    return tuple(
+        DataRef.from_dict(item, default_sensitivity=sensitivity, default_planned=planned)
+        for item in (raw_items or ())
+    )
+
+
+def _parse_record_custody(data: dict[str, Any]) -> Custody | None:
+    """Parse optional chain-of-custody mapping into ``Custody``."""
+    cust_raw = data.get("custody")
+    if not isinstance(cust_raw, dict):
+        return None
+    return Custody(
+        commissioned_by=str(cust_raw.get("commissioned_by") or cust_raw.get("commissionedBy") or "system"),
+        delegation_chain=_str_tuple(cust_raw.get("delegation_chain") or cust_raw.get("delegationChain")),
+        executed_by=str(cust_raw.get("executed_by") or cust_raw.get("executedBy") or "system"),
+        recipients=_str_tuple(cust_raw.get("recipients")),
+    )
+
+
+def _resolve_record_kind_and_status(data: dict[str, Any]) -> tuple[str, bool, str]:
+    """Normalize kind alias, planned flag, and default-aware lowercase status."""
+    raw_kind = str(data.get("kind") or "log").strip()
+    kind = KIND_ALIASES.get(raw_kind.upper(), raw_kind.lower())
+    planned = kind in {"intent", "template"}
+    status = str(data.get("status") or _DEFAULT_STATUS_BY_KIND.get(kind, "succeeded")).strip().lower()
+    return kind, planned, status
+
+
+def _resolve_record_meta_and_source(data: dict[str, Any]) -> tuple[dict[str, Any], str, str]:
+    """Extract normalized metadata dict, source string, and log_type."""
+    meta = dict(data.get("metadata") or {})
+    source = str(data.get("source") or meta.get("source") or "urtlog")
+    log_type = str(data.get("log_type") or data.get("logType") or "lifecycle")
+    return meta, source, log_type
+
+
+def _resolve_record_actor(data: dict[str, Any], custody: Custody | None) -> str:
+    """Resolve effective actor string from explicit actor field, custody, or default."""
+    raw_actor = data.get("actor")
+    if isinstance(raw_actor, dict):
+        return str(raw_actor.get("id") or "system")
+    if isinstance(raw_actor, str) and raw_actor.strip():
+        return raw_actor.strip()
+    if custody is not None:
+        return custody.executed_by
+    return "system"
+
+
+def _resolve_record_event_id(
+    data: dict[str, Any],
+    *,
+    kind: str,
+    op_uri: OperationUri,
+    at_us: int,
+    run_id: Any,
+    causation_id: Any,
+) -> str:
+    """Use supplied ``event_id``/``eventUrn`` or derive deterministic content SHA-256 ID."""
+    event_id = data.get("event_id") or data.get("eventUrn")
+    if isinstance(event_id, str) and event_id.strip():
+        return event_id.strip()
+    basis = json.dumps(
+        {"kind": kind, "uri": op_uri.raw, "at_us": at_us, "run": run_id, "cause": causation_id},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return f"evt-{hashlib.sha256(basis).hexdigest()[:16]}"
+
+
 @dataclass(frozen=True)
 class UrtEventRecord:
     """Canonical 4-tuple temporal event or planned DSL operation with prefix families, lifecycle stage, and custody."""
@@ -669,123 +820,27 @@ class UrtEventRecord:
         """Deserialize canonical v2 dicts or uppercase/camelCase wire records."""
         if not isinstance(data, dict):
             raise ValueError("UrtEventRecord requires an object mapping")
-        raw_kind = str(data.get("kind") or "log").strip()
-        kind = KIND_ALIASES.get(raw_kind.upper(), raw_kind.lower())
-        planned = kind in {"intent", "template"}
-
-        raw_urt = data.get("urt")
-        if isinstance(raw_urt, dict):
-            at_us = raw_urt.get("at_us")
-            if isinstance(at_us, bool) or not isinstance(at_us, int):
-                at_raw = raw_urt.get("at")
-                if not isinstance(at_raw, str):
-                    if kind in {"template", "trigger", "sensor"}:
-                        at_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
-                    else:
-                        raise ValueError("urt.at_us or urt.at is required")
-                else:
-                    at_us = parse_utc_us(at_raw)
-            start_us = raw_urt.get("start_us")
-            if start_us is None and isinstance(raw_urt.get("start"), str):
-                start_us = parse_utc_us(raw_urt["start"])
-            end_us = raw_urt.get("end_us")
-            if end_us is None and isinstance(raw_urt.get("end"), str):
-                end_us = parse_utc_us(raw_urt["end"])
-            default_anchor = {"template": "template", "trigger": "reactive", "sensor": "sensor"}.get(kind)
-            urt = UrtTime(
-                at_us=at_us,
-                start_us=start_us,
-                end_us=end_us,
-                step_seconds=int(raw_urt.get("step_seconds") or 0),
-                anchor=raw_urt.get("anchor") or default_anchor,
-                tzid=str(raw_urt.get("tzid") or "UTC"),
-            )
-        else:
-            at_raw = data.get("occurredAt") or data.get("at") or data.get("at_us")
-            if isinstance(at_raw, int) and not isinstance(at_raw, bool):
-                at_us = at_raw
-                urt = UrtTime(at_us=at_us)
-            elif isinstance(at_raw, str):
-                at_us = parse_utc_us(at_raw)
-                urt = UrtTime(at_us=at_us)
-            elif kind in {"template", "trigger", "sensor"}:
-                at_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
-                urt = UrtTime(
-                    at_us=at_us,
-                    anchor={"template": "template", "trigger": "reactive", "sensor": "sensor"}[kind],
-                )
-            else:
-                raise ValueError("record timestamp is required")
-
-        raw_uri = data.get("uri")
-        if isinstance(raw_uri, dict):
-            raw_uri_str = raw_uri.get("raw")
-        else:
-            raw_uri_str = raw_uri
-        if not isinstance(raw_uri_str, str) or not raw_uri_str.strip():
-            raise ValueError("record uri is required")
-        op_uri = OperationUri.parse(raw_uri_str)
-
+        kind, planned, status = _resolve_record_kind_and_status(data)
+        urt = _parse_urt_from_record_dict(data, kind)
+        op_uri = _parse_record_uri(data)
         sensitivity = str(data.get("sensitivity") or "internal")
-        inputs = tuple(
-            DataRef.from_dict(item, default_sensitivity=sensitivity, default_planned=planned)
-            for item in (data.get("inputs") or ())
+        inputs = _parse_data_refs(data.get("inputs"), sensitivity=sensitivity, planned=planned)
+        outputs = _parse_data_refs(data.get("outputs"), sensitivity=sensitivity, planned=planned)
+        custody = _parse_record_custody(data)
+        actor = _resolve_record_actor(data, custody)
+
+        run_id = _optional_field(data, "run_id", "runId")
+        parent_run_id = _optional_field(data, "parent_run_id", "parentRunId")
+        causation_id = _optional_field(data, "causation_id", "causationUrn")
+        meta, source, log_type = _resolve_record_meta_and_source(data)
+        log_urn = _optional_field(data, "log_urn", "logUrn")
+        event_id = _resolve_record_event_id(
+            data, kind=kind, op_uri=op_uri, at_us=urt.at_us, run_id=run_id, causation_id=causation_id
         )
-        outputs = tuple(
-            DataRef.from_dict(item, default_sensitivity=sensitivity, default_planned=planned)
-            for item in (data.get("outputs") or ())
-        )
-
-        cust_raw = data.get("custody")
-        custody: Custody | None = None
-        if isinstance(cust_raw, dict):
-            custody = Custody(
-                commissioned_by=str(cust_raw.get("commissioned_by") or cust_raw.get("commissionedBy") or "system"),
-                delegation_chain=tuple(
-                    str(x) for x in (cust_raw.get("delegation_chain") or cust_raw.get("delegationChain") or ())
-                ),
-                executed_by=str(cust_raw.get("executed_by") or cust_raw.get("executedBy") or "system"),
-                recipients=tuple(str(x) for x in (cust_raw.get("recipients") or ())),
-            )
-
-        raw_actor = data.get("actor")
-        if isinstance(raw_actor, dict):
-            actor = str(raw_actor.get("id") or "system")
-        elif isinstance(raw_actor, str) and raw_actor.strip():
-            actor = raw_actor.strip()
-        elif custody is not None:
-            actor = custody.executed_by
-        else:
-            actor = "system"
-
-        run_id = data.get("run_id") if "run_id" in data else data.get("runId")
-        parent_run_id = data.get("parent_run_id") if "parent_run_id" in data else data.get("parentRunId")
-        causation_id = data.get("causation_id") if "causation_id" in data else data.get("causationUrn")
-        log_type = str(data.get("log_type") or data.get("logType") or "lifecycle")
-        log_urn = data.get("log_urn") if "log_urn" in data else data.get("logUrn")
-        default_status_map = {
-            "intent": "planned",
-            "log": "succeeded",
-            "template": "active",
-            "trigger": "armed",
-            "sensor": "ok",
-            "contract": "proposed",
-        }
-        status = str(data.get("status") or default_status_map.get(kind, "succeeded")).strip().lower()
-        event_id = data.get("event_id") or data.get("eventUrn")
-        if not isinstance(event_id, str) or not event_id.strip():
-            basis = json.dumps(
-                {"kind": kind, "uri": op_uri.raw, "at_us": urt.at_us, "run": run_id, "cause": causation_id},
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-            event_id = f"evt-{hashlib.sha256(basis).hexdigest()[:16]}"
-
-        meta = dict(data.get("metadata") or {})
         return cls(
-            event_id=event_id.strip(),
+            event_id=event_id,
             kind=kind,
-            source=str(data.get("source") or meta.get("source") or "urtlog"),
+            source=source,
             urt=urt,
             uri=op_uri,
             inputs=inputs,
@@ -794,13 +849,13 @@ class UrtEventRecord:
             repository=data.get("repository"),
             actor=actor,
             sensitivity=sensitivity,
-            owner_principal=data.get("owner_principal") or data.get("ownerPrincipal"),
+            owner_principal=_optional_field(data, "owner_principal", "ownerPrincipal"),
             causation_id=causation_id,
             summary=str(data.get("summary") or ""),
             metadata=meta,
             run_id=run_id,
             parent_run_id=parent_run_id,
-            call_path=data.get("call_path") or data.get("callPath"),
+            call_path=_optional_field(data, "call_path", "callPath"),
             stage=data.get("stage"),
             log_type=log_type,
             log_urn=log_urn,

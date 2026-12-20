@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-291",
+  "summary": "Decompose UrtEventRecord.from_dict helpers in dsl.py",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-291/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/dsl.py",
+    "tests/test_dsl_from_dict_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "7b06abf1888654d1680f6e3e859a3a233c4697cb",
+    "outcome": "Decompose UrtEventRecord.from_dict in src/urtlog/dsl.py into cohesive parsing and field-resolution helpers (from_dict AST CC <= 6, every new helper AST CC <= 10) with comprehensive helper and deserialization tests in tests/test_dsl_from_dict_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to canonical v2 dict schema, camelCase wire compatibility, implicit reactive timestamps, custody precedence, or deterministic evt-<hash> IDs.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _optional_field, _resolve_urt_at_us, _parse_urt_from_mapping, _parse_urt_from_record_dict, _parse_record_uri, _str_tuple, _parse_record_custody, _parse_data_refs, _resolve_record_kind_and_status, _resolve_record_actor, and _resolve_record_event_id above UrtEventRecord.",
+      "components": [
+        {
+          "name": "urtlog-dsl-from-dict",
+          "paths": [
+            "src/urtlog/dsl.py",
+            "tests/test_dsl_from_dict_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-291 commit; changes are confined to src/urtlog/dsl.py and tests/test_dsl_from_dict_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_dsl_from_dict_helpers.py tests/test_dsl_registry.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of UrtEventRecord.from_dict <= 6 and all new helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 7b06abf1888654d1680f6e3e859a3a233c4697cb",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

@@ -1,0 +1,79 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-283",
+  "summary": "Add automated URITime cross-repo E2E and live PostgreSQL CI workflow (INT-005 INT-006 INT-007)",
+  "workstream": "infrastructure",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-283/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    ".github/workflows/uritime-cross-repo-e2e.yml"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "d7fb3eb7d335e1014ee022202e008f1a7f86f7ae",
+    "outcome": "Add automated GitHub Actions CI workflow running URITime cross-repo (urt+urtlog+uribus) golden contract + E2E smoke and live PostgreSQL 16 sink tests.",
+    "nonGoals": [
+      "No runtime Python source changes.",
+      "No package release or SemVer bump."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 1,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Configure .github/workflows/uritime-cross-repo-e2e.yml with pinned checkout/setup-python SHAs, a cross-repo E2E job over urt+urtlog+uribus, and a postgres:16-alpine service job executing tests/test_postgres_live_sink.py.",
+      "components": [
+        {
+          "name": "uritime-cross-repo-e2e-ci",
+          "paths": [
+            ".github/workflows/uritime-cross-repo-e2e.yml"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-283 commit to remove the additive CI workflow."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "URTIME_GOLDEN_CONTRACT=../urt/models/golden-contract-v1.json PYTHONPATH=../urt/src:src:../uribus/src python3 -m pytest -q -p no:cacheprovider -p no:wellmanifest_governance models/test_shared_golden_contract.py"
+        ],
+        "evidence": "Cross-repo golden contract tests and inline E2E smoke pass locally."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh"
+        ],
+        "evidence": "Workflow YAML parses cleanly and governance checks pass."
+      }
+    ]
+  }
+}

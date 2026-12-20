@@ -1,0 +1,94 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-271",
+  "summary": "URTLog OpenTelemetry mapping and streaming JSONL quarantine",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-271/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/jsonl_stream.py",
+    "src/urtlog/otel.py",
+    "tests/test_jsonl_stream.py",
+    "tests/test_otel.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "78cdc0f539247518099b378fa3b28cf1fc11c328",
+    "outcome": "URTLog gains a payload-free deterministic OpenTelemetry span mapping with optional exporter and streaming JSONL import/export with checksums, quarantined bad lines and resumable checkpoints.",
+    "nonGoals": [
+      "No external OpenTelemetry SDK dependency; exporter uses an injectable callable.",
+      "No raw payload or secret leakage in span attributes.",
+      "No package publication or push."
+    ],
+    "complexity": "M",
+    "estimatedMinutes": 60,
+    "budgets": {
+      "maxImplementationFiles": 4,
+      "maxAffectedComponents": 2,
+      "maxPublicInterfaceChanges": 2,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Add urtlog.otel (payload-free trace/span mapping plus optional exporter) and urtlog.jsonl_stream (streaming import/export, quarantine, checksum and resume).",
+      "components": [
+        {
+          "name": "urtlog-otel",
+          "paths": [
+            "src/urtlog/otel.py",
+            "tests/test_otel.py"
+          ]
+        },
+        {
+          "name": "urtlog-jsonl-stream",
+          "paths": [
+            "src/urtlog/jsonl_stream.py",
+            "tests/test_jsonl_stream.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "Additive urtlog.otel API: trace_span_for_record, export_trace_span.",
+        "Additive urtlog.jsonl_stream API: stream_import_jsonl, stream_export_jsonl."
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-271 commit; no existing module behavior changes."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_otel.py tests/test_jsonl_stream.py"
+        ],
+        "evidence": "Span mapping redacts payloads, quarantine preserves bad lines and resume skips committed offsets with checksums."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "Full URTLog suite passes with no regression of existing public interfaces."
+      }
+    ]
+  }
+}

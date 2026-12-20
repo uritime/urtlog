@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-290",
+  "summary": "Decompose CLI parser setup and command dispatch helpers in cli.py",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-290/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/cli.py",
+    "tests/test_cli_dispatch_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "c1799f8042d1009adaf47a8ecb76f14749aadc48",
+    "outcome": "Decompose main() in src/urtlog/cli.py into _build_parser(), per-command handlers, and _STORE_COMMAND_HANDLERS (main AST CC <= 5, every new helper AST CC <= 10) with dispatch and edge-case tests in tests/test_cli_dispatch_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to CLI arguments, JSON output schemas, exit codes, or subcommand help text.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _build_parser, _emit_json, _cmd_registry_import, focused ingest helpers (_ingest_sqlite_or_ops, _ingest_evops_file, _ingest_json_source, _cmd_ingest), per-subcommand _cmd_* functions, and _STORE_COMMAND_HANDLERS dispatch table.",
+      "components": [
+        {
+          "name": "urtlog-cli-dispatch",
+          "paths": [
+            "src/urtlog/cli.py",
+            "tests/test_cli_dispatch_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-290 commit; changes are confined to src/urtlog/cli.py and tests/test_cli_dispatch_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_cli_dispatch_helpers.py tests/test_cli_shell.py tests/test_cli_state.py tests/test_cli_table_shell_wiring.py tests/test_cli_utils.py tests/test_cli_version.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of main <= 5 and all helpers <= 10; full test suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base c1799f8042d1009adaf47a8ecb76f14749aadc48",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

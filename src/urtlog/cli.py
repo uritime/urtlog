@@ -7,7 +7,7 @@ import importlib.metadata
 import json
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, Callable
 
 from .adapters import (
     PolyglotUriCatalog,
@@ -82,6 +82,11 @@ def _add_advisory_catalog_options(parser: argparse.ArgumentParser) -> None:
         default=False,
         help="Opt in to non-executing proposal-only mutating candidates bound to an admission owner",
     )
+
+
+def _emit_json(payload: Any, *, ensure_ascii: bool = False) -> None:
+    """Serialize payload as indented JSON to stdout."""
+    print(json.dumps(payload, indent=2, ensure_ascii=ensure_ascii))
 
 
 def _run_registry_import(args: argparse.Namespace, reg: UnifiedRegistry | None) -> tuple[dict[str, Any], int]:
@@ -191,7 +196,8 @@ def _resolve_version() -> str:
         return "0.0.0+unknown"
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
+    """Build top-level urtlog CLI argument parser and register all subcommands."""
     parser = argparse.ArgumentParser(prog="urtlog", description="URT/URI/URN temporal event DB & DSL CLI")
     parser.add_argument("--version", action="version", version=f"%(prog)s {_resolve_version()}")
     parser.add_argument("--state", type=Path, default=resolve_state_dir() or Path(".urtlog"),
@@ -417,341 +423,655 @@ def main(argv: list[str] | None = None) -> int:
         "Start interactive URTLog CLI shell REPL (table, tail, query, tree, custody, registry, ...)",
         configure_shell_parser,
     )
+    return parser
 
+
+def _cmd_registry_import(args: argparse.Namespace) -> int:
+    """Execute ``registry-import`` in dry-run mode or inside store/registry contexts."""
+    if args.dry_run:
+        report, code = _run_registry_import(args, None)
+        _emit_json(report)
+        return code
+    with UrtLogStore(args.state) as store:
+        with UnifiedRegistry(args.state, policy=store.policy) as reg:
+            report, code = _run_registry_import(args, reg)
+            _emit_json(report)
+            return code
+
+
+def _ingest_sqlite_or_ops(args: argparse.Namespace, store: UrtLogStore, ctx: AccessContext) -> int | None:
+    """Ingest SQLite or ops JSONL sources; return None when source uses another path."""
+    if args.source == "heyasa":
+        return store.append_many(adapt_heyasa_urievents_sqlite(args.file, limit=args.limit))
+    if args.source == "willman":
+        return store.append_many(adapt_willman_events_sqlite(args.file, limit=args.limit))
+    if args.source in ("koru", "fixplesk", "supervisor"):
+        from .ops_ingest import adapt_fixplesk_uribus_jsonl, adapt_koru_events_jsonl, adapt_supervisor_events_jsonl
+
+        adapters = {
+            "koru": adapt_koru_events_jsonl,
+            "fixplesk": adapt_fixplesk_uribus_jsonl,
+            "supervisor": adapt_supervisor_events_jsonl,
+        }
+        return store.append_many(
+            adapters[args.source](
+                args.file,
+                principal=ctx.principal,
+                location_ip6=args.location_ip6,
+                limit=args.limit,
+            )
+        )
+    return None
+
+
+def _ingest_evops_file(args: argparse.Namespace, store: UrtLogStore, ctx: AccessContext) -> int:
+    """Ingest EvOps SQLite DB or JSON/JSONL records into the store."""
+    from .mesh_comm import adapt_evops_records, adapt_evops_sqlite
+
+    if args.file.read_bytes()[:16] == b"SQLite format 3\x00":
+        evops_rows = adapt_evops_sqlite(args.file, limit=args.limit, principal=ctx.principal)
+    else:
+        raw_text = args.file.read_text(encoding="utf-8")
+        try:
+            parsed_payload: Any = json.loads(raw_text)
+        except json.JSONDecodeError:
+            parsed_payload = raw_text
+        evops_rows = adapt_evops_records(parsed_payload, principal=ctx.principal)[: args.limit]
+    return store.append_many(evops_rows)
+
+
+def _ingest_json_source(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    parser: argparse.ArgumentParser,
+) -> tuple[int, list[Any]]:
+    """Ingest JSON-encoded analysis or snapshot payloads for non-SQLite/non-evops sources."""
+    payload = json.loads(args.file.read_text(encoding="utf-8"))
+    if args.source == "autonom":
+        from .autonom import adapt_autonom_cycle
+
+        return store.append_many(adapt_autonom_cycle(payload, principal=ctx.principal)), []
+    if args.source == "shs":
+        from .shs_twinpilot import adapt_shs_incidents
+
+        return store.append_many(adapt_shs_incidents(payload, principal=ctx.principal)), []
+    if args.source == "twinpilot":
+        from .shs_twinpilot import adapt_twinpilot_observations
+
+        return store.append_many(adapt_twinpilot_observations(payload, principal=ctx.principal)), []
+    if args.advise_facts:
+        from .facts import ingest_analysis_facts
+
+        if not isinstance(payload, dict) or payload.get("schema") != "reflex.analysis/v1":
+            parser.error("--advise-facts requires reflex.analysis/v1")
+        return ingest_analysis_facts(store, payload, principal=ctx.principal)
+    adapters = {
+        "reflex": adapt_reflex_analysis,
+        "diagit": adapt_diagit_findings,
+        "monag": adapt_monag_snapshot,
+    }
+    return store.append_many(adapters[args.source](payload)), []
+
+
+def _cmd_append_dsl(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    rec = parse_dsl_line(args.line, actor=ctx.principal, owner_principal=ctx.principal)
+    inserted = store.append(rec)
+    _emit_json({"inserted": inserted, "event_id": rec.event_id, "dsl": rec.to_dsl()}, ensure_ascii=True)
+    return 0
+
+
+def _cmd_ingest_facts(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    from .facts import stream_facts
+
+    return stream_facts(store, sys.stdin, sys.stdout, principal=ctx.principal, defer_advice=args.defer_advice)
+
+
+def _cmd_retry_facts(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    from .facts import retry_facts
+
+    results = retry_facts(store, principal=ctx.principal, limit=args.limit)
+    _emit_json({"facts": results}, ensure_ascii=True)
+    return int(any("error" in r or r.get("advice") in {"pending", "blocked"} for r in results))
+
+
+def _cmd_ingest(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    parser: argparse.ArgumentParser,
+) -> int:
+    """Handle the ``ingest`` subcommand across SQLite, EvOps, and JSON adapters."""
+    if args.advise_facts and args.source != "reflex":
+        parser.error("--advise-facts requires --source reflex")
+    results: list[Any] = []
+    count = _ingest_sqlite_or_ops(args, store, ctx)
+    if count is None:
+        if args.source == "evops":
+            count = _ingest_evops_file(args, store, ctx)
+        else:
+            count, results = _ingest_json_source(args, store, ctx, parser)
+    report: dict[str, Any] = {"source": args.source, "inserted": count}
+    if args.advise_facts:
+        report["facts"] = results
+    _emit_json(report, ensure_ascii=True)
+    return int(any("error" in r or r.get("advice") == "pending" for r in results))
+
+
+def _cmd_query(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    rows = store.query(
+        ctx,
+        kind=args.kind,
+        source=args.source,
+        repository=args.repo,
+        op_prefix=args.op_prefix,
+        res_prefix=args.res_prefix,
+        time_prefix=args.time_prefix,
+        call_prefix=args.call_prefix,
+        stage=args.stage,
+        log_type=args.log_type,
+        status=args.status,
+        input_urn=args.input_urn,
+        output_urn=args.output_urn,
+        since_us=parse_utc_us(args.since) if args.since else None,
+        until_us=parse_utc_us(args.until) if args.until else None,
+        text_query=args.text,
+        limit=args.limit,
+    )
+    _emit_json(rows)
+    return 0
+
+
+def _cmd_table(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    return run_table_command(args, store, ctx)
+
+
+def _cmd_shell(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    return run_shell_command(args, store, ctx)
+
+
+def _cmd_logic_tree(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    tree = store.logic_tree(
+        ctx,
+        call_prefix=args.call_prefix,
+        op_prefix=args.op_prefix,
+        res_prefix=args.res_prefix,
+        time_prefix=args.time_prefix,
+        repository=args.repo,
+        limit=args.limit,
+    )
+    if args.ascii:
+        print(tree["ascii"])
+    else:
+        _emit_json(tree)
+    return 0
+
+
+def _cmd_custody(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    _emit_json(store.custody_chain(args.urn, ctx))
+    return 0
+
+
+def _cmd_insights(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    _emit_json(store.access_insights(ctx, deny_threshold=args.deny_threshold))
+    return 0
+
+
+def _cmd_lineage(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    _emit_json(store.trace_lineage(args.urn, ctx))
+    return 0
+
+
+def _cmd_plan_dag(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    _emit_json(store.plan_dag(ctx, repository=args.repo))
+    return 0
+
+
+def _cmd_verify_chain(
+    _args: argparse.Namespace,
+    store: UrtLogStore,
+    _ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    report = store.verify_chain()
+    _emit_json(report)
+    return 0 if report["ok"] else 1
+
+
+def _cmd_chain_anchor_orphans(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    _ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    from .ops_ingest import anchor_store_orphans
+
+    _emit_json(anchor_store_orphans(store, dry_run=not args.apply))
+    return 0
+
+
+def _cmd_health_alerts(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    _ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    from .ops_ingest import collect_store_health_alerts
+
+    report = collect_store_health_alerts(
+        store,
+        max_eval_failed=args.max_eval_failed,
+        max_willman_failed=args.max_willman_failed,
+        max_heyasa_started=args.max_heyasa_started,
+        max_unsettled_plans=args.max_unsettled_plans,
+        location_ip6=args.location_ip6,
+    )
+    _emit_json(report)
+    return 0 if (report["ok"] or args.no_fail) else 2
+
+
+def _cmd_brief(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    now_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+    _emit_json(store.heyasa_brief(ctx, now_us=now_us, window_seconds=args.window_seconds, repository=args.repo))
+    return 0
+
+
+def _cmd_eval_record(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    diag = None if args.diagnosis_accurate is None else (args.diagnosis_accurate == "true")
+    ev = build_operation_evaluation(
+        subject_event_id=args.subject_event_id,
+        target_urn=args.target_urn,
+        outcome=args.outcome,
+        executor=args.executor,
+        duration_ms=args.duration_ms,
+        progress_delta=args.progress_delta,
+        state_clean=not args.dirty,
+        diagnosis_accurate=diag,
+        reason_code=args.reason_code,
+        detail=args.detail,
+        repository=args.repo,
+    )
+    rec = record_operation_evaluation(store, ev, owner_principal=ctx.principal, actor=ctx.principal)
+    _emit_json({"recorded": True, "event_id": rec.event_id, "evaluation": ev.to_dict()})
+    return 0
+
+
+def _cmd_eval_breaker(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    res = evaluate_circuit_breaker(
+        store,
+        ctx,
+        target_urn=args.target_urn,
+        repository=args.repo,
+        max_zero_progress_repeats=args.max_repeats,
+        window_seconds=args.window_seconds,
+    )
+    _emit_json(res)
+    return 0
+
+
+def _cmd_eval_scorecard(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    _emit_json(executor_scorecard(store, ctx, repository=args.repo, window_seconds=args.window_seconds))
+    return 0
+
+
+def _cmd_uribus(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    parser: argparse.ArgumentParser,
+) -> int:
+    from .uribus import UriBus
+
+    bus = UriBus(store, tenant=args.tenant)
+    bus.register_handler(
+        "proc://uribus/system/ping",
+        lambda payload, env: {"pong": True, "node": bus.node_id, "echo": payload},
+    )
+    if args.action == "status":
+        _emit_json(bus.status())
+        return 0
+    if args.action == "call":
+        if not args.uri:
+            parser.error("uribus call requires --uri")
+        res = bus.call(
+            args.uri,
+            json.loads(args.args_json),
+            actor=ctx.principal,
+            roles=ctx.roles,
+            tenant=args.tenant,
+            idempotency_key=args.idempotency_key,
+            plan_only=args.plan_only,
+        )
+        _emit_json(res)
+        return 0 if res.get("ok") else 1
+    _emit_json(
+        bus.recover_unsettled_plans(
+            ctx,
+            tenant=args.tenant,
+            reexecute=args.reexecute,
+            limit=args.limit,
+        )
+    )
+    return 0
+
+
+def _cmd_vault_put(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    vault = UrnVault(args.state / "vault", policy=store.policy)
+    ref = vault.put(
+        args.urn,
+        json.loads(args.json_payload),
+        sensitivity=args.sensitivity,
+        owner_principal=ctx.principal,
+    )
+    _emit_json(ref.to_dict())
+    return 0
+
+
+def _cmd_run_due(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    vault = UrnVault(args.state / "vault", policy=store.policy)
+    catalog = PolyglotUriCatalog()
+    for p in args.paxlet_registry:
+        catalog.load_paxlet_registry(p)
+    for p in args.dockuri_registry:
+        catalog.load_dockuri_registry(p)
+    for p in args.taskand_catalog:
+        catalog.load_taskand_catalog(p)
+    effects = frozenset(e.strip().lower() for e in args.allow_effects.split(",") if e.strip())
+    now_us = parse_utc_us(args.now) if args.now else int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+    executor = UrtExecutor(store, vault, catalog, allowed_effects=effects)
+    report = executor.run_due(ctx, now_us=now_us, repository=args.repo)
+    _emit_json(report)
+    return 0 if report.get("ok") else 1
+
+
+def _cmd_registry_search(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    with UnifiedRegistry(args.state, policy=store.policy) as reg:
+        if args.refresh_poa_catalog:
+            reg.refresh_poa_catalog()
+        if args.import_poa_url:
+            reg.import_poa_registry_url(args.import_poa_url)
+        reg.sync_from_store_and_vault(store, UrnVault(args.state / "vault", policy=store.policy))
+        items = reg.search(ctx, kind=args.kind, prefix=args.prefix, system=args.system, text=args.query, limit=args.limit)
+        _emit_json({"count": len(items), "items": items})
+        return 0
+
+
+def _cmd_registry_export(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    from .resource_access import export_resource_access_catalog
+
+    skipped: dict[str, int] = {}
+    with UnifiedRegistry(args.state, policy=store.policy) as reg:
+        if args.refresh_poa_catalog:
+            reg.refresh_poa_catalog()
+        document = export_resource_access_catalog(
+            reg,
+            ctx,
+            catalog=_advisory_catalog(args),
+            allowed_effects=_advisory_effects(args),
+            limit=args.limit,
+            skipped_out=skipped,
+        )
+    text = json.dumps(document, indent=2, ensure_ascii=False)
+    if args.output:
+        args.output.write_text(text + "\n", encoding="utf-8")
+    else:
+        print(text)
+    print(json.dumps({"resources": len(document["resources"]), "skipped": skipped}), file=sys.stderr)
+    return 0
+
+
+def _cmd_decide_standards(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    _ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    from .standards import decide_standards
+
+    res = decide_standards(
+        store,
+        args.state,
+        args.repo,
+        use_d1=not args.no_d1,
+        wellman=args.wellman,
+        d1_origin=args.d1_url,
+        d1_timeout=max(1.0, min(args.d1_timeout, 300.0)),
+    )
+    _emit_json(res)
+    return 0
+
+
+def _cmd_decide_d1(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    with UnifiedRegistry(args.state, policy=store.policy) as reg:
+        if args.import_poa_url:
+            reg.import_poa_registry_url(args.import_poa_url)
+        reg.sync_from_store_and_vault(store, UrnVault(args.state / "vault", policy=store.policy))
+        if args.refresh_poa_catalog:
+            reg.refresh_poa_catalog()
+        advisor = UrtDecisionAdvisor(
+            store,
+            reg,
+            catalog=_advisory_catalog(args),
+            allowed_effects=_advisory_effects(args),
+            include_mutating_proposals=args.include_mutating_proposals,
+            model=args.model,
+            transport=args.transport,
+            base_url=args.base_url,
+        )
+        res_diag: dict[str, Any] = {}
+        if args.explain_candidates:
+            res_diag = reg.candidate_diagnostics(
+                ctx,
+                _advisory_catalog(args),
+                allowed_effects=_advisory_effects(args),
+                include_mutating_proposals=args.include_mutating_proposals,
+                prefix=args.op_prefix,
+            )
+        res = advisor.decide_next_operation(ctx, args.goal, repository=args.repo, op_prefix=args.op_prefix)
+        if args.explain_candidates:
+            res["candidate_diagnostics"] = res_diag.get("counts", res_diag)
+            res["candidate_samples"] = res_diag.get("samples", {})
+        _emit_json(res)
+        return 0
+
+
+def _cmd_serve_rest(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    with UnifiedRegistry(args.state, policy=store.policy) as reg:
+        if args.refresh_poa_catalog:
+            reg.refresh_poa_catalog()
+        facade = UrtServiceFacade(
+            store,
+            UrnVault(args.state / "vault", policy=store.policy),
+            reg,
+            _advisory_catalog(args),
+            advisory_effects=_advisory_effects(args),
+            include_mutating_proposals=args.include_mutating_proposals,
+        )
+        srv = build_rest_server(facade, host=args.host, port=args.port, default_ctx=_service_default_ctx(args, ctx))
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.server_close()
+        return 0
+
+
+def _cmd_serve_mcp(
+    args: argparse.Namespace,
+    store: UrtLogStore,
+    ctx: AccessContext,
+    _parser: argparse.ArgumentParser,
+) -> int:
+    with UnifiedRegistry(args.state, policy=store.policy) as reg:
+        if args.refresh_poa_catalog:
+            reg.refresh_poa_catalog()
+        facade = UrtServiceFacade(
+            store,
+            UrnVault(args.state / "vault", policy=store.policy),
+            reg,
+            _advisory_catalog(args),
+            advisory_effects=_advisory_effects(args),
+            include_mutating_proposals=args.include_mutating_proposals,
+        )
+        UrtMcpServer(facade, _service_default_ctx(args, ctx)).serve_stdio()
+        return 0
+
+
+_STORE_COMMAND_HANDLERS: dict[
+    str,
+    Callable[[argparse.Namespace, UrtLogStore, AccessContext, argparse.ArgumentParser], int],
+] = {
+    "append-dsl": _cmd_append_dsl,
+    "ingest-facts": _cmd_ingest_facts,
+    "retry-facts": _cmd_retry_facts,
+    "ingest": _cmd_ingest,
+    "query": _cmd_query,
+    "table": _cmd_table,
+    "shell": _cmd_shell,
+    "logic-tree": _cmd_logic_tree,
+    "custody": _cmd_custody,
+    "insights": _cmd_insights,
+    "lineage": _cmd_lineage,
+    "plan-dag": _cmd_plan_dag,
+    "verify-chain": _cmd_verify_chain,
+    "chain-anchor-orphans": _cmd_chain_anchor_orphans,
+    "health-alerts": _cmd_health_alerts,
+    "brief": _cmd_brief,
+    "eval-record": _cmd_eval_record,
+    "eval-breaker": _cmd_eval_breaker,
+    "eval-scorecard": _cmd_eval_scorecard,
+    "uribus": _cmd_uribus,
+    "vault-put": _cmd_vault_put,
+    "run-due": _cmd_run_due,
+    "registry-search": _cmd_registry_search,
+    "registry-export": _cmd_registry_export,
+    "decide-standards": _cmd_decide_standards,
+    "decide-d1": _cmd_decide_d1,
+    "serve-rest": _cmd_serve_rest,
+    "serve-mcp": _cmd_serve_mcp,
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Parse CLI arguments and dispatch the requested urtlog subcommand."""
+    parser = _build_parser()
     args = parser.parse_args(argv)
     ctx = _ctx_from_args(args)
 
     if args.cmd == "registry-import":
-        if args.dry_run:
-            report, code = _run_registry_import(args, None)
-            print(json.dumps(report, indent=2, ensure_ascii=False))
-            return code
-        with UrtLogStore(args.state) as store:
-            with UnifiedRegistry(args.state, policy=store.policy) as reg:
-                report, code = _run_registry_import(args, reg)
-                print(json.dumps(report, indent=2, ensure_ascii=False))
-                return code
+        return _cmd_registry_import(args)
 
+    handler = _STORE_COMMAND_HANDLERS.get(args.cmd)
+    if handler is None:
+        return 1
     with UrtLogStore(args.state) as store:
-        if args.cmd == "append-dsl":
-            rec = parse_dsl_line(args.line, actor=ctx.principal, owner_principal=ctx.principal)
-            inserted = store.append(rec)
-            print(json.dumps({"inserted": inserted, "event_id": rec.event_id, "dsl": rec.to_dsl()}, indent=2))
-            return 0
-        if args.cmd == "ingest-facts":
-            from .facts import stream_facts
-            return stream_facts(store, sys.stdin, sys.stdout, principal=ctx.principal, defer_advice=args.defer_advice)
-        if args.cmd == "retry-facts":
-            from .facts import retry_facts
-            results = retry_facts(store, principal=ctx.principal, limit=args.limit)
-            print(json.dumps({"facts": results}, indent=2))
-            return int(any("error" in r or r.get("advice") in {"pending", "blocked"} for r in results))
-        if args.cmd == "ingest":
-            if args.advise_facts and args.source != "reflex":
-                parser.error("--advise-facts requires --source reflex")
-            results = []
-            if args.source == "heyasa":
-                count = store.append_many(adapt_heyasa_urievents_sqlite(args.file, limit=args.limit))
-            elif args.source == "willman":
-                count = store.append_many(adapt_willman_events_sqlite(args.file, limit=args.limit))
-            elif args.source in ("koru", "fixplesk", "supervisor"):
-                from .ops_ingest import adapt_fixplesk_uribus_jsonl, adapt_koru_events_jsonl, adapt_supervisor_events_jsonl
-                adapter = {
-                    "koru": adapt_koru_events_jsonl,
-                    "fixplesk": adapt_fixplesk_uribus_jsonl,
-                    "supervisor": adapt_supervisor_events_jsonl,
-                }[args.source]
-                count = store.append_many(adapter(args.file, principal=ctx.principal, location_ip6=args.location_ip6, limit=args.limit))
-            elif args.source == "evops":
-                from .mesh_comm import adapt_evops_records, adapt_evops_sqlite
-                if args.file.read_bytes()[:16] == b"SQLite format 3\x00":
-                    evops_rows = adapt_evops_sqlite(args.file, limit=args.limit, principal=ctx.principal)
-                else:
-                    raw_text = args.file.read_text(encoding="utf-8")
-                    try:
-                        parsed_payload = json.loads(raw_text)
-                    except json.JSONDecodeError:
-                        parsed_payload = raw_text
-                    evops_rows = adapt_evops_records(parsed_payload, principal=ctx.principal)[: args.limit]
-                count = store.append_many(evops_rows)
-            else:
-                payload = json.loads(args.file.read_text(encoding="utf-8"))
-                if args.source == "autonom":
-                    from .autonom import adapt_autonom_cycle
-                    count = store.append_many(adapt_autonom_cycle(payload, principal=ctx.principal))
-                elif args.source == "shs":
-                    from .shs_twinpilot import adapt_shs_incidents
-                    count = store.append_many(adapt_shs_incidents(payload, principal=ctx.principal))
-                elif args.source == "twinpilot":
-                    from .shs_twinpilot import adapt_twinpilot_observations
-                    count = store.append_many(adapt_twinpilot_observations(payload, principal=ctx.principal))
-                elif args.advise_facts:
-                    from .facts import ingest_analysis_facts
-                    if not isinstance(payload, dict) or payload.get("schema") != "reflex.analysis/v1":
-                        parser.error("--advise-facts requires reflex.analysis/v1")
-                    count, results = ingest_analysis_facts(store, payload, principal=ctx.principal)
-                else:
-                    adapter = {"reflex": adapt_reflex_analysis, "diagit": adapt_diagit_findings,
-                               "monag": adapt_monag_snapshot}[args.source]
-                    count = store.append_many(adapter(payload))
-            report = {"source": args.source, "inserted": count}
-            if args.advise_facts:
-                report["facts"] = results
-            print(json.dumps(report, indent=2))
-            return int(any("error" in r or r.get("advice") == "pending" for r in results))
-        if args.cmd == "query":
-            rows = store.query(
-                ctx,
-                kind=args.kind,
-                source=args.source,
-                repository=args.repo,
-                op_prefix=args.op_prefix,
-                res_prefix=args.res_prefix,
-                time_prefix=args.time_prefix,
-                call_prefix=args.call_prefix,
-                stage=args.stage,
-                log_type=args.log_type,
-                status=args.status,
-                input_urn=args.input_urn,
-                output_urn=args.output_urn,
-                since_us=parse_utc_us(args.since) if args.since else None,
-                until_us=parse_utc_us(args.until) if args.until else None,
-                text_query=args.text,
-                limit=args.limit,
-            )
-            print(json.dumps(rows, indent=2, ensure_ascii=False))
-            return 0
-        if args.cmd == "table":
-            return run_table_command(args, store, ctx)
-        if args.cmd == "shell":
-            return run_shell_command(args, store, ctx)
-        if args.cmd == "logic-tree":
-            tree = store.logic_tree(
-                ctx,
-                call_prefix=args.call_prefix,
-                op_prefix=args.op_prefix,
-                res_prefix=args.res_prefix,
-                time_prefix=args.time_prefix,
-                repository=args.repo,
-                limit=args.limit,
-            )
-            if args.ascii:
-                print(tree["ascii"])
-            else:
-                print(json.dumps(tree, indent=2, ensure_ascii=False))
-            return 0
-        if args.cmd == "custody":
-            print(json.dumps(store.custody_chain(args.urn, ctx), indent=2, ensure_ascii=False))
-            return 0
-        if args.cmd == "insights":
-            print(json.dumps(store.access_insights(ctx, deny_threshold=args.deny_threshold), indent=2, ensure_ascii=False))
-            return 0
-        if args.cmd == "lineage":
-            print(json.dumps(store.trace_lineage(args.urn, ctx), indent=2, ensure_ascii=False))
-            return 0
-        if args.cmd == "plan-dag":
-            print(json.dumps(store.plan_dag(ctx, repository=args.repo), indent=2, ensure_ascii=False))
-            return 0
-        if args.cmd == "verify-chain":
-            report = store.verify_chain()
-            print(json.dumps(report, indent=2, ensure_ascii=False))
-            return 0 if report["ok"] else 1
-        if args.cmd == "chain-anchor-orphans":
-            from .ops_ingest import anchor_store_orphans
-            report = anchor_store_orphans(store, dry_run=not args.apply)
-            print(json.dumps(report, indent=2, ensure_ascii=False))
-            return 0
-        if args.cmd == "health-alerts":
-            from .ops_ingest import collect_store_health_alerts
-            report = collect_store_health_alerts(
-                store, max_eval_failed=args.max_eval_failed, max_willman_failed=args.max_willman_failed,
-                max_heyasa_started=args.max_heyasa_started, max_unsettled_plans=args.max_unsettled_plans,
-                location_ip6=args.location_ip6,
-            )
-            print(json.dumps(report, indent=2, ensure_ascii=False))
-            return 0 if (report["ok"] or args.no_fail) else 2
-        if args.cmd == "brief":
-            now_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
-            print(json.dumps(store.heyasa_brief(ctx, now_us=now_us, window_seconds=args.window_seconds, repository=args.repo), indent=2, ensure_ascii=False))
-            return 0
-        if args.cmd == "eval-record":
-            diag = None if args.diagnosis_accurate is None else (args.diagnosis_accurate == "true")
-            ev = build_operation_evaluation(
-                subject_event_id=args.subject_event_id,
-                target_urn=args.target_urn,
-                outcome=args.outcome,
-                executor=args.executor,
-                duration_ms=args.duration_ms,
-                progress_delta=args.progress_delta,
-                state_clean=not args.dirty,
-                diagnosis_accurate=diag,
-                reason_code=args.reason_code,
-                detail=args.detail,
-                repository=args.repo,
-            )
-            rec = record_operation_evaluation(store, ev, owner_principal=ctx.principal, actor=ctx.principal)
-            print(json.dumps({"recorded": True, "event_id": rec.event_id, "evaluation": ev.to_dict()}, indent=2, ensure_ascii=False))
-            return 0
-        if args.cmd == "eval-breaker":
-            res = evaluate_circuit_breaker(
-                store,
-                ctx,
-                target_urn=args.target_urn,
-                repository=args.repo,
-                max_zero_progress_repeats=args.max_repeats,
-                window_seconds=args.window_seconds,
-            )
-            print(json.dumps(res, indent=2, ensure_ascii=False))
-            return 0
-        if args.cmd == "eval-scorecard":
-            res = executor_scorecard(store, ctx, repository=args.repo, window_seconds=args.window_seconds)
-            print(json.dumps(res, indent=2, ensure_ascii=False))
-            return 0
-        if args.cmd == "uribus":
-            from .uribus import UriBus
-
-            bus = UriBus(store, tenant=args.tenant)
-            bus.register_handler(
-                "proc://uribus/system/ping",
-                lambda payload, env: {"pong": True, "node": bus.node_id, "echo": payload},
-            )
-            if args.action == "status":
-                print(json.dumps(bus.status(), indent=2, ensure_ascii=False))
-                return 0
-            if args.action == "call":
-                if not args.uri:
-                    parser.error("uribus call requires --uri")
-                payload = json.loads(args.args_json)
-                res = bus.call(
-                    args.uri,
-                    payload,
-                    actor=ctx.principal,
-                    roles=ctx.roles,
-                    tenant=args.tenant,
-                    idempotency_key=args.idempotency_key,
-                    plan_only=args.plan_only,
-                )
-                print(json.dumps(res, indent=2, ensure_ascii=False))
-                return 0 if res.get("ok") else 1
-            res = bus.recover_unsettled_plans(
-                ctx,
-                tenant=args.tenant,
-                reexecute=args.reexecute,
-                limit=args.limit,
-            )
-            print(json.dumps(res, indent=2, ensure_ascii=False))
-            return 0
-        if args.cmd == "vault-put":
-            vault = UrnVault(args.state / "vault", policy=store.policy)
-            ref = vault.put(
-                args.urn,
-                json.loads(args.json_payload),
-                sensitivity=args.sensitivity,
-                owner_principal=ctx.principal,
-            )
-            print(json.dumps(ref.to_dict(), indent=2, ensure_ascii=False))
-            return 0
-        if args.cmd == "run-due":
-            vault = UrnVault(args.state / "vault", policy=store.policy)
-            catalog = PolyglotUriCatalog()
-            for p in args.paxlet_registry:
-                catalog.load_paxlet_registry(p)
-            for p in args.dockuri_registry:
-                catalog.load_dockuri_registry(p)
-            for p in args.taskand_catalog:
-                catalog.load_taskand_catalog(p)
-            effects = frozenset(e.strip().lower() for e in args.allow_effects.split(",") if e.strip())
-            now_us = parse_utc_us(args.now) if args.now else int(datetime.now(timezone.utc).timestamp() * 1_000_000)
-            executor = UrtExecutor(store, vault, catalog, allowed_effects=effects)
-            report = executor.run_due(ctx, now_us=now_us, repository=args.repo)
-            print(json.dumps(report, indent=2, ensure_ascii=False))
-            return 0 if report.get("ok") else 1
-        if args.cmd == "registry-search":
-            with UnifiedRegistry(args.state, policy=store.policy) as reg:
-                if args.refresh_poa_catalog:
-                    reg.refresh_poa_catalog()
-                if args.import_poa_url:
-                    reg.import_poa_registry_url(args.import_poa_url)
-                reg.sync_from_store_and_vault(store, UrnVault(args.state / "vault", policy=store.policy))
-                items = reg.search(ctx, kind=args.kind, prefix=args.prefix, system=args.system, text=args.query, limit=args.limit)
-                print(json.dumps({"count": len(items), "items": items}, indent=2, ensure_ascii=False))
-                return 0
-        if args.cmd == "registry-export":
-            from .resource_access import export_resource_access_catalog
-            skipped: dict[str, int] = {}
-            with UnifiedRegistry(args.state, policy=store.policy) as reg:
-                if args.refresh_poa_catalog:
-                    reg.refresh_poa_catalog()
-                document = export_resource_access_catalog(
-                    reg, ctx, catalog=_advisory_catalog(args), allowed_effects=_advisory_effects(args),
-                    limit=args.limit, skipped_out=skipped,
-                )
-            text = json.dumps(document, indent=2, ensure_ascii=False)
-            if args.output:
-                args.output.write_text(text + "\n", encoding="utf-8")
-            else:
-                print(text)
-            print(json.dumps({"resources": len(document["resources"]), "skipped": skipped}), file=sys.stderr)
-            return 0
-        if args.cmd == "decide-standards":
-            from .standards import decide_standards
-            res = decide_standards(store, args.state, args.repo, use_d1=not args.no_d1, wellman=args.wellman,
-                                   d1_origin=args.d1_url, d1_timeout=max(1.0, min(args.d1_timeout, 300.0)))
-            print(json.dumps(res, indent=2, ensure_ascii=False))
-            return 0
-        if args.cmd == "decide-d1":
-            with UnifiedRegistry(args.state, policy=store.policy) as reg:
-                if args.import_poa_url:
-                    reg.import_poa_registry_url(args.import_poa_url)
-                reg.sync_from_store_and_vault(store, UrnVault(args.state / "vault", policy=store.policy))
-                if args.refresh_poa_catalog:
-                    reg.refresh_poa_catalog()
-                advisor = UrtDecisionAdvisor(
-                    store, reg, catalog=_advisory_catalog(args), allowed_effects=_advisory_effects(args),
-                    include_mutating_proposals=args.include_mutating_proposals,
-                    model=args.model,
-                    transport=args.transport, base_url=args.base_url,
-                )
-                if args.explain_candidates:
-                    res_diag = reg.candidate_diagnostics(
-                        ctx, _advisory_catalog(args), allowed_effects=_advisory_effects(args),
-                        include_mutating_proposals=args.include_mutating_proposals, prefix=args.op_prefix,
-                    )
-                res = advisor.decide_next_operation(ctx, args.goal, repository=args.repo, op_prefix=args.op_prefix)
-                if args.explain_candidates:
-                    res["candidate_diagnostics"] = res_diag.get("counts", res_diag)
-                    res["candidate_samples"] = res_diag.get("samples", {})
-                print(json.dumps(res, indent=2, ensure_ascii=False))
-                return 0
-        if args.cmd == "serve-rest":
-            with UnifiedRegistry(args.state, policy=store.policy) as reg:
-                if args.refresh_poa_catalog:
-                    reg.refresh_poa_catalog()
-                facade = UrtServiceFacade(
-                    store, UrnVault(args.state / "vault", policy=store.policy), reg, _advisory_catalog(args),
-                    advisory_effects=_advisory_effects(args),
-                    include_mutating_proposals=args.include_mutating_proposals,
-                )
-                srv = build_rest_server(facade, host=args.host, port=args.port, default_ctx=_service_default_ctx(args, ctx))
-                try:
-                    srv.serve_forever()
-                except KeyboardInterrupt:
-                    pass
-                finally:
-                    srv.server_close()
-                return 0
-        if args.cmd == "serve-mcp":
-            with UnifiedRegistry(args.state, policy=store.policy) as reg:
-                if args.refresh_poa_catalog:
-                    reg.refresh_poa_catalog()
-                facade = UrtServiceFacade(
-                    store, UrnVault(args.state / "vault", policy=store.policy), reg, _advisory_catalog(args),
-                    advisory_effects=_advisory_effects(args),
-                    include_mutating_proposals=args.include_mutating_proposals,
-                )
-                UrtMcpServer(facade, _service_default_ctx(args, ctx)).serve_stdio()
-                return 0
-    return 1
+        return handler(args, store, ctx, parser)
 
 
 def main_mcp() -> int:

@@ -1,0 +1,80 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-279",
+  "summary": "URTLog shared golden contract validation",
+  "workstream": "integration",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-279/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "models/test_shared_golden_contract.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "78cdc0f539247518099b378fa3b28cf1fc11c328",
+    "outcome": "Validate the shared URT golden fixture against URTLog DSL prefixes, status set, errors and lossless DSL roundtrip.",
+    "nonGoals": [
+      "No production source changes.",
+      "No new runtime dependency.",
+      "No package publication or push."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 1,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Add models/test_shared_golden_contract.py consuming sibling urt models/golden-contract-v1.json and validating URTLog DSL compatibility.",
+      "components": [
+        {
+          "name": "shared-golden-contract-urtlog",
+          "paths": [
+            "models/test_shared_golden_contract.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-279 commit (test only)."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q models/test_shared_golden_contract.py"
+        ],
+        "evidence": "Cross-repo fixture validates URTLog prefixes, statuses, errors and lossless DSL roundtrip."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "Full URTLog suite passes."
+      }
+    ]
+  }
+}

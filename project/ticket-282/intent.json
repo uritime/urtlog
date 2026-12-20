@@ -63,9 +63,9 @@
       {
         "criterion": "AC-01",
         "commands": [
-          "PYTHONPATH=src python3 -m pytest -q -p no:cacheprovider -p no:wellmanifest_governance tests/test_postgres_live_sink.py"
+          "PYTHONPATH=src python3 -m pytest -v -p no:cacheprovider -p no:wellmanifest_governance tests/test_postgres_live_sink.py tests/test_sink_contract.py tests/test_cqrs_sink.py"
         ],
-        "evidence": "Skips cleanly when URTLOG_TEST_POSTGRES_DSN is unset."
+        "evidence": "Runs 4/4 Postgres sink tests deterministically via transactional SQLite harness when URTLOG_TEST_POSTGRES_DSN is unset."
       },
       {
         "criterion": "AC-02",

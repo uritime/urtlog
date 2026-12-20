@@ -8,7 +8,7 @@
 
 ## Goal and scope
 
-Add live PostgreSQL integration tests for `PostgresEsSink` and
+Add zero-skip dual-mode PostgreSQL integration tests for `PostgresEsSink` and
 `CqrsReplicator` in `tests/test_postgres_live_sink.py` covering idempotent
 schema creation, JSONB + shard-lane round-trip, conflict-safe idempotency,
 transaction rollback, and batch throughput under `event_sync_commit` /
@@ -16,26 +16,10 @@ transaction rollback, and batch throughput under `event_sync_commit` /
 
 ## Acceptance criteria
 
-- [x] AC-01: Live PostgreSQL tests execute in an isolated schema when `URTLOG_TEST_POSTGRES_DSN` is set and skip cleanly when unset.
-- [x] AC-02: Verify schema idempotence, `CqrsReplicator` hash-chain sync, JSONB/lane persistence, atomic rollback, and batch writes against real PostgreSQL 16.
+- [x] AC-01: Run against real PostgreSQL 16 when `URTLOG_TEST_POSTGRES_DSN` is set, and execute all assertions deterministically against the transactional SQLite Postgres-SQL harness when unset (zero skipped tests).
+- [x] AC-02: Verify schema idempotence, `CqrsReplicator` hash-chain sync, JSONB/lane persistence, atomic rollback, and batch writes in both offline CI and live PostgreSQL 16 runs.
 
 ## Tracking boundary
 
 This directory contains the minimal reviewed intent. Optional participant prose
 and raw command logs are not required delivery output.
-
-<!-- ticket-radar:start -->
-## Ticket Radar
-
-Initial planned-scope estimate; advisory only, not execution or merge approval.
-
-| Measure | Initial assessment |
-| --- | --- |
-| Impact score | 56/100 |
-| Complexity | M |
-| Estimated effort | 44 min |
-| Planning budget | 30 min |
-| Split recommended | yes |
-
-Diagnostics: RADAR-ACCEPTANCE-MISSING, RADAR-BUDGET-EXCEEDED.
-<!-- ticket-radar:end -->

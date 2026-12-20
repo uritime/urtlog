@@ -190,6 +190,132 @@ def _validate_dict_str_str(raw: Any, label: str) -> dict[str, str]:
     return out
 
 
+def _validate_safety_floor_mapping(raw_floor: Any, immutable_patterns: Any) -> None:
+    """Ensure safety_floor does not re-enable authority or drop immutable forbidden URI patterns."""
+    if not isinstance(raw_floor, Mapping):
+        raise ValueError("safety_floor must be a mapping")
+    for flag in ("bus_grants_authority", "grants_merge_authority", "grants_lease_authority"):
+        if flag in raw_floor and raw_floor[flag] is not False:
+            raise ValueError(f"immutable safety_floor.{flag} must remain False")
+    if "forbidden_uri_patterns" in raw_floor:
+        supplied = {str(p) for p in (raw_floor.get("forbidden_uri_patterns") or ())}
+        if not set(immutable_patterns).issubset(supplied):
+            raise ValueError("cannot remove immutable forbidden_uri_patterns from safety_floor")
+
+
+def _validate_safety_floor(raw: Mapping[str, Any], immutable_patterns: Any) -> None:
+    """Validate that a scope standards profile cannot grant authority or weaken safety_floor."""
+    if any(raw.get(flag) is True for flag in ("bus_grants_authority", "grants_merge_authority", "grants_lease_authority")):
+        raise ValueError("scope standards cannot grant bus, merge, or lease authority")
+    if raw.get("safety_floor") is not None:
+        _validate_safety_floor_mapping(raw["safety_floor"], immutable_patterns)
+
+
+def _validate_validation_mode(raw_mode: Any) -> str:
+    mode = str(raw_mode).strip()
+    if mode not in VALIDATION_MODES:
+        raise ValueError(f"validation_mode must be one of {sorted(VALIDATION_MODES)}")
+    return mode
+
+
+def _validate_preprocessing_steps(steps: Any) -> list[str]:
+    if not isinstance(steps, (list, tuple)) or not steps:
+        raise ValueError("preprocessing_steps must be a non-empty list")
+    return [str(s).strip() for s in steps if str(s).strip()][:16]
+
+
+def _validate_anomaly_thresholds(thr: Any) -> dict[str, Any]:
+    if not isinstance(thr, Mapping):
+        raise ValueError("anomaly_thresholds must be a mapping")
+    cleaned_thr: dict[str, Any] = {}
+    for k, v in thr.items():
+        if k not in _DEFAULT_THRESHOLDS:
+            raise ValueError(f"unsupported anomaly threshold {k!r}")
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) <= 0:
+            raise ValueError(f"anomaly_thresholds.{k} must be > 0")
+        cleaned_thr[k] = int(v) if isinstance(_DEFAULT_THRESHOLDS[k], int) else float(v)
+    return cleaned_thr
+
+
+def _validate_d1_bounds(d1: Mapping[str, Any], d1_out: dict[str, Any]) -> None:
+    if "min_confidence" in d1:
+        conf = float(d1["min_confidence"])
+        if not 0.0 <= conf <= 1.0:
+            raise ValueError("d1_drift_advisor.min_confidence must be in [0.0, 1.0]")
+        d1_out["min_confidence"] = conf
+    if "timeout_seconds" in d1:
+        tout = float(d1["timeout_seconds"])
+        if not 0.5 <= tout <= 30.0:
+            raise ValueError("d1_drift_advisor.timeout_seconds must be in [0.5, 30.0]")
+        d1_out["timeout_seconds"] = tout
+
+
+def _validate_d1_drift_advisor(d1: Any, decision_models: Any) -> dict[str, Any]:
+    if not isinstance(d1, Mapping):
+        raise ValueError("d1_drift_advisor must be a mapping")
+    d1_out: dict[str, Any] = {}
+    if "enabled" in d1:
+        if not isinstance(d1["enabled"], bool):
+            raise ValueError("d1_drift_advisor.enabled must be boolean")
+        d1_out["enabled"] = d1["enabled"]
+    if "model" in d1:
+        model = str(d1["model"] or "").strip()
+        if model not in decision_models:
+            raise ValueError(f"d1_drift_advisor.model must be one of {sorted(decision_models)}")
+        d1_out["model"] = model
+    _validate_d1_bounds(d1, d1_out)
+    return d1_out
+
+
+def _validate_conformal_alpha(cp: Mapping[str, Any], cp_out: dict[str, Any]) -> None:
+    for alpha_key in ("default_alpha", "contract_alpha"):
+        if alpha_key not in cp:
+            continue
+        if isinstance(cp[alpha_key], bool):
+            raise ValueError(f"conformal_policy.{alpha_key} must be a float")
+        alpha_val = float(cp[alpha_key])
+        if not 0.0 < alpha_val <= 0.5:
+            raise ValueError(f"conformal_policy.{alpha_key} must be in (0.0, 0.5]")
+        cp_out[alpha_key] = alpha_val
+
+
+def _validate_conformal_scalars(cp: Mapping[str, Any], cp_out: dict[str, Any]) -> None:
+    if "min_calibration_samples" in cp:
+        mcs = cp["min_calibration_samples"]
+        if isinstance(mcs, bool) or not isinstance(mcs, int) or mcs < 1:
+            raise ValueError("conformal_policy.min_calibration_samples must be an int >= 1")
+        cp_out["min_calibration_samples"] = mcs
+    if "cold_start_q_hat" in cp:
+        if isinstance(cp["cold_start_q_hat"], bool):
+            raise ValueError("conformal_policy.cold_start_q_hat must be a float")
+        q_val = float(cp["cold_start_q_hat"])
+        if not 0.0 <= q_val <= 1.0:
+            raise ValueError("conformal_policy.cold_start_q_hat must be in [0.0, 1.0]")
+        cp_out["cold_start_q_hat"] = q_val
+
+
+def _validate_conformal_policy(cp: Any) -> dict[str, Any]:
+    if not isinstance(cp, Mapping):
+        raise ValueError("conformal_policy must be a mapping")
+    cp_out: dict[str, Any] = {}
+    _validate_conformal_alpha(cp, cp_out)
+    _validate_conformal_scalars(cp, cp_out)
+    if "inherit_org_calibration" in cp:
+        if not isinstance(cp["inherit_org_calibration"], bool):
+            raise ValueError("conformal_policy.inherit_org_calibration must be boolean")
+        cp_out["inherit_org_calibration"] = cp["inherit_org_calibration"]
+    for extra_k in cp:
+        if extra_k not in _DEFAULT_CONFORMAL_POLICY:
+            raise ValueError(f"unsupported conformal_policy key {extra_k!r}")
+    return cp_out
+
+
+def _validate_custom_rules(rules: Any) -> list[dict[str, Any]]:
+    if not isinstance(rules, (list, tuple)) or len(rules) > 64:
+        raise ValueError("custom_rules must be a list of at most 64 rules")
+    return [copy.deepcopy(dict(r) if isinstance(r, Mapping) else {"rule": str(r)}) for r in rules]
+
+
 def validate_scope_standards_profile(raw: Mapping[str, Any]) -> dict[str, Any]:
     """Validate and normalize a scope standards configuration fail-closed."""
     from .approval_receipts import assert_secret_free
@@ -207,111 +333,24 @@ def validate_scope_standards_profile(raw: Mapping[str, Any]) -> dict[str, Any]:
     if schema_val != SCOPE_STANDARDS_SCHEMA:
         raise ValueError(f"schema must be {SCOPE_STANDARDS_SCHEMA!r}")
 
-    if any(raw.get(flag) is True for flag in ("bus_grants_authority", "grants_merge_authority", "grants_lease_authority")):
-        raise ValueError("scope standards cannot grant bus, merge, or lease authority")
-
-    raw_floor = raw.get("safety_floor")
-    if raw_floor is not None:
-        if not isinstance(raw_floor, Mapping):
-            raise ValueError("safety_floor must be a mapping")
-        for flag in ("bus_grants_authority", "grants_merge_authority", "grants_lease_authority"):
-            if flag in raw_floor and raw_floor[flag] is not False:
-                raise ValueError(f"immutable safety_floor.{flag} must remain False")
-        if "forbidden_uri_patterns" in raw_floor:
-            supplied = set(str(p) for p in (raw_floor.get("forbidden_uri_patterns") or ()))
-            if not set(IMMUTABLE_FORBIDDEN_URI_PATTERNS).issubset(supplied):
-                raise ValueError("cannot remove immutable forbidden_uri_patterns from safety_floor")
+    _validate_safety_floor(raw, IMMUTABLE_FORBIDDEN_URI_PATTERNS)
 
     out: dict[str, Any] = {"schema": SCOPE_STANDARDS_SCHEMA, "scope_uri": scope_uri}
-    if "validation_mode" in raw and raw["validation_mode"] is not None:
-        mode = str(raw["validation_mode"]).strip()
-        if mode not in VALIDATION_MODES:
-            raise ValueError(f"validation_mode must be one of {sorted(VALIDATION_MODES)}")
-        out["validation_mode"] = mode
-    if "field_aliases" in raw:
-        out["field_aliases"] = _validate_dict_str_str(raw["field_aliases"], "field_aliases")
-    if "state_aliases" in raw:
-        out["state_aliases"] = _validate_dict_str_str(raw["state_aliases"], "state_aliases")
-    if "preprocessing_steps" in raw and raw["preprocessing_steps"] is not None:
-        steps = raw["preprocessing_steps"]
-        if not isinstance(steps, (list, tuple)) or not steps:
-            raise ValueError("preprocessing_steps must be a non-empty list")
-        out["preprocessing_steps"] = [str(s).strip() for s in steps if str(s).strip()][:16]
-    if "anomaly_thresholds" in raw and raw["anomaly_thresholds"] is not None:
-        thr = raw["anomaly_thresholds"]
-        if not isinstance(thr, Mapping):
-            raise ValueError("anomaly_thresholds must be a mapping")
-        cleaned_thr: dict[str, Any] = {}
-        for k, v in thr.items():
-            if k not in _DEFAULT_THRESHOLDS:
-                raise ValueError(f"unsupported anomaly threshold {k!r}")
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) <= 0:
-                raise ValueError(f"anomaly_thresholds.{k} must be > 0")
-            cleaned_thr[k] = int(v) if isinstance(_DEFAULT_THRESHOLDS[k], int) else float(v)
-        out["anomaly_thresholds"] = cleaned_thr
-    if "d1_drift_advisor" in raw and raw["d1_drift_advisor"] is not None:
-        d1 = raw["d1_drift_advisor"]
-        if not isinstance(d1, Mapping):
-            raise ValueError("d1_drift_advisor must be a mapping")
-        d1_out: dict[str, Any] = {}
-        if "enabled" in d1:
-            if not isinstance(d1["enabled"], bool):
-                raise ValueError("d1_drift_advisor.enabled must be boolean")
-            d1_out["enabled"] = d1["enabled"]
-        if "model" in d1:
-            model = str(d1["model"] or "").strip()
-            if model not in DECISION_MODELS:
-                raise ValueError(f"d1_drift_advisor.model must be one of {sorted(DECISION_MODELS)}")
-            d1_out["model"] = model
-        if "min_confidence" in d1:
-            conf = float(d1["min_confidence"])
-            if not 0.0 <= conf <= 1.0:
-                raise ValueError("d1_drift_advisor.min_confidence must be in [0.0, 1.0]")
-            d1_out["min_confidence"] = conf
-        if "timeout_seconds" in d1:
-            tout = float(d1["timeout_seconds"])
-            if not 0.5 <= tout <= 30.0:
-                raise ValueError("d1_drift_advisor.timeout_seconds must be in [0.5, 30.0]")
-            d1_out["timeout_seconds"] = tout
-        out["d1_drift_advisor"] = d1_out
-    if "conformal_policy" in raw and raw["conformal_policy"] is not None:
-        cp = raw["conformal_policy"]
-        if not isinstance(cp, Mapping):
-            raise ValueError("conformal_policy must be a mapping")
-        cp_out: dict[str, Any] = {}
-        for alpha_key in ("default_alpha", "contract_alpha"):
-            if alpha_key in cp:
-                if isinstance(cp[alpha_key], bool):
-                    raise ValueError(f"conformal_policy.{alpha_key} must be a float")
-                alpha_val = float(cp[alpha_key])
-                if not 0.0 < alpha_val <= 0.5:
-                    raise ValueError(f"conformal_policy.{alpha_key} must be in (0.0, 0.5]")
-                cp_out[alpha_key] = alpha_val
-        if "min_calibration_samples" in cp:
-            mcs = cp["min_calibration_samples"]
-            if isinstance(mcs, bool) or not isinstance(mcs, int) or mcs < 1:
-                raise ValueError("conformal_policy.min_calibration_samples must be an int >= 1")
-            cp_out["min_calibration_samples"] = mcs
-        if "cold_start_q_hat" in cp:
-            if isinstance(cp["cold_start_q_hat"], bool):
-                raise ValueError("conformal_policy.cold_start_q_hat must be a float")
-            q_val = float(cp["cold_start_q_hat"])
-            if not 0.0 <= q_val <= 1.0:
-                raise ValueError("conformal_policy.cold_start_q_hat must be in [0.0, 1.0]")
-            cp_out["cold_start_q_hat"] = q_val
-        if "inherit_org_calibration" in cp:
-            if not isinstance(cp["inherit_org_calibration"], bool):
-                raise ValueError("conformal_policy.inherit_org_calibration must be boolean")
-            cp_out["inherit_org_calibration"] = cp["inherit_org_calibration"]
-        for extra_k in cp:
-            if extra_k not in _DEFAULT_CONFORMAL_POLICY:
-                raise ValueError(f"unsupported conformal_policy key {extra_k!r}")
-        out["conformal_policy"] = cp_out
-    if "custom_rules" in raw and raw["custom_rules"] is not None:
-        rules = raw["custom_rules"]
-        if not isinstance(rules, (list, tuple)) or len(rules) > 64:
-            raise ValueError("custom_rules must be a list of at most 64 rules")
-        out["custom_rules"] = [copy.deepcopy(dict(r) if isinstance(r, Mapping) else {"rule": str(r)}) for r in rules]
+    for key in ("field_aliases", "state_aliases"):
+        if key in raw:
+            out[key] = _validate_dict_str_str(raw[key], key)
+
+    non_none_validators = (
+        ("validation_mode", _validate_validation_mode),
+        ("preprocessing_steps", _validate_preprocessing_steps),
+        ("anomaly_thresholds", _validate_anomaly_thresholds),
+        ("d1_drift_advisor", lambda v: _validate_d1_drift_advisor(v, DECISION_MODELS)),
+        ("conformal_policy", _validate_conformal_policy),
+        ("custom_rules", _validate_custom_rules),
+    )
+    for key, validator in non_none_validators:
+        if key in raw and raw[key] is not None:
+            out[key] = validator(raw[key])
 
     out["safety_floor"] = _immutable_safety_floor()
     return out

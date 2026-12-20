@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-287",
+  "summary": "Decompose validate_scope_standards_profile helpers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-287/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/uribus_scope_standards.py",
+    "tests/test_scope_standards_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "33a4c21b3b5b57429cd4ee6fb8aba94d2d5db262",
+    "outcome": "Decompose validate_scope_standards_profile in src/urtlog/uribus_scope_standards.py into cohesive fail-closed section validators (all AST CC <= 10) with tests in tests/test_scope_standards_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to scope standards validation errors or normalized output schema.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract fail-closed helpers for safety_floor, validation_mode, preprocessing_steps, anomaly_thresholds, d1_drift_advisor, conformal_policy, and custom_rules from validate_scope_standards_profile.",
+      "components": [
+        {
+          "name": "urtlog-scope-standards",
+          "paths": [
+            "src/urtlog/uribus_scope_standards.py",
+            "tests/test_scope_standards_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-287 commit; change is self-contained inside src/urtlog/uribus_scope_standards.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src python3 -m pytest -q -p no:cacheprovider tests/test_scope_standards_helpers.py",
+          "PYTHONPATH=src python3 -m pytest -q -p no:cacheprovider tests"
+        ],
+        "evidence": "AST CC of validate_scope_standards_profile and every extracted helper is <= 10 and full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --actor ci --base 33a4c21b3b5b57429cd4ee6fb8aba94d2d5db262",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

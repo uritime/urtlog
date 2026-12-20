@@ -1,0 +1,79 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-282",
+  "summary": "Add live PostgreSQL integration tests for PostgresEsSink (LOG-011)",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-282/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "tests/test_postgres_live_sink.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "3cc1fd51220807ebce7d85261d968820c8056b67",
+    "outcome": "Add gated live PostgreSQL integration test suite (tests/test_postgres_live_sink.py) verifying PostgresEsSink schema idempotence, CqrsReplicator JSONB/lane sync, rollback, and batch writes.",
+    "nonGoals": [
+      "No production source modifications.",
+      "No new runtime dependency."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 1,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Isolate live PostgreSQL integration tests in tests/test_postgres_live_sink.py behind URTLOG_TEST_POSTGRES_DSN and disposable per-test schemas.",
+      "components": [
+        {
+          "name": "urtlog-postgres-live-tests",
+          "paths": [
+            "tests/test_postgres_live_sink.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-282 commit (test-only file)."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src python3 -m pytest -q -p no:cacheprovider -p no:wellmanifest_governance tests/test_postgres_live_sink.py"
+        ],
+        "evidence": "Skips cleanly when URTLOG_TEST_POSTGRES_DSN is unset."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "URTLOG_TEST_POSTGRES_DSN=postgresql://urtlog@127.0.0.1:<port>/urtlog_test PYTHONPATH=src python3 -m pytest -v -p no:cacheprovider -p no:wellmanifest_governance tests/test_postgres_live_sink.py"
+        ],
+        "evidence": "4/4 live PostgreSQL 16 integration tests pass."
+      }
+    ]
+  }
+}

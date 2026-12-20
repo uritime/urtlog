@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-289",
+  "summary": "Decompose upcast_ticket_envelope helpers in scope standards",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-289/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/uribus_scope_standards.py",
+    "tests/test_scope_standards_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "4a8e514f41ff3878b30469a8adbc5f076b30fa9b",
+    "outcome": "Decompose upcast_ticket_envelope in src/urtlog/uribus_scope_standards.py into cohesive private helpers (upcast_ticket_envelope CC <= 6, every new helper AST CC <= 10) with helper unit tests in tests/test_scope_standards_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to ticket envelope schema, drift_signals order/codes, quarantine rules, or content_sha256.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _first_text, _unwrap_and_alias_ticket_fields, _extract_repo_from_labels, _extract_ticket_identity, _extract_ticket_executor_and_queue, _resolve_ticket_state, _extract_ticket_text_and_failure, and _collect_preserved_extensions above upcast_ticket_envelope.",
+      "components": [
+        {
+          "name": "urtlog-scope-standards",
+          "paths": [
+            "src/urtlog/uribus_scope_standards.py",
+            "tests/test_scope_standards_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-289 commit; change is self-contained inside src/urtlog/uribus_scope_standards.py and tests/test_scope_standards_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_scope_standards_helpers.py tests/test_uribus_scope_proposals.py tests/test_uribus_triz_cascade_recalibrate.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of upcast_ticket_envelope <= 6 and all new helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 4a8e514f41ff3878b30469a8adbc5f076b30fa9b",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

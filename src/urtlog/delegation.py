@@ -588,25 +588,12 @@ def _sanitize_output_schema(raw_schema: Any) -> dict[str, Any]:
     return cleaned
 
 
-def compile_task_mcp_registry(
-    store: UrtLogStore,
+def _index_backing_services(
     registry: UnifiedRegistry,
-    permission_engine: ServicePermissionEngine,
     ctx: AccessContext,
-    task: DelegationTask,
     *,
-    now_us: int | None = None,
-) -> CompiledDelegationBundle:
-    """Compile a short-lived, fail-closed `wellmanifest.mcp/registry/v1` for a delegated task."""
-    ts_us = _now_us() if now_us is None else int(now_us)
-    expires_us = ts_us + task.ttl_seconds * 1_000_000
-    expires_iso = format_utc_us(expires_us)
-
-    history_signals, breakers, conflicting_plans, scorecard = _collect_history_signals(
-        store, ctx, task, ts_us=ts_us
-    )
-
-    # Pillar 2: backing services (URLs)
+    ts_us: int,
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
     url_rows = registry.search(ctx, kind="url", only_available=False, limit=200)
     url_by_address: dict[str, dict[str, Any]] = {}
     url_by_system: dict[str, list[dict[str, Any]]] = {}
@@ -626,254 +613,419 @@ def compile_task_mcp_registry(
                     "expires_at": row.get("expires_at"),
                 }
             )
+    return url_by_address, url_by_system, active_services
 
-    # Pillar 3: catalog enrichment for URN resources
+
+def _resolve_binding_sensitivity(rb: ResourceBinding, reg_urn: dict[str, Any] | None) -> str:
+    effective_sens = rb.sensitivity
+    if reg_urn is not None and reg_urn.get("sensitivity") in VALID_SENSITIVITIES:
+        reg_sens = str(reg_urn["sensitivity"])
+        if SENSITIVITY_RANK[reg_sens] > SENSITIVITY_RANK[effective_sens]:
+            return reg_sens
+    return effective_sens
+
+
+def _enrich_single_resource_binding(
+    rb: ResourceBinding,
+    reg_urn: dict[str, Any] | None,
+    breakers: Mapping[str, Mapping[str, Any]],
+) -> tuple[dict[str, Any], bool, str]:
+    reg_available = bool(reg_urn.get("available", True)) if reg_urn is not None else True
+    effective_online = bool(rb.online) and reg_available
+    effective_sens = _resolve_binding_sensitivity(rb, reg_urn)
+    enriched = {
+        **rb.to_dict(),
+        "effective_online": effective_online,
+        "registry_found": reg_urn is not None,
+        "effective_sensitivity": effective_sens,
+        "circuit_breaker_tripped": bool(breakers.get(rb.urn, {}).get("tripped")),
+    }
+    return enriched, effective_online, effective_sens
+
+
+def _first_tripped_breaker_reason(breakers: Mapping[str, Mapping[str, Any]]) -> str | None:
+    for cb in breakers.values():
+        if cb.get("tripped"):
+            return str(cb["reason"])
+    return None
+
+
+def _select_effective_lease_ref(task: DelegationTask, ctx: AccessContext) -> str | None:
+    if task.lease_ref:
+        return task.lease_ref
+    for rb in task.resources:
+        if rb.lease_ref and (not rb.lease_owner or rb.lease_owner == ctx.principal):
+            return rb.lease_ref
+    return None
+
+
+def _enrich_resource_bindings(
+    registry: UnifiedRegistry,
+    ctx: AccessContext,
+    task: DelegationTask,
+    breakers: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
     urn_rows = {row["address"]: row for row in registry.search(ctx, kind="urn", only_available=False, limit=200)}
     enriched_bindings: list[dict[str, Any]] = []
     device_states: list[bool] = []
     any_non_device_offline = False
     any_foreign_lease = False
-    any_tripped_breaker = any(cb.get("tripped") for cb in breakers.values())
     online_device_ids: set[str] = set()
     all_paths: set[str] = set()
     all_cred_refs: set[str] = set()
     resource_sensitivities: list[str] = [task.sensitivity]
 
     for rb in task.resources:
-        reg_urn = urn_rows.get(rb.urn)
-        reg_available = bool(reg_urn.get("available", True)) if reg_urn is not None else True
-        effective_online = bool(rb.online) and reg_available
-        effective_sens = rb.sensitivity
-        if reg_urn is not None and reg_urn.get("sensitivity") in VALID_SENSITIVITIES:
-            reg_sens = str(reg_urn["sensitivity"])
-            if SENSITIVITY_RANK[reg_sens] > SENSITIVITY_RANK[effective_sens]:
-                effective_sens = reg_sens
+        enriched, effective_online, effective_sens = _enrich_single_resource_binding(
+            rb, urn_rows.get(rb.urn), breakers
+        )
         resource_sensitivities.append(effective_sens)
-
         if rb.kind == "device":
             device_states.append(effective_online)
             if effective_online and rb.device_id:
                 online_device_ids.add(rb.device_id)
         elif not effective_online:
             any_non_device_offline = True
-
         if rb.lease_owner and rb.lease_owner != ctx.principal:
             any_foreign_lease = True
         all_paths.update(rb.paths)
         all_cred_refs.update(rb.credential_refs)
-        enriched_bindings.append(
-            {
-                **rb.to_dict(),
-                "effective_online": effective_online,
-                "registry_found": reg_urn is not None,
-                "effective_sensitivity": effective_sens,
-                "circuit_breaker_tripped": bool(breakers.get(rb.urn, {}).get("tripped")),
-            }
-        )
+        enriched_bindings.append(enriched)
 
-    effective_lease_ref = task.lease_ref or next(
-        (
-            rb.lease_ref
-            for rb in task.resources
-            if rb.lease_ref and (not rb.lease_owner or rb.lease_owner == ctx.principal)
-        ),
-        None,
-    )
-    highest_resource_sens = max(resource_sensitivities, key=lambda s: SENSITIVITY_RANK[s])
+    return {
+        "enriched_bindings": enriched_bindings,
+        "device_states": device_states,
+        "any_non_device_offline": any_non_device_offline,
+        "any_foreign_lease": any_foreign_lease,
+        "tripped_breaker_reason": _first_tripped_breaker_reason(breakers),
+        "online_device_ids": tuple(sorted(online_device_ids)),
+        "all_paths": tuple(sorted(all_paths)),
+        "all_cred_refs": tuple(sorted(all_cred_refs)),
+        "effective_lease_ref": _select_effective_lease_ref(task, ctx),
+        "highest_resource_sens": max(resource_sensitivities, key=lambda s: SENSITIVITY_RANK[s]),
+    }
 
-    # Pillar 2: operations (URIs)
+
+def _collect_raw_uri_entries(
+    registry: UnifiedRegistry,
+    ctx: AccessContext,
+    task: DelegationTask,
+) -> dict[str, dict[str, Any]]:
     raw_uri_entries: dict[str, dict[str, Any]] = {}
     if task.op_prefixes:
         for prefix in task.op_prefixes:
             for item in registry.search(ctx, kind="uri", prefix=prefix, only_available=False, limit=200):
                 raw_uri_entries.setdefault(str(item["address"]), item)
-    else:
-        for item in registry.search(ctx, kind="uri", only_available=False, limit=200):
-            raw_uri_entries.setdefault(str(item["address"]), item)
+        return raw_uri_entries
+    for item in registry.search(ctx, kind="uri", only_available=False, limit=200):
+        raw_uri_entries.setdefault(str(item["address"]), item)
+    return raw_uri_entries
 
+
+def _resolve_entry_sensitivity(entry: Mapping[str, Any], highest_resource_sens: str) -> str:
+    entry_sens = str(entry.get("sensitivity") or "internal")
+    if entry_sens not in VALID_SENSITIVITIES:
+        entry_sens = "internal"
+    if SENSITIVITY_RANK[entry_sens] >= SENSITIVITY_RANK[highest_resource_sens]:
+        return entry_sens
+    return highest_resource_sens
+
+
+def _check_backing_service_gate(
+    meta: Mapping[str, Any],
+    system: str,
+    url_by_address: Mapping[str, Mapping[str, Any]],
+    url_by_system: Mapping[str, list[dict[str, Any]]],
+) -> str | None:
+    backing_url = str(meta.get("service_url") or meta.get("backing_url") or "").strip()
+    if backing_url and backing_url in url_by_address:
+        if not url_by_address[backing_url]["active"]:
+            return "backing_service_unavailable"
+        return None
+    if system in url_by_system and not any(s["active"] for s in url_by_system[system]):
+        return "backing_service_unavailable"
+    return None
+
+
+def _check_resource_and_history_gates(
+    subject_kind: str,
+    is_mutating: bool,
+    resource_ctx: Mapping[str, Any],
+    conflicting_plans: list[dict[str, Any]],
+) -> str | None:
+    device_states = resource_ctx["device_states"]
+    if subject_kind == "device" and device_states and not any(device_states):
+        return "device_offline"
+    if not is_mutating:
+        return None
+    if resource_ctx["any_non_device_offline"]:
+        return "resource_offline"
+    if resource_ctx["any_foreign_lease"]:
+        return "foreign_active_lease"
+    tripped_reason = resource_ctx["tripped_breaker_reason"]
+    if tripped_reason is not None:
+        return f"circuit_breaker_open:{tripped_reason}"
+    if conflicting_plans:
+        return "conflicting_active_plan"
+    return None
+
+
+def _evaluate_permission_gate(
+    permission_engine: ServicePermissionEngine,
+    ctx: AccessContext,
+    task: DelegationTask,
+    *,
+    norm_uri: str,
+    subject_kind: str,
+    perm_effect: str,
+    eff_sens: str,
+    effective_lease_ref: str | None,
+    grants_by_id: Mapping[str, Any],
+) -> tuple[str | None, Any | None]:
+    probe_payload = _probe_payload_for_eval(
+        permission_engine,
+        base_payload=task.payload_preview,
+        uri=norm_uri,
+        subject_kind=subject_kind,
+        perm_effect=perm_effect,
+    )
+    decision = permission_engine.evaluate(
+        ctx,
+        PermissionRequest(
+            uri=norm_uri,
+            subject_kind=subject_kind,
+            effect=perm_effect,
+            payload=probe_payload,
+            placement=task.placement,
+            approved=task.approved,
+            approval_receipt=task.approval_receipt,
+            lease_ref=effective_lease_ref,
+            trusted_node=task.trusted_node,
+            tenant=task.tenant,
+            sensitivity=eff_sens,
+            run_id=task.task_id,
+            commissioned_by=task.commissioned_by or ctx.principal,
+            verify_payload_hash=bool(task.payload_preview),
+        ),
+    )
+    if not decision.allowed:
+        return decision.reason_code, None
+    matched_grant = grants_by_id.get(decision.matched_grant) if decision.matched_grant else None
+    return None, matched_grant
+
+
+def _evaluate_operation_gates(
+    permission_engine: ServicePermissionEngine,
+    ctx: AccessContext,
+    task: DelegationTask,
+    *,
+    norm_uri: str,
+    entry_id: str,
+    meta: Mapping[str, Any],
+    system: str,
+    subject_kind: str,
+    is_mutating: bool,
+    perm_effect: str,
+    eff_sens: str,
+    url_by_address: Mapping[str, Mapping[str, Any]],
+    url_by_system: Mapping[str, list[dict[str, Any]]],
+    resource_ctx: Mapping[str, Any],
+    conflicting_plans: list[dict[str, Any]],
+    grants_by_id: Mapping[str, Any],
+) -> tuple[str | None, Any | None]:
+    if _is_protected_merge_operation(norm_uri, entry_id, meta) and "validator" not in ctx.roles:
+        return "protected_merge_boundary", None
+    if is_mutating and task.phase in READ_ONLY_PHASES:
+        return f"phase_read_only:{task.phase}", None
+    reason = _check_backing_service_gate(meta, system, url_by_address, url_by_system)
+    if reason is not None:
+        return reason, None
+    reason = _check_resource_and_history_gates(
+        subject_kind, is_mutating, resource_ctx, conflicting_plans
+    )
+    if reason is not None:
+        return reason, None
+    return _evaluate_permission_gate(
+        permission_engine,
+        ctx,
+        task,
+        norm_uri=norm_uri,
+        subject_kind=subject_kind,
+        perm_effect=perm_effect,
+        eff_sens=eff_sens,
+        effective_lease_ref=resource_ctx["effective_lease_ref"],
+        grants_by_id=grants_by_id,
+    )
+
+
+def _format_operation_metadata(
+    entry: Mapping[str, Any],
+    *,
+    system: str,
+    norm_uri: str,
+) -> tuple[str, str, str]:
+    raw_desc = entry.get("description") or f"{system or 'urtlog'} operation {norm_uri}"
+    desc = (str(raw_desc).strip() or norm_uri)[:2000]
+    raw_owner = entry.get("owner") or system or "unknown"
+    owner = str(raw_owner).strip() or "unknown"
+    dep_rev = str(entry.get("revision") or "local").strip() or "local"
+    return desc, owner, dep_rev
+
+
+def _resolve_entry_subject_kind(norm_uri: str, meta: Mapping[str, Any]) -> str:
+    subj_override = str(meta.get("subject_kind") or "").strip()
+    if subj_override in {"service", "code_service", "device"}:
+        return subj_override
+    return infer_subject_kind(norm_uri)
+
+
+def _build_mcp_operation_object(
+    entry: Mapping[str, Any],
+    *,
+    entry_id: str,
+    norm_uri: str,
+    system: str,
+    mcp_effect: str,
+    unavailable_reason: str | None,
+    meta: Mapping[str, Any],
+    task: DelegationTask,
+    resource_ctx: Mapping[str, Any],
+    matched_grant_obj: Any | None,
+) -> dict[str, Any]:
+    desc, owner, dep_rev = _format_operation_metadata(entry, system=system, norm_uri=norm_uri)
+    input_schema = _narrow_input_schema(
+        meta.get("inputSchema"),
+        task=task,
+        effective_lease_ref=resource_ctx["effective_lease_ref"],
+        online_device_ids=resource_ctx["online_device_ids"],
+        all_paths=resource_ctx["all_paths"],
+        all_cred_refs=resource_ctx["all_cred_refs"],
+        matched_grant=matched_grant_obj,
+    )
+    op_obj: dict[str, Any] = {
+        "id": entry_id or norm_uri,
+        "uri": norm_uri,
+        "description": desc,
+        "owner": owner,
+        "effect": mcp_effect,
+        "available": unavailable_reason is None,
+        "deploymentRevision": dep_rev,
+        "inputSchema": input_schema,
+        "outputSchema": _sanitize_output_schema(meta.get("outputSchema")),
+    }
+    if unavailable_reason:
+        op_obj["unavailableReason"] = unavailable_reason
+    return op_obj
+
+
+def _evaluate_single_uri_entry(
+    raw_addr: str,
+    entry: Mapping[str, Any],
+    *,
+    ts_us: int,
+    task: DelegationTask,
+    ctx: AccessContext,
+    permission_engine: ServicePermissionEngine,
+    url_by_address: Mapping[str, Mapping[str, Any]],
+    url_by_system: Mapping[str, list[dict[str, Any]]],
+    resource_ctx: Mapping[str, Any],
+    conflicting_plans: list[dict[str, Any]],
+    grants_by_id: Mapping[str, Any],
+    denied_operations: list[dict[str, Any]],
+) -> tuple[bool, str, dict[str, Any]] | None:
+    entry_id = str(entry.get("entry_id") or "")
+    if entry_id.startswith("observed:") or _is_expired(entry.get("expires_at"), ts_us):
+        return None
+    system = str(entry.get("system") or "")
+    if task.systems and system not in task.systems:
+        return None
+    norm_uri = _normalize_mcp_uri(raw_addr)
+    if norm_uri is None:
+        denied_operations.append({"entry_id": entry_id, "uri": raw_addr, "reason_code": "non_mcp_uri_scheme"})
+        return None
+
+    meta = entry.get("metadata") if isinstance(entry.get("metadata"), Mapping) else {}
+    subject_kind = _resolve_entry_subject_kind(norm_uri, meta)
+    mcp_effect, perm_effect = _resolve_effects(entry.get("effects"), subject_kind)
+    unavailable_reason, matched_grant_obj = _evaluate_operation_gates(
+        permission_engine,
+        ctx,
+        task,
+        norm_uri=norm_uri,
+        entry_id=entry_id,
+        meta=meta,
+        system=system,
+        subject_kind=subject_kind,
+        is_mutating=mcp_effect == "mutating",
+        perm_effect=perm_effect,
+        eff_sens=_resolve_entry_sensitivity(entry, resource_ctx["highest_resource_sens"]),
+        url_by_address=url_by_address,
+        url_by_system=url_by_system,
+        resource_ctx=resource_ctx,
+        conflicting_plans=conflicting_plans,
+        grants_by_id=grants_by_id,
+    )
+    if unavailable_reason is not None:
+        denied_operations.append(
+            {"entry_id": entry_id, "uri": norm_uri, "effect": mcp_effect, "reason_code": unavailable_reason}
+        )
+    op_obj = _build_mcp_operation_object(
+        entry,
+        entry_id=entry_id,
+        norm_uri=norm_uri,
+        system=system,
+        mcp_effect=mcp_effect,
+        unavailable_reason=unavailable_reason,
+        meta=meta,
+        task=task,
+        resource_ctx=resource_ctx,
+        matched_grant_obj=matched_grant_obj,
+    )
+    return unavailable_reason is None, norm_uri, op_obj
+
+
+def _evaluate_candidate_operations(
+    raw_uri_entries: Mapping[str, Mapping[str, Any]],
+    *,
+    ts_us: int,
+    task: DelegationTask,
+    ctx: AccessContext,
+    permission_engine: ServicePermissionEngine,
+    url_by_address: Mapping[str, Mapping[str, Any]],
+    url_by_system: Mapping[str, list[dict[str, Any]]],
+    resource_ctx: Mapping[str, Any],
+    conflicting_plans: list[dict[str, Any]],
+) -> tuple[list[tuple[bool, str, dict[str, Any]]], list[dict[str, Any]]]:
     grants_by_id = {g.grant_id: g for g in permission_engine.grants}
     denied_operations: list[dict[str, Any]] = []
     candidate_records: list[tuple[bool, str, dict[str, Any]]] = []
-    sorted_device_ids = tuple(sorted(online_device_ids))
-    sorted_paths = tuple(sorted(all_paths))
-    sorted_creds = tuple(sorted(all_cred_refs))
-
     for raw_addr in sorted(raw_uri_entries):
-        entry = raw_uri_entries[raw_addr]
-        entry_id = str(entry.get("entry_id") or "")
-        if entry_id.startswith("observed:") or _is_expired(entry.get("expires_at"), ts_us):
-            continue
-        system = str(entry.get("system") or "")
-        if task.systems and system not in task.systems:
-            continue
-
-        norm_uri = _normalize_mcp_uri(raw_addr)
-        if norm_uri is None:
-            denied_operations.append(
-                {"entry_id": entry_id, "uri": raw_addr, "reason_code": "non_mcp_uri_scheme"}
-            )
-            continue
-
-        meta = entry.get("metadata") if isinstance(entry.get("metadata"), Mapping) else {}
-        subj_override = str(meta.get("subject_kind") or "").strip()
-        subject_kind = subj_override if subj_override in {"service", "code_service", "device"} else infer_subject_kind(norm_uri)
-        mcp_effect, perm_effect = _resolve_effects(entry.get("effects"), subject_kind)
-        is_mutating = mcp_effect == "mutating"
-
-        # Sensitivity cannot drop below registered entry sensitivity or highest bound resource sensitivity.
-        entry_sens = str(entry.get("sensitivity") or "internal")
-        if entry_sens not in VALID_SENSITIVITIES:
-            entry_sens = "internal"
-        eff_sens = (
-            entry_sens
-            if SENSITIVITY_RANK[entry_sens] >= SENSITIVITY_RANK[highest_resource_sens]
-            else highest_resource_sens
-        )
-
-        unavailable_reason: str | None = None
-        matched_grant_obj: Any | None = None
-
-        # Gate A: Protected merge boundary
-        if _is_protected_merge_operation(norm_uri, entry_id, meta) and "validator" not in ctx.roles:
-            unavailable_reason = "protected_merge_boundary"
-
-        # Gate B: Read-only task phases block mutating operations
-        elif is_mutating and task.phase in READ_ONLY_PHASES:
-            unavailable_reason = f"phase_read_only:{task.phase}"
-
-        # Gate C: Backing service URL availability (Pillar 2)
-        if unavailable_reason is None:
-            backing_url = str(meta.get("service_url") or meta.get("backing_url") or "").strip()
-            if backing_url and backing_url in url_by_address:
-                if not url_by_address[backing_url]["active"]:
-                    unavailable_reason = "backing_service_unavailable"
-            elif system in url_by_system and not any(s["active"] for s in url_by_system[system]):
-                unavailable_reason = "backing_service_unavailable"
-
-        # Gate D: Resource bindings & URTLog history (Pillar 3 + History)
-        if unavailable_reason is None:
-            if subject_kind == "device" and device_states and not any(device_states):
-                unavailable_reason = "device_offline"
-            elif is_mutating and any_non_device_offline:
-                unavailable_reason = "resource_offline"
-            elif is_mutating and any_foreign_lease:
-                unavailable_reason = "foreign_active_lease"
-            elif is_mutating and any_tripped_breaker:
-                first_tripped = next(cb for cb in breakers.values() if cb.get("tripped"))
-                unavailable_reason = f"circuit_breaker_open:{first_tripped['reason']}"
-            elif is_mutating and conflicting_plans:
-                unavailable_reason = "conflicting_active_plan"
-
-        # Gate E: ServicePermissionEngine (Pillar 1)
-        if unavailable_reason is None:
-            probe_payload = _probe_payload_for_eval(
-                permission_engine,
-                base_payload=task.payload_preview,
-                uri=norm_uri,
-                subject_kind=subject_kind,
-                perm_effect=perm_effect,
-            )
-            decision = permission_engine.evaluate(
-                ctx,
-                PermissionRequest(
-                    uri=norm_uri,
-                    subject_kind=subject_kind,
-                    effect=perm_effect,
-                    payload=probe_payload,
-                    placement=task.placement,
-                    approved=task.approved,
-                    approval_receipt=task.approval_receipt,
-                    lease_ref=effective_lease_ref,
-                    trusted_node=task.trusted_node,
-                    tenant=task.tenant,
-                    sensitivity=eff_sens,
-                    run_id=task.task_id,
-                    commissioned_by=task.commissioned_by or ctx.principal,
-                    verify_payload_hash=bool(task.payload_preview),
-                ),
-            )
-            if not decision.allowed:
-                unavailable_reason = decision.reason_code
-            elif decision.matched_grant:
-                matched_grant_obj = grants_by_id.get(decision.matched_grant)
-
-        is_available = unavailable_reason is None
-        if not is_available:
-            denied_operations.append(
-                {
-                    "entry_id": entry_id,
-                    "uri": norm_uri,
-                    "effect": mcp_effect,
-                    "reason_code": unavailable_reason,
-                }
-            )
-
-        desc = str(entry.get("description") or f"{system or 'urtlog'} operation {norm_uri}").strip()
-        if not desc:
-            desc = norm_uri
-        desc = desc[:2000]
-        owner = str(entry.get("owner") or system or "unknown").strip() or "unknown"
-        dep_rev = str(entry.get("revision") or "local").strip() or "local"
-        input_schema = _narrow_input_schema(
-            meta.get("inputSchema"),
+        record = _evaluate_single_uri_entry(
+            raw_addr,
+            raw_uri_entries[raw_addr],
+            ts_us=ts_us,
             task=task,
-            effective_lease_ref=effective_lease_ref,
-            online_device_ids=sorted_device_ids,
-            all_paths=sorted_paths,
-            all_cred_refs=sorted_creds,
-            matched_grant=matched_grant_obj,
+            ctx=ctx,
+            permission_engine=permission_engine,
+            url_by_address=url_by_address,
+            url_by_system=url_by_system,
+            resource_ctx=resource_ctx,
+            conflicting_plans=conflicting_plans,
+            grants_by_id=grants_by_id,
+            denied_operations=denied_operations,
         )
-        output_schema = _sanitize_output_schema(meta.get("outputSchema"))
+        if record is not None:
+            candidate_records.append(record)
+    return candidate_records, denied_operations
 
-        op_obj: dict[str, Any] = {
-            "id": entry_id or norm_uri,
-            "uri": norm_uri,
-            "description": desc,
-            "owner": owner,
-            "effect": mcp_effect,
-            "available": is_available,
-            "deploymentRevision": dep_rev,
-            "inputSchema": input_schema,
-            "outputSchema": output_schema,
-        }
-        if not is_available and unavailable_reason:
-            op_obj["unavailableReason"] = unavailable_reason
-        candidate_records.append((is_available, norm_uri, op_obj))
 
-    # Deterministic order: available first, then URI ascending; dedupe URI and cap at max_operations.
-    candidate_records.sort(key=lambda item: (not item[0], item[1]))
-    used_ids: set[str] = set()
-    used_uris: set[str] = set()
-    operations: list[dict[str, Any]] = []
-    for _, norm_uri, op_obj in candidate_records:
-        if norm_uri in used_uris:
-            continue
-        used_uris.add(norm_uri)
-        final_id = _sanitize_mcp_id(str(op_obj["id"]), norm_uri, used_ids)
-        op_obj["id"] = final_id
-        operations.append(op_obj)
-        if len(operations) >= task.max_operations:
-            break
-
-    if not operations:
-        operations.append(
-            {
-                "id": "urtlog_no_eligible_operations",
-                "uri": "proc://uritime/urtlog/delegation/none",
-                "description": "Fail-closed sentinel: no eligible MCP operations for current task context.",
-                "owner": "uritime/urtlog",
-                "effect": "pure",
-                "available": False,
-                "unavailableReason": "no_eligible_operations",
-                "deploymentRevision": "local",
-                "inputSchema": {"type": "object", "additionalProperties": False},
-                "outputSchema": {"type": "object"},
-            }
-        )
-
+def _build_mcp_registry_envelope(
+    operations: list[dict[str, Any]],
+    *,
+    expires_iso: str,
+) -> tuple[dict[str, Any], str, str, str, int, int]:
     allowed_count = sum(1 for op in operations if op["available"])
     unavailable_count = len(operations) - allowed_count
-
     rev_basis = _canonical_json({"schema": MCP_REGISTRY_SCHEMA, "expiresAt": expires_iso, "operations": operations})
     revision = f"sha256:{hashlib.sha256(rev_basis.encode('utf-8')).hexdigest()[:16]}"
     mcp_registry: dict[str, Any] = {
@@ -884,7 +1036,13 @@ def compile_task_mcp_registry(
     }
     registry_digest = hashlib.sha256(_canonical_json(mcp_registry).encode("utf-8")).hexdigest()
     registry_urn = f"ni:///sha-256;{registry_digest}"
+    return mcp_registry, revision, registry_digest, registry_urn, allowed_count, unavailable_count
 
+
+def _build_custody_and_input_refs(
+    ctx: AccessContext,
+    task: DelegationTask,
+) -> tuple[Custody, tuple[DataRef, ...]]:
     custody = Custody(
         commissioned_by=task.commissioned_by or ctx.principal,
         delegation_chain=task.delegation_chain,
@@ -892,18 +1050,70 @@ def compile_task_mcp_registry(
         recipients=tuple(sorted({ctx.principal, *task.recipients})),
     )
     input_refs = tuple(
-        DataRef(
-            urn=rb.urn,
-            role=f"resource:{rb.kind}",
-            sensitivity=rb.sensitivity,
-        )
+        DataRef(urn=rb.urn, role=f"resource:{rb.kind}", sensitivity=rb.sensitivity)
         for rb in task.resources
     )
+    return custody, input_refs
 
-    audit_event_id: str | None = None
-    if task.record_audit_log:
-        audit_event_id = f"delreg-{registry_digest[:20]}"
-        audit_rec = UrtEventRecord(
+
+def _select_mcp_operations(
+    candidate_records: list[tuple[bool, str, dict[str, Any]]],
+    *,
+    max_operations: int,
+) -> list[dict[str, Any]]:
+    # Deterministic order: available first, then URI ascending; dedupe URI and cap at max_operations.
+    candidate_records.sort(key=lambda item: (not item[0], item[1]))
+    used_ids: set[str] = set()
+    used_uris: set[str] = set()
+    operations: list[dict[str, Any]] = []
+    for _, norm_uri, op_obj in candidate_records:
+        if norm_uri in used_uris:
+            continue
+        used_uris.add(norm_uri)
+        op_obj["id"] = _sanitize_mcp_id(str(op_obj["id"]), norm_uri, used_ids)
+        operations.append(op_obj)
+        if len(operations) >= max_operations:
+            break
+    if operations:
+        return operations
+    return [
+        {
+            "id": "urtlog_no_eligible_operations",
+            "uri": "proc://uritime/urtlog/delegation/none",
+            "description": "Fail-closed sentinel: no eligible MCP operations for current task context.",
+            "owner": "uritime/urtlog",
+            "effect": "pure",
+            "available": False,
+            "unavailableReason": "no_eligible_operations",
+            "deploymentRevision": "local",
+            "inputSchema": {"type": "object", "additionalProperties": False},
+            "outputSchema": {"type": "object"},
+        }
+    ]
+
+
+def _append_delegation_audit_log(
+    store: UrtLogStore,
+    ctx: AccessContext,
+    task: DelegationTask,
+    *,
+    ts_us: int,
+    registry_digest: str,
+    registry_urn: str,
+    revision: str,
+    expires_iso: str,
+    allowed_count: int,
+    unavailable_count: int,
+    effective_lease_ref: str | None,
+    highest_resource_sens: str,
+    input_refs: tuple[DataRef, ...],
+    custody: Custody,
+) -> str | None:
+    if not task.record_audit_log:
+        return None
+    audit_event_id = f"delreg-{registry_digest[:20]}"
+    store.append(
+        UrtEventRecord(
             event_id=audit_event_id,
             kind="log",
             source="delegation-compiler",
@@ -940,12 +1150,32 @@ def compile_task_mcp_registry(
                 "lease_ref": effective_lease_ref,
             },
         )
-        store.append(audit_rec)
+    )
+    return audit_event_id
 
-    plan_event_id: str | None = None
-    if task.emit_plan_intent:
-        plan_event_id = f"delplan-{registry_digest[:20]}"
-        plan_rec = UrtEventRecord(
+
+def _append_delegation_plan_intent(
+    store: UrtLogStore,
+    ctx: AccessContext,
+    task: DelegationTask,
+    *,
+    ts_us: int,
+    expires_us: int,
+    expires_iso: str,
+    registry_digest: str,
+    registry_urn: str,
+    revision: str,
+    audit_event_id: str | None,
+    effective_lease_ref: str | None,
+    highest_resource_sens: str,
+    input_refs: tuple[DataRef, ...],
+    custody: Custody,
+) -> str | None:
+    if not task.emit_plan_intent:
+        return None
+    plan_event_id = f"delplan-{registry_digest[:20]}"
+    store.append(
+        UrtEventRecord(
             event_id=plan_event_id,
             kind="intent",
             source="delegation-compiler",
@@ -981,7 +1211,79 @@ def compile_task_mcp_registry(
                 "expires_at": expires_iso,
             },
         )
-        store.append(plan_rec)
+    )
+    return plan_event_id
+
+
+def compile_task_mcp_registry(
+    store: UrtLogStore,
+    registry: UnifiedRegistry,
+    permission_engine: ServicePermissionEngine,
+    ctx: AccessContext,
+    task: DelegationTask,
+    *,
+    now_us: int | None = None,
+) -> CompiledDelegationBundle:
+    """Compile a short-lived, fail-closed `wellmanifest.mcp/registry/v1` for a delegated task."""
+    ts_us = _now_us() if now_us is None else int(now_us)
+    expires_us = ts_us + task.ttl_seconds * 1_000_000
+    expires_iso = format_utc_us(expires_us)
+
+    history_signals, breakers, conflicting_plans, scorecard = _collect_history_signals(
+        store, ctx, task, ts_us=ts_us
+    )
+    url_by_address, url_by_system, active_services = _index_backing_services(registry, ctx, ts_us=ts_us)
+    resource_ctx = _enrich_resource_bindings(registry, ctx, task, breakers)
+    raw_uri_entries = _collect_raw_uri_entries(registry, ctx, task)
+    candidate_records, denied_operations = _evaluate_candidate_operations(
+        raw_uri_entries,
+        ts_us=ts_us,
+        task=task,
+        ctx=ctx,
+        permission_engine=permission_engine,
+        url_by_address=url_by_address,
+        url_by_system=url_by_system,
+        resource_ctx=resource_ctx,
+        conflicting_plans=conflicting_plans,
+    )
+
+    operations = _select_mcp_operations(candidate_records, max_operations=task.max_operations)
+    mcp_registry, revision, registry_digest, registry_urn, allowed_count, unavailable_count = (
+        _build_mcp_registry_envelope(operations, expires_iso=expires_iso)
+    )
+    custody, input_refs = _build_custody_and_input_refs(ctx, task)
+    audit_event_id = _append_delegation_audit_log(
+        store,
+        ctx,
+        task,
+        ts_us=ts_us,
+        registry_digest=registry_digest,
+        registry_urn=registry_urn,
+        revision=revision,
+        expires_iso=expires_iso,
+        allowed_count=allowed_count,
+        unavailable_count=unavailable_count,
+        effective_lease_ref=resource_ctx["effective_lease_ref"],
+        highest_resource_sens=resource_ctx["highest_resource_sens"],
+        input_refs=input_refs,
+        custody=custody,
+    )
+    plan_event_id = _append_delegation_plan_intent(
+        store,
+        ctx,
+        task,
+        ts_us=ts_us,
+        expires_us=expires_us,
+        expires_iso=expires_iso,
+        registry_digest=registry_digest,
+        registry_urn=registry_urn,
+        revision=revision,
+        audit_event_id=audit_event_id,
+        effective_lease_ref=resource_ctx["effective_lease_ref"],
+        highest_resource_sens=resource_ctx["highest_resource_sens"],
+        input_refs=input_refs,
+        custody=custody,
+    )
 
     return CompiledDelegationBundle(
         task_id=task.task_id,
@@ -999,7 +1301,7 @@ def compile_task_mcp_registry(
         unavailable_count=unavailable_count,
         denied_operations=tuple(denied_operations),
         history_signals=history_signals,
-        resource_bindings=tuple(enriched_bindings),
+        resource_bindings=tuple(resource_ctx["enriched_bindings"]),
         active_services=tuple(active_services),
         executor_scorecard=scorecard,
     )

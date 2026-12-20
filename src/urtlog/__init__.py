@@ -206,6 +206,44 @@ from .uribus_client import (
     flush_jsonl_to_uribus,
     resolve_uribus_config,
 )
+from . import (
+    agent_context,
+    backup,
+    jsonl_stream,
+    otel,
+    projections,
+    storage_benchmark,
+    upcast,
+)
+from .agent_context import (
+    ContextLimitError,
+    ContextLimits,
+    build_agent_context,
+    estimate_tokens,
+)
+from .backup import (
+    BackupError,
+    create_store_backup,
+    restore_store_backup,
+    verify_store_backup,
+)
+from .jsonl_stream import JsonlStreamError, stream_export_jsonl, stream_import_jsonl
+from .otel import export_trace_span, export_trace_spans, trace_span_for_record
+from .projections import (
+    ProjectionCheckpoint,
+    ProjectionEngine,
+    ProjectionError,
+    ProjectionSpec,
+    run_projection,
+)
+from .storage_benchmark import run_storage_benchmark
+from .upcast import (
+    MigrationStep,
+    SchemaUpcastChain,
+    UpcastError,
+    default_record_chain,
+    extract_schema,
+)
 
 __all__ = [
     "CallScope",
@@ -390,4 +428,29 @@ __all__ = [
     "make_correction",
     "make_supersession",
     "resolve_corrections",
+    "ContextLimitError",
+    "ContextLimits",
+    "build_agent_context",
+    "estimate_tokens",
+    "BackupError",
+    "create_store_backup",
+    "restore_store_backup",
+    "verify_store_backup",
+    "JsonlStreamError",
+    "stream_export_jsonl",
+    "stream_import_jsonl",
+    "export_trace_span",
+    "export_trace_spans",
+    "trace_span_for_record",
+    "ProjectionCheckpoint",
+    "ProjectionEngine",
+    "ProjectionError",
+    "ProjectionSpec",
+    "run_projection",
+    "run_storage_benchmark",
+    "MigrationStep",
+    "SchemaUpcastChain",
+    "UpcastError",
+    "default_record_chain",
+    "extract_schema",
 ]

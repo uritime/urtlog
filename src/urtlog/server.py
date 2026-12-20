@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,7 +15,7 @@ import re
 import sqlite3
 import sys
 import threading
-from typing import Any, TextIO
+from typing import Any, Callable, TextIO
 from urllib.parse import parse_qs, urlsplit
 
 from . import sqlite_lifecycle
@@ -870,6 +870,484 @@ def _render_rest_root_html(index_doc: dict[str, Any]) -> bytes:
     return body.encode("utf-8")
 
 
+_KNOWN_LOCKED_GET_PATHS: frozenset[str] = frozenset(
+    {
+        *_POA_READ_PATHS,
+        "/v1/mcp/registry",
+        "/v1/resource-access/catalog",
+        "/v1/registry",
+        "/v1/events",
+        "/v1/events/table",
+        "/v1/logic-tree",
+        "/v1/brief",
+        "/v1/custody",
+        "/v1/hil-timeline",
+        "/v1/insights",
+        "/v1/evaluation/circuit-breaker",
+        "/v1/evaluation/scorecard",
+    }
+)
+
+
+@dataclass
+class _RestServerState:
+    """Shared dependencies and locks accessed by _UrtRestHandler requests."""
+
+    facade: UrtServiceFacade
+    host: str
+    port: int
+    fallback_ctx: AccessContext
+    req_lock: Any
+    replay_conn: sqlite3.Connection | None
+    replay_lock: threading.Lock
+
+
+def _open_replay_conn(db_path: str | Path) -> sqlite3.Connection | None:
+    """Open a read-only SQLite connection for fast idempotent UriBus replay checks."""
+    try:
+        conn = sqlite3.connect(
+            f"file:{db_path}?mode=ro", uri=True, timeout=5.0, check_same_thread=False
+        )
+        conn.row_factory = sqlite3.Row
+        return conn
+    except sqlite3.Error:
+        return None
+
+
+def _is_plan_only(body: dict[str, Any]) -> bool:
+    """Return True when a UriBus call requests dry-run planning without execution."""
+    return bool(body.get("plan_only") or body.get("planOnly"))
+
+
+def _extract_replay_key_and_args(body: dict[str, Any]) -> tuple[str, Any, dict[str, Any]] | None:
+    """Return (uri, idempotency_key, args) for replay lookup, or None if missing/invalid."""
+    uri = str(body.get("uri") or "").strip()
+    args = body.get("arguments", {})
+    idem_key = body.get("idempotency_key") or body.get("idempotencyKey")
+    resolved_args = {} if args is None else args
+    if not uri or not idem_key or not isinstance(resolved_args, dict):
+        return None
+    return uri, idem_key, resolved_args
+
+
+def _try_fast_uribus_replay(
+    state: _RestServerState, ctx: AccessContext, body: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Return a cached idempotent UriBus response without acquiring req_lock when available."""
+    if state.replay_conn is None or _is_plan_only(body):
+        return None
+    extracted = _extract_replay_key_and_args(body)
+    if extracted is None:
+        return None
+    uri, idem_key, resolved_args = extracted
+    try:
+        with state.replay_lock:
+            return state.facade.uribus.try_fast_replay(
+                uri,
+                resolved_args,
+                actor=ctx.principal,
+                tenant=body.get("tenant"),
+                idempotency_key=idem_key,
+                conn=state.replay_conn,
+                roles=ctx.roles,
+            )
+    except sqlite3.Error:
+        return None
+
+
+def _preflight_uribus_rbac(
+    facade: UrtServiceFacade, ctx: AccessContext, body: dict[str, Any]
+) -> None:
+    """Validate UriBus handler role permissions before fast replay or dispatch."""
+    if _is_plan_only(body):
+        return
+    uri = str(body.get("uri") or "").strip()
+    if uri:
+        facade.uribus.authorize_handler_roles(uri, ctx.roles)
+
+
+def _run_wal_checkpoint_pass(targets: tuple[tuple[str | Path, str, int], ...]) -> None:
+    """Execute one passive SQLite WAL checkpoint pass across target databases."""
+    for db_path, env_var, default_bytes in targets:
+        try:
+            with closing(sqlite3.connect(db_path, timeout=5.0)) as cp_conn:
+                cp_conn.execute("PRAGMA busy_timeout=1000")
+                cp_conn.execute(
+                    f"PRAGMA journal_size_limit={_sqlite_journal_size_limit(env_var, default_bytes)}"
+                )
+                cp_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except sqlite3.Error:
+            pass
+
+
+def _start_wal_checkpoint_thread(
+    facade: UrtServiceFacade,
+) -> tuple[threading.Event, threading.Thread | None]:
+    """Start background WAL checkpointing when configured by wal_checkpoint_interval_seconds."""
+    stop_event = threading.Event()
+    wal_interval = _wal_checkpoint_interval_seconds()
+    if wal_interval <= 0:
+        return stop_event, None
+    facade.store.inline_wal_checkpoint = False
+    facade.registry.inline_wal_checkpoint = False
+    targets = (
+        (facade.store.db_path, "URTLOG_SQLITE_JOURNAL_SIZE_LIMIT", _DEFAULT_JOURNAL_SIZE_LIMIT_BYTES),
+        (
+            facade.registry.db_path,
+            "URTLOG_REGISTRY_JOURNAL_SIZE_LIMIT",
+            _DEFAULT_REGISTRY_JOURNAL_SIZE_LIMIT_BYTES,
+        ),
+    )
+
+    def _loop() -> None:
+        while not stop_event.wait(wal_interval):
+            _run_wal_checkpoint_pass(targets)
+
+    thread = threading.Thread(target=_loop, name="urtlog-wal-checkpoint", daemon=True)
+    thread.start()
+    return stop_event, thread
+
+
+def _parse_header_set(raw: str | None, fallback: frozenset[str]) -> frozenset[str]:
+    """Parse a comma-separated header into a non-empty frozenset or return fallback."""
+    if not raw:
+        return fallback
+    values = frozenset(item.strip() for item in raw.split(",") if item.strip())
+    return values or fallback
+
+
+def _parse_access_context(headers: Any, fallback_ctx: AccessContext) -> AccessContext:
+    """Build AccessContext from X-Urtlog-* headers using fallback defaults."""
+    principal = (headers.get("X-Urtlog-Principal") or fallback_ctx.principal).strip()
+    roles = _parse_header_set(headers.get("X-Urtlog-Roles"), fallback_ctx.roles)
+    groups = _parse_header_set(headers.get("X-Urtlog-Groups"), fallback_ctx.groups)
+    clearance = (headers.get("X-Urtlog-Clearance") or fallback_ctx.max_sensitivity).strip()
+    return AccessContext(principal=principal, roles=roles, groups=groups, max_sensitivity=clearance)
+
+
+def _wants_html_response(q: dict[str, str], accept_header: str | None) -> bool:
+    """Determine whether GET / prefers HTML or JSON based on query format and Accept header."""
+    fmt = (q.get("format") or "").strip().lower()
+    if fmt == "json":
+        return False
+    if fmt == "html":
+        return True
+    accept = (accept_header or "").lower()
+    if "text/html" not in accept:
+        return False
+    if "application/json" not in accept:
+        return True
+    return accept.find("text/html") < accept.find("application/json")
+
+
+def _get_poa_registry(facade: UrtServiceFacade, ctx: AccessContext, q: dict[str, str]) -> tuple[int, Any]:
+    view = q.get("view", "poa")
+    if view == "apifit":
+        facade.uribus.authorize_handler_roles(_POA_DISCOVERY_URI, ctx.roles)
+    return 200, facade.poa_registry(ctx, limit=int(q.get("limit", 64)), view=view)
+
+
+def _get_poa_preview(facade: UrtServiceFacade, ctx: AccessContext, q: dict[str, str]) -> tuple[int, Any]:
+    if set(q) - {"uri", "operation_id", "catalog_digest", "limit"}:
+        raise ValueError("invalid_catalog_preview")
+    payload = facade.preview_catalog_operation(
+        ctx,
+        uri=q.get("uri", ""),
+        operation_id=q.get("operation_id", ""),
+        catalog_digest=q.get("catalog_digest", ""),
+        limit=int(q.get("limit", 64)),
+    )
+    return 200, payload
+
+
+def _get_custody(facade: UrtServiceFacade, ctx: AccessContext, q: dict[str, str]) -> tuple[int, Any]:
+    if "urn" not in q:
+        return 400, {"error": "urn query param required"}
+    return 200, facade.store.custody_chain(q["urn"], ctx)
+
+
+def _get_hil_timeline(facade: UrtServiceFacade, ctx: AccessContext, q: dict[str, str]) -> tuple[int, Any]:
+    if "run_id" not in q or not str(q["run_id"]).strip():
+        return 400, {"error": "run_id query param required"}
+    return 200, facade.store.hil_timeline(str(q["run_id"]).strip(), ctx, limit=int(q.get("limit", 500)))
+
+
+_LockedGetHandler = Callable[[UrtServiceFacade, AccessContext, dict[str, str]], tuple[int, Any]]
+
+_LOCKED_GET_HANDLERS: dict[str, _LockedGetHandler] = {
+    "/v1/poa/registry": _get_poa_registry,
+    "/v1/poa/preview": _get_poa_preview,
+    "/v1/mcp/registry": lambda f, c, q: (200, f.registry.export_wellmanifest_mcp_registry(c, limit=int(q.get("limit", 64)))),
+    "/v1/resource-access/catalog": lambda f, c, q: (
+        200,
+        export_resource_access_catalog(
+            f.registry,
+            c,
+            catalog=f.catalog,
+            uribus=f.uribus,
+            allowed_effects=f.allowed_effects,
+            limit=int(q.get("limit", 512)),
+        ),
+    ),
+    "/v1/registry": lambda f, c, q: (200, f.registry_search(c, q)),
+    "/v1/events": lambda f, c, q: (200, f.events_query(c, q)),
+    "/v1/logic-tree": lambda f, c, q: (
+        200,
+        f.store.logic_tree(
+            c,
+            call_prefix=q.get("call_prefix"),
+            op_prefix=q.get("op_prefix"),
+            res_prefix=q.get("res_prefix"),
+            time_prefix=q.get("time_prefix"),
+            repository=q.get("repository"),
+            limit=int(q.get("limit", 200)),
+        ),
+    ),
+    "/v1/brief": lambda f, c, q: (
+        200,
+        f.store.heyasa_brief(
+            c,
+            now_us=_now_us(),
+            window_seconds=int(q.get("window_seconds", 7200)),
+            repository=q.get("repository"),
+        ),
+    ),
+    "/v1/custody": _get_custody,
+    "/v1/hil-timeline": _get_hil_timeline,
+    "/v1/insights": lambda f, c, q: (200, f.store.access_insights(c, deny_threshold=int(q.get("deny_threshold", 2)))),
+    "/v1/evaluation/circuit-breaker": lambda f, c, q: (200, f.eval_circuit_breaker(c, q)),
+    "/v1/evaluation/scorecard": lambda f, c, q: (200, f.eval_scorecard(c, q)),
+}
+
+
+def _post_events_dsl(facade: UrtServiceFacade, ctx: AccessContext, body: dict[str, Any]) -> tuple[int, Any]:
+    rec = parse_dsl_line(str(body.get("dsl") or ""), actor=ctx.principal, owner_principal=ctx.principal)
+    inserted = facade.store.append(rec)
+    return 200, {"inserted": inserted, "event_id": rec.event_id, "dsl": rec.to_dsl()}
+
+
+def _post_with_permission_flag(
+    flag_key: str, fn: Callable[[], dict[str, Any]]
+) -> tuple[int, dict[str, Any]]:
+    try:
+        return 200, fn()
+    except PermissionError as exc:
+        return 403, {flag_key: False, "code": "PermissionError", "error": str(exc)}
+
+
+def _post_delegation_authorize(
+    facade: UrtServiceFacade, ctx: AccessContext, body: dict[str, Any]
+) -> tuple[int, dict[str, Any]]:
+    try:
+        return 200, facade.authorize_task_call(ctx, body)
+    except (RegistryExpiredError, OperationUnavailableError, PermissionError) as exc:
+        return 403, {"allowed": False, "code": type(exc).__name__, "error": str(exc)}
+    except OperationNotFoundError as exc:
+        return 404, {"allowed": False, "code": type(exc).__name__, "error": str(exc)}
+    except (ArgumentConstraintError, RegistryValidationError, ValueError) as exc:
+        return 400, {"allowed": False, "code": type(exc).__name__, "error": str(exc)}
+
+
+_LockedPostHandler = Callable[[UrtServiceFacade, AccessContext, dict[str, Any]], tuple[int, Any]]
+
+_LOCKED_POST_HANDLERS: dict[str, _LockedPostHandler] = {
+    "/v1/events/dsl": _post_events_dsl,
+    "/v1/plans/run-due": lambda f, c, b: (200, f.task_execute(c, b)),
+    "/v1/evaluation/record": lambda f, c, b: (200, f.eval_record(c, b)),
+    "/v1/uribus/recover": lambda f, c, b: (200, f.uribus_recover(c, b)),
+    "/v1/delegation/mcp-registry": lambda f, c, b: _post_with_permission_flag(
+        "allowed", lambda: f.compile_task_registry(c, b)
+    ),
+    "/v1/delegation/approvals/register": lambda f, c, b: _post_with_permission_flag(
+        "registered", lambda: f.register_approval_receipt(c, b)
+    ),
+    "/v1/delegation/approvals/revoke": lambda f, c, b: _post_with_permission_flag(
+        "revoked", lambda: f.revoke_approval_receipt(c, b)
+    ),
+    "/v1/delegation/authorize": _post_delegation_authorize,
+}
+
+
+def _dispatch_locked_get(
+    path: str, facade: UrtServiceFacade, ctx: AccessContext, q: dict[str, str]
+) -> tuple[int, Any]:
+    handler = _LOCKED_GET_HANDLERS.get(path)
+    if handler is None:
+        return 404, {"error": "not_found", "path": path}
+    return handler(facade, ctx, q)
+
+
+def _dispatch_locked_post(
+    path: str, facade: UrtServiceFacade, ctx: AccessContext, body: dict[str, Any]
+) -> tuple[int, Any]:
+    handler = _LOCKED_POST_HANDLERS.get(path)
+    if handler is None:
+        return 404, {"error": "not_found", "path": path}
+    return handler(facade, ctx, body)
+
+
+class _UrtRestHandler(BaseHTTPRequestHandler):
+    """HTTP request handler serving read-only URTLog/POA queries and authorized writes."""
+
+    timeout = 15.0
+
+    def _state(self) -> _RestServerState:
+        return self.server.rest_state  # type: ignore[attr-defined]
+
+    def _ctx(self) -> AccessContext:
+        return _parse_access_context(self.headers, self._state().fallback_ctx)
+
+    def _send(self, code: int, obj: Any) -> None:
+        body = json.dumps(obj, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            if self.path.partition("?")[0] in _POA_READ_PATHS:
+                self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def _send_html(self, code: int, body: bytes) -> None:
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def _send_events_table_text(self, result: dict[str, Any]) -> None:
+        body = (result["table"] + "\n").encode("utf-8")
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("X-Urtlog-Last-Seq", str(result["last_seq"]))
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def _read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 2 * 1024 * 1024:
+            raise ValueError("request body exceeds 2 MiB")
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object")
+        return data
+
+    def _handle_root_get(self, q: dict[str, str], state: _RestServerState) -> None:
+        handlers_count = len((state.facade.uribus.status() or {}).get("handlers") or ())
+        bound_port = self.server.server_address[1] if hasattr(self.server, "server_address") else state.port
+        doc = _rest_root_index(
+            _KNOWN_LOCKED_GET_PATHS,
+            host=state.host,
+            port=bound_port,
+            uribus_handlers_count=handlers_count,
+        )
+        if _wants_html_response(q, self.headers.get("Accept")):
+            return self._send_html(200, _render_rest_root_html(doc))
+        return self._send(200, doc)
+
+    def _handle_locked_get(
+        self, path: str, q: dict[str, str], ctx: AccessContext, state: _RestServerState
+    ) -> None:
+        with state.req_lock:
+            if path == "/v1/events/table":
+                result = state.facade.events_table(ctx, q)
+                if q.get("format") == "text":
+                    return self._send_events_table_text(result)
+                return self._send(200, result)
+            code, payload = _dispatch_locked_get(path, state.facade, ctx, q)
+            return self._send(code, payload)
+
+    def do_GET(self) -> None:
+        parsed = urlsplit(self.path)
+        q = {k: v[-1] for k, v in parse_qs(parsed.query).items() if v}
+        state = self._state()
+        try:
+            if parsed.path == "/health":
+                return self._send(200, {"status": "ok", "schema": "uritime.urtlog.rest/v1"})
+            if parsed.path == "/":
+                return self._handle_root_get(q, state)
+            ctx = self._ctx()
+            if parsed.path == "/v1/uribus/status":
+                return self._send(200, state.facade.uribus_status(ctx))
+            if parsed.path not in _KNOWN_LOCKED_GET_PATHS:
+                return self._send(404, {"error": "not_found", "path": parsed.path})
+            return self._handle_locked_get(parsed.path, q, ctx, state)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except UriBusError as exc:
+            return self._send(exc.status_http, exc.as_dict())
+        except Exception as exc:
+            return self._send(400, {"error": str(exc)})
+
+    def do_POST(self) -> None:
+        parsed = urlsplit(self.path)
+        state = self._state()
+        try:
+            ctx = self._ctx()
+            body = self._read_json()
+            if parsed.path == "/v1/decide":
+                return self._send(200, state.facade.decide_d1(ctx, body, store_lock=state.req_lock))
+            if parsed.path == "/v1/uribus/call":
+                _preflight_uribus_rbac(state.facade, ctx, body)
+                if (fast := _try_fast_uribus_replay(state, ctx, body)) is not None:
+                    return self._send(200, fast)
+                return self._send(200, state.facade.uribus_call(ctx, body))
+            with state.req_lock:
+                code, payload = _dispatch_locked_post(parsed.path, state.facade, ctx, body)
+                return self._send(code, payload)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except PayloadTooLargeError as exc:
+            return self._send(413, {"code": exc.code, "message": str(exc)})
+        except UriBusError as exc:
+            return self._send(exc.status_http, exc.as_dict())
+        except Exception as exc:
+            return self._send(400, {"error": str(exc)})
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+
+class _ClosingLoopbackHTTPServer(_LoopbackHTTPServer):
+    """Loopback HTTP server that cleanly closes WAL checkpoint thread and replay connection."""
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[BaseHTTPRequestHandler],
+        *,
+        rest_state: _RestServerState,
+        stop_wal_checkpoint: threading.Event,
+        wal_thread: threading.Thread | None,
+    ) -> None:
+        self.rest_state = rest_state
+        self._stop_wal_checkpoint = stop_wal_checkpoint
+        self._wal_thread = wal_thread
+        super().__init__(server_address, handler_cls)
+
+    def server_close(self) -> None:
+        try:
+            self._stop_wal_checkpoint.set()
+            if self._wal_thread is not None:
+                self._wal_thread.join(timeout=1.0)
+            if self.rest_state.replay_conn is not None:
+                self.rest_state.replay_conn.close()
+        finally:
+            super().server_close()
+
+
 def build_rest_server(
     facade: UrtServiceFacade,
     *,
@@ -881,330 +1359,27 @@ def build_rest_server(
     check_host = "127.0.0.1" if host == "localhost" else host
     if not ipaddress.ip_address(check_host).is_loopback:
         raise ValueError(f"UrtRestServer binds loopback only (refused host={host})")
-    fallback_ctx = default_ctx or AccessContext(principal="heyasa", roles=frozenset({"assistant"}), groups=frozenset({"ops"}))
-    req_lock = getattr(facade, "_store_lock", None) or threading.RLock()
-    known_locked_get_paths = frozenset(
-        {
-            *_POA_READ_PATHS,
-            "/v1/mcp/registry",
-            "/v1/resource-access/catalog",
-            "/v1/registry",
-            "/v1/events",
-            "/v1/events/table",
-            "/v1/logic-tree",
-            "/v1/brief",
-            "/v1/custody",
-            "/v1/hil-timeline",
-            "/v1/insights",
-            "/v1/evaluation/circuit-breaker",
-            "/v1/evaluation/scorecard",
-        }
+    fallback_ctx = default_ctx or AccessContext(
+        principal="heyasa", roles=frozenset({"assistant"}), groups=frozenset({"ops"})
     )
-    replay_lock = threading.Lock()
-    try:
-        replay_conn: sqlite3.Connection | None = sqlite3.connect(
-            f"file:{facade.store.db_path}?mode=ro", uri=True, timeout=5.0, check_same_thread=False
-        )
-        replay_conn.row_factory = sqlite3.Row
-    except sqlite3.Error:
-        replay_conn = None
-
-    def _try_fast_uribus_replay(ctx: AccessContext, body: dict[str, Any]) -> dict[str, Any] | None:
-        if replay_conn is None or body.get("plan_only") or body.get("planOnly"):
-            return None
-        uri = str(body.get("uri") or "").strip()
-        args = body.get("arguments")
-        idem_key = body.get("idempotency_key") or body.get("idempotencyKey")
-        if not uri or not idem_key or (args is not None and not isinstance(args, dict)):
-            return None
-        try:
-            with replay_lock:
-                return facade.uribus.try_fast_replay(
-                    uri, args or {}, actor=ctx.principal, tenant=body.get("tenant"),
-                    idempotency_key=idem_key, conn=replay_conn, roles=ctx.roles,
-                )
-        except sqlite3.Error:
-            return None
-
-    def _preflight_uribus_rbac(ctx: AccessContext, body: dict[str, Any]) -> None:
-        if body.get("plan_only") or body.get("planOnly"):
-            return
-        uri = str(body.get("uri") or "").strip()
-        if not uri:
-            return
-        facade.uribus.authorize_handler_roles(uri, ctx.roles)
-
-    class Handler(BaseHTTPRequestHandler):
-        timeout = 15.0
-
-        def _ctx(self) -> AccessContext:
-            principal = (self.headers.get("X-Urtlog-Principal") or fallback_ctx.principal).strip()
-            roles = frozenset(r.strip() for r in (self.headers.get("X-Urtlog-Roles") or "").split(",") if r.strip()) or fallback_ctx.roles
-            groups = frozenset(g.strip() for g in (self.headers.get("X-Urtlog-Groups") or "").split(",") if g.strip()) or fallback_ctx.groups
-            clearance = (self.headers.get("X-Urtlog-Clearance") or fallback_ctx.max_sensitivity).strip()
-            return AccessContext(principal=principal, roles=roles, groups=groups, max_sensitivity=clearance)
-
-        def _send(self, code: int, obj: Any) -> None:
-            body = json.dumps(obj, ensure_ascii=False, sort_keys=True).encode("utf-8")
-            try:
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                if self.path.partition("?")[0] in _POA_READ_PATHS:
-                    self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                return
-
-        def _send_html(self, code: int, body: bytes) -> None:
-            try:
-                self.send_response(code)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                return
-
-        def _wants_html(self, q: dict[str, str]) -> bool:
-            fmt = (q.get("format") or "").strip().lower()
-            if fmt == "json":
-                return False
-            if fmt == "html":
-                return True
-            accept = (self.headers.get("Accept") or "").lower()
-            if "text/html" not in accept:
-                return False
-            if "application/json" not in accept:
-                return True
-            return accept.find("text/html") < accept.find("application/json")
-
-        def _read_json(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length > 2 * 1024 * 1024:
-                raise ValueError("request body exceeds 2 MiB")
-            raw = self.rfile.read(length) if length > 0 else b"{}"
-            data = json.loads(raw.decode("utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("JSON body must be an object")
-            return data
-
-        def do_GET(self) -> None:
-            parsed = urlsplit(self.path)
-            q = {k: v[-1] for k, v in parse_qs(parsed.query).items() if v}
-            try:
-                if parsed.path == "/health":
-                    return self._send(200, {"status": "ok", "schema": "uritime.urtlog.rest/v1"})
-                if parsed.path == "/":
-                    handlers_count = len((facade.uribus.status() or {}).get("handlers") or ())
-                    bound_port = self.server.server_address[1] if hasattr(self.server, "server_address") else port
-                    doc = _rest_root_index(
-                        known_locked_get_paths,
-                        host=host,
-                        port=bound_port,
-                        uribus_handlers_count=handlers_count,
-                    )
-                    if self._wants_html(q):
-                        return self._send_html(200, _render_rest_root_html(doc))
-                    return self._send(200, doc)
-                ctx = self._ctx()
-                if parsed.path == "/v1/uribus/status":
-                    return self._send(200, facade.uribus_status(ctx))
-                if parsed.path not in known_locked_get_paths:
-                    return self._send(404, {"error": "not_found", "path": parsed.path})
-                with req_lock:
-                    if parsed.path == "/v1/poa/registry":
-                        view = q.get("view", "poa")
-                        if view == "apifit":
-                            facade.uribus.authorize_handler_roles(_POA_DISCOVERY_URI, ctx.roles)
-                        return self._send(200, facade.poa_registry(ctx, limit=int(q.get("limit", 64)), view=view))
-                    if parsed.path == "/v1/poa/preview":
-                        if set(q) - {"uri", "operation_id", "catalog_digest", "limit"}:
-                            raise ValueError("invalid_catalog_preview")
-                        return self._send(200, facade.preview_catalog_operation(
-                            ctx, uri=q.get("uri", ""), operation_id=q.get("operation_id", ""),
-                            catalog_digest=q.get("catalog_digest", ""), limit=int(q.get("limit", 64)),
-                        ))
-                    if parsed.path == "/v1/mcp/registry":
-                        return self._send(200, facade.registry.export_wellmanifest_mcp_registry(ctx, limit=int(q.get("limit", 64))))
-                    if parsed.path == "/v1/resource-access/catalog":
-                        return self._send(
-                            200,
-                            export_resource_access_catalog(
-                                facade.registry,
-                                ctx,
-                                catalog=facade.catalog,
-                                uribus=facade.uribus,
-                                allowed_effects=facade.allowed_effects,
-                                limit=int(q.get("limit", 512)),
-                            ),
-                        )
-                    if parsed.path == "/v1/registry":
-                        return self._send(200, facade.registry_search(ctx, q))
-                    if parsed.path == "/v1/events":
-                        return self._send(200, facade.events_query(ctx, q))
-                    if parsed.path == "/v1/events/table":
-                        result = facade.events_table(ctx, q)
-                        if q.get("format") == "text":
-                            body = (result["table"] + "\n").encode("utf-8")
-                            try:
-                                self.send_response(200)
-                                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                                self.send_header("X-Urtlog-Last-Seq", str(result["last_seq"]))
-                                self.send_header("Content-Length", str(len(body)))
-                                self.end_headers()
-                                self.wfile.write(body)
-                            except (BrokenPipeError, ConnectionResetError):
-                                pass
-                            return
-                        return self._send(200, result)
-                    if parsed.path == "/v1/logic-tree":
-                        tree = facade.store.logic_tree(
-                            ctx,
-                            call_prefix=q.get("call_prefix"),
-                            op_prefix=q.get("op_prefix"),
-                            res_prefix=q.get("res_prefix"),
-                            time_prefix=q.get("time_prefix"),
-                            repository=q.get("repository"),
-                            limit=int(q.get("limit", 200)),
-                        )
-                        return self._send(200, tree)
-                    if parsed.path == "/v1/brief":
-                        brief = facade.store.heyasa_brief(
-                            ctx,
-                            now_us=_now_us(),
-                            window_seconds=int(q.get("window_seconds", 7200)),
-                            repository=q.get("repository"),
-                        )
-                        return self._send(200, brief)
-                    if parsed.path == "/v1/custody":
-                        if "urn" not in q:
-                            return self._send(400, {"error": "urn query param required"})
-                        return self._send(200, facade.store.custody_chain(q["urn"], ctx))
-                    if parsed.path == "/v1/hil-timeline":
-                        if "run_id" not in q or not str(q["run_id"]).strip():
-                            return self._send(400, {"error": "run_id query param required"})
-                        return self._send(200, facade.store.hil_timeline(str(q["run_id"]).strip(), ctx, limit=int(q.get("limit", 500))))
-                    if parsed.path == "/v1/insights":
-                        return self._send(200, facade.store.access_insights(ctx, deny_threshold=int(q.get("deny_threshold", 2))))
-                    if parsed.path == "/v1/evaluation/circuit-breaker":
-                        return self._send(200, facade.eval_circuit_breaker(ctx, q))
-                    if parsed.path == "/v1/evaluation/scorecard":
-                        return self._send(200, facade.eval_scorecard(ctx, q))
-                    return self._send(404, {"error": "not_found", "path": parsed.path})
-            except (BrokenPipeError, ConnectionResetError):
-                return
-            except UriBusError as exc:
-                return self._send(exc.status_http, exc.as_dict())
-            except Exception as exc:
-                return self._send(400, {"error": str(exc)})
-
-        def do_POST(self) -> None:
-            parsed = urlsplit(self.path)
-            try:
-                ctx = self._ctx()
-                body = self._read_json()
-                if parsed.path == "/v1/decide":
-                    return self._send(200, facade.decide_d1(ctx, body, store_lock=req_lock))
-                if parsed.path == "/v1/uribus/call":
-                    _preflight_uribus_rbac(ctx, body)
-                    if (fast := _try_fast_uribus_replay(ctx, body)) is not None:
-                        return self._send(200, fast)
-                    return self._send(200, facade.uribus_call(ctx, body))
-                with req_lock:
-                    if parsed.path == "/v1/events/dsl":
-                        rec = parse_dsl_line(str(body.get("dsl") or ""), actor=ctx.principal, owner_principal=ctx.principal)
-                        inserted = facade.store.append(rec)
-                        return self._send(200, {"inserted": inserted, "event_id": rec.event_id, "dsl": rec.to_dsl()})
-                    if parsed.path == "/v1/plans/run-due":
-                        return self._send(200, facade.task_execute(ctx, body))
-                    if parsed.path == "/v1/evaluation/record":
-                        return self._send(200, facade.eval_record(ctx, body))
-                    if parsed.path == "/v1/uribus/recover":
-                        return self._send(200, facade.uribus_recover(ctx, body))
-                    if parsed.path == "/v1/delegation/mcp-registry":
-                        try:
-                            return self._send(200, facade.compile_task_registry(ctx, body))
-                        except PermissionError as exc:
-                            return self._send(403, {"allowed": False, "code": "PermissionError", "error": str(exc)})
-                    if parsed.path == "/v1/delegation/approvals/register":
-                        try:
-                            return self._send(200, facade.register_approval_receipt(ctx, body))
-                        except PermissionError as exc:
-                            return self._send(403, {"registered": False, "code": "PermissionError", "error": str(exc)})
-                    if parsed.path == "/v1/delegation/approvals/revoke":
-                        try:
-                            return self._send(200, facade.revoke_approval_receipt(ctx, body))
-                        except PermissionError as exc:
-                            return self._send(403, {"revoked": False, "code": "PermissionError", "error": str(exc)})
-                    if parsed.path == "/v1/delegation/authorize":
-                        try:
-                            return self._send(200, facade.authorize_task_call(ctx, body))
-                        except (RegistryExpiredError, OperationUnavailableError, PermissionError) as exc:
-                            return self._send(403, {"allowed": False, "code": type(exc).__name__, "error": str(exc)})
-                        except OperationNotFoundError as exc:
-                            return self._send(404, {"allowed": False, "code": type(exc).__name__, "error": str(exc)})
-                        except (ArgumentConstraintError, RegistryValidationError, ValueError) as exc:
-                            return self._send(400, {"allowed": False, "code": type(exc).__name__, "error": str(exc)})
-                    return self._send(404, {"error": "not_found", "path": parsed.path})
-            except (BrokenPipeError, ConnectionResetError):
-                return
-            except PayloadTooLargeError as exc:
-                return self._send(413, {"code": exc.code, "message": str(exc)})
-            except UriBusError as exc:
-                return self._send(exc.status_http, exc.as_dict())
-            except Exception as exc:
-                return self._send(400, {"error": str(exc)})
-
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            return
-
-    stop_wal_checkpoint = threading.Event()
-    wal_thread: threading.Thread | None = None
-    wal_interval = _wal_checkpoint_interval_seconds()
-    if wal_interval > 0:
-        facade.store.inline_wal_checkpoint = False
-        facade.registry.inline_wal_checkpoint = False
-
-        def _background_wal_checkpoint_loop() -> None:
-            targets = (
-                (facade.store.db_path, "URTLOG_SQLITE_JOURNAL_SIZE_LIMIT", _DEFAULT_JOURNAL_SIZE_LIMIT_BYTES),
-                (facade.registry.db_path, "URTLOG_REGISTRY_JOURNAL_SIZE_LIMIT", _DEFAULT_REGISTRY_JOURNAL_SIZE_LIMIT_BYTES),
-            )
-            while not stop_wal_checkpoint.wait(wal_interval):
-                for db_path, env_var, default_bytes in targets:
-                    try:
-                        with closing(sqlite3.connect(db_path, timeout=5.0)) as cp_conn:
-                            cp_conn.execute("PRAGMA busy_timeout=1000")
-                            cp_conn.execute(
-                                f"PRAGMA journal_size_limit={_sqlite_journal_size_limit(env_var, default_bytes)}"
-                            )
-                            cp_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                    except sqlite3.Error:
-                        pass
-
-        wal_thread = threading.Thread(
-            target=_background_wal_checkpoint_loop,
-            name="urtlog-wal-checkpoint",
-            daemon=True,
-        )
-        wal_thread.start()
-
-    class _ClosingLoopbackHTTPServer(_LoopbackHTTPServer):
-        def server_close(self) -> None:
-            try:
-                stop_wal_checkpoint.set()
-                if wal_thread is not None:
-                    wal_thread.join(timeout=1.0)
-                if replay_conn is not None:
-                    replay_conn.close()
-            finally:
-                super().server_close()
-
-    return _ClosingLoopbackHTTPServer((host, port), Handler)
+    req_lock = getattr(facade, "_store_lock", None) or threading.RLock()
+    state = _RestServerState(
+        facade=facade,
+        host=host,
+        port=port,
+        fallback_ctx=fallback_ctx,
+        req_lock=req_lock,
+        replay_conn=_open_replay_conn(facade.store.db_path),
+        replay_lock=threading.Lock(),
+    )
+    stop_wal_checkpoint, wal_thread = _start_wal_checkpoint_thread(facade)
+    return _ClosingLoopbackHTTPServer(
+        (host, port),
+        _UrtRestHandler,
+        rest_state=state,
+        stop_wal_checkpoint=stop_wal_checkpoint,
+        wal_thread=wal_thread,
+    )
 
 
 MCP_TOOLS: list[dict[str, Any]] = [

@@ -1,0 +1,94 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-270",
+  "summary": "URTLog projections and bounded agent context",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-270/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/agent_context.py",
+    "src/urtlog/projections.py",
+    "tests/test_agent_context.py",
+    "tests/test_projections.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "78cdc0f539247518099b378fa3b28cf1fc11c328",
+    "outcome": "URTLog gains deterministic versioned projection checkpoints/snapshots/rebuild and a bounded agent context query by URN, URI, URT and correlation with token/provenance limits.",
+    "nonGoals": [
+      "No SQLite schema migration or rewrite of existing stored events.",
+      "No modification of reserved package exports in this ticket.",
+      "No package publication or push."
+    ],
+    "complexity": "M",
+    "estimatedMinutes": 60,
+    "budgets": {
+      "maxImplementationFiles": 4,
+      "maxAffectedComponents": 2,
+      "maxPublicInterfaceChanges": 2,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Add urtlog.projections (pure deterministic projection engine with versioned state, checkpoints, snapshots and rebuild comparison) and urtlog.agent_context (bounded query context over normalized event mappings).",
+      "components": [
+        {
+          "name": "urtlog-projections",
+          "paths": [
+            "src/urtlog/projections.py",
+            "tests/test_projections.py"
+          ]
+        },
+        {
+          "name": "urtlog-agent-context",
+          "paths": [
+            "src/urtlog/agent_context.py",
+            "tests/test_agent_context.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "Additive urtlog.projections API: ProjectionSpec, ProjectionCheckpoint, ProjectionEngine.",
+        "Additive urtlog.agent_context API: ContextLimits, build_agent_context."
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-270 commit; no existing module behavior changes."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_projections.py tests/test_agent_context.py"
+        ],
+        "evidence": "Projection rebuild matches checkpoint/snapshot replay and bounded context enforces limits with provenance."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "Full URTLog suite passes with no regression of existing public interfaces."
+      }
+    ]
+  }
+}

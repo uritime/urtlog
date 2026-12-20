@@ -1,0 +1,159 @@
+name: URITime cross-repo E2E and live PostgreSQL
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cross-repo-e2e:
+    name: Cross-repo E2E (urt + urtlog + uribus)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out URTLog exact revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: urtlog
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Check out URT main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: uritime/urt
+          path: urt
+          persist-credentials: false
+          ref: main
+      - name: Check out URIBus main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: uritime/uribus
+          path: uribus
+          persist-credentials: false
+          ref: main
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.12"
+      - name: Install URITime packages and test dependencies
+        run: python -m pip install ./urt ./urtlog ./uribus pytest jsonschema
+      - name: Run shared golden contract tests
+        env:
+          URTIME_GOLDEN_CONTRACT: ${{ github.workspace }}/urt/models/golden-contract-v1.json
+          PYTHONPATH: ${{ github.workspace }}/urt/src:${{ github.workspace }}/urtlog/src:${{ github.workspace }}/uribus/src
+        run: |
+          python -m pytest -q -p no:cacheprovider -p no:wellmanifest_governance urt/models/test_golden_contract.py
+          python -m pytest -q -p no:cacheprovider -p no:wellmanifest_governance urtlog/models/test_shared_golden_contract.py
+          python -m pytest -q -p no:cacheprovider -p no:wellmanifest_governance uribus/models/test_shared_golden_contract.py
+      - name: Run deterministic cross-repo E2E smoke
+        env:
+          PYTHONPATH: ${{ github.workspace }}/urt/src:${{ github.workspace }}/urtlog/src:${{ github.workspace }}/uribus/src
+        run: |
+          python - <<'PY'
+          from contextlib import closing
+          from datetime import datetime, timezone
+          import json
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          from uritime_urt import FakeClock, Interval, intervals_overlap
+          from urtlog import AccessContext, OperationUri, UrtEventRecord, UrtLogStore, UrtTime
+          from uribus import URIBUS_SCHEMA, UriBus
+          from uribus.query import query_paths
+          from uribus.record_builder import build_record
+
+          clock = FakeClock(datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc))
+          start = clock.now()
+          clock.advance(seconds=30)
+          end = clock.now()
+          span = Interval(start, end)
+          assert intervals_overlap(span, span)
+
+          uri = "proc://uritime/e2e/ping"
+          with TemporaryDirectory(prefix="uritime-e2e-") as tmp:
+              state = Path(tmp) / "store"
+              with closing(UrtLogStore(state)) as store, closing(UriBus(store)) as bus:
+                  store.append(
+                      UrtEventRecord(
+                          event_id="ev-e2e-direct",
+                          kind="log",
+                          source="cross-repo-e2e",
+                          urt=UrtTime(at_us=int(start.timestamp() * 1_000_000)),
+                          uri=OperationUri.parse(uri),
+                          status="succeeded",
+                          summary="urt-urtlog check",
+                      )
+                  )
+                  bus.register_handler(uri, lambda args, _env: {"pong": args["n"]})
+                  receipt = bus.call(uri, {"n": 42}, actor="user:e2e", idempotency_key="e2e-1")
+                  assert receipt["schema"] == URIBUS_SCHEMA
+                  assert receipt["result"] == {"pong": 42}
+                  replay = bus.call(uri, {"n": 42}, actor="user:e2e", idempotency_key="e2e-1")
+                  assert replay["replayed"] is True
+
+                  rows = store.query(
+                      AccessContext(principal="user:e2e", roles=frozenset({"admin"}), max_sensitivity="secret"),
+                      limit=20,
+                  )
+                  assert len(rows) >= 3
+                  chain_report = store.verify_chain()
+                  assert chain_report["ok"] is True
+
+              records_path = Path(tmp) / "bus.uribus.jsonl"
+              record = build_record(
+                  event_id="ev-e2e-bus",
+                  kind="log",
+                  source="cross-repo-e2e",
+                  status="succeeded",
+                  uri=uri,
+                  at_us=int(end.timestamp() * 1_000_000),
+              )
+              records_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+              q = query_paths([records_path], "select event_id, status from records")
+              assert q.rows == [{"event_id": "ev-e2e-bus", "status": "succeeded"}]
+          print("URITIME_CROSS_REPO_E2E_OK")
+          PY
+
+  postgres-live-sink:
+    name: Live PostgreSQL 16 CQRS sink tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: urtlog
+          POSTGRES_DB: urtlog_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U urtlog -d urtlog_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Check out URTLog exact revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.12"
+      - name: Install URTLog, psycopg, and pytest
+        run: python -m pip install . pytest "psycopg[binary]"
+      - name: Run live PostgreSQL sink tests
+        env:
+          URTLOG_TEST_POSTGRES_DSN: postgresql://urtlog@127.0.0.1:5432/urtlog_test
+          PYTHONPATH: src
+        run: |
+          python -m pytest -v -p no:cacheprovider -p no:wellmanifest_governance tests/test_postgres_live_sink.py

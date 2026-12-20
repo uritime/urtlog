@@ -752,27 +752,42 @@ def _convert_evops_refs(
     return tuple(refs)
 
 
-def _adapt_single_evops_entry(
+def _unwrap_evops_entry(
     entry: dict[str, Any],
-    *,
-    principal: str,
-    default_sensitivity: str,
-    fallback_hash: str | None = None,
-) -> UrtEventRecord:
-    env = entry.get("envelope") if isinstance(entry.get("envelope"), dict) else {}
-    nested_rec = env.get("record") if isinstance(env.get("record"), dict) else None
+) -> tuple[dict[str, Any], dict[str, Any], bool, dict[str, Any]]:
+    """Extract (envelope, record, has_live_record, meta) from a raw EventOps entry."""
+    env = entry.get("envelope")
+    env_dict = env if isinstance(env, dict) else {}
+    nested_rec = env_dict.get("record") if isinstance(env_dict.get("record"), dict) else None
     has_live_record = isinstance(entry.get("record"), dict) or nested_rec is not None or "envelope" not in entry
-    rec = entry["record"] if isinstance(entry.get("record"), dict) else (nested_rec if nested_rec is not None else (entry if "envelope" not in entry else {}))
-    subject = str(entry.get("subjectUri") or rec.get("subject") or env.get("subjectUri") or "")
-    meta = dict(env.get("meta") or {})
-    event_type = str(rec.get("eventType") or env.get("eventType") or "").strip()
+    if isinstance(entry.get("record"), dict):
+        rec = entry["record"]
+    elif nested_rec is not None:
+        rec = nested_rec
+    else:
+        rec = entry if "envelope" not in entry else {}
+    meta = dict(env_dict.get("meta") or {})
+    return env_dict, rec, has_live_record, meta
 
-    explicit_kind = rec.get("kind") or (env.get("kind") if not has_live_record else None)
-    is_scheduled = event_type == "plan.plan.scheduled" or (event_type.startswith("plan.") and event_type.endswith(".scheduled"))
-    raw_kind = str(explicit_kind or ("PLAN" if is_scheduled else "LOG")).strip()
+
+def _resolve_evops_kind(
+    rec: dict[str, Any], env: dict[str, Any], event_type: str, has_live_record: bool
+) -> tuple[str, bool]:
+    """Resolve canonical URT kind (`log`/`intent`/...) and `planned` flag."""
+    explicit_kind = rec.get("kind")
+    if explicit_kind is None and not has_live_record:
+        explicit_kind = env.get("kind")
+    is_scheduled = event_type == "plan.plan.scheduled" or (
+        event_type.startswith("plan.") and event_type.endswith(".scheduled")
+    )
+    default_kind = "PLAN" if is_scheduled else "LOG"
+    raw_kind = str(explicit_kind or default_kind).strip()
     kind = {"LOG": "log", "PLAN": "intent"}.get(raw_kind.upper(), raw_kind.lower())
-    planned = kind == "intent"
+    return kind, kind == "intent"
 
+
+def _parse_evops_uri_and_time(rec: dict[str, Any], env: dict[str, Any]) -> tuple[OperationUri, int]:
+    """Validate and parse required EventOps URI and microsecond timestamp."""
     uri_str = rec.get("uri") or env.get("processUri")
     if isinstance(uri_str, dict):
         uri_str = uri_str.get("raw")
@@ -780,108 +795,241 @@ def _adapt_single_evops_entry(
         raise ValueError("EventOps record requires URI")
     op_uri = OperationUri.parse(uri_str)
 
-    occurred = rec.get("occurredAt") or env.get("occurredAt")
+    occurred = rec.get("occurredAt") if rec.get("occurredAt") is not None else env.get("occurredAt")
     at_us = parse_utc_us(str(occurred)) if occurred is not None else rec.get("urt", {}).get("at_us")
     if isinstance(at_us, bool) or not isinstance(at_us, int) or at_us <= 0:
         raise ValueError("EventOps record requires occurredAt timestamp")
+    return op_uri, at_us
 
-    explicit_sens = rec.get("sensitivity") or env.get("sensitivity") or meta.get("sensitivity") or meta.get("classification")
-    sensitivity = str(explicit_sens) if explicit_sens else (default_sensitivity if has_live_record else "restricted")
-    placement_mode = meta["placement"].get("mode") if isinstance(meta.get("placement"), dict) else None
+
+def _resolve_evops_sensitivity(
+    rec: dict[str, Any],
+    env: dict[str, Any],
+    meta: dict[str, Any],
+    *,
+    subject: str,
+    default_sensitivity: str,
+    has_live_record: bool,
+) -> str:
+    """Resolve EventOps sensitivity with automatic local-only escalation."""
+    candidates = (
+        rec.get("sensitivity"),
+        env.get("sensitivity"),
+        meta.get("sensitivity"),
+        meta.get("classification"),
+    )
+    explicit_sens = next((c for c in candidates if c), None)
+    fallback = default_sensitivity if has_live_record else "restricted"
+    sensitivity = str(explicit_sens) if explicit_sens else fallback
+    placement = meta.get("placement")
+    placement_mode = placement.get("mode") if isinstance(placement, dict) else None
     if (subject.startswith("urtl.") or placement_mode == "local-only") and sensitivity not in {"restricted", "secret"}:
-        sensitivity = "restricted"
+        return "restricted"
+    return sensitivity
 
-    tenant = str(rec.get("tenant") or env.get("tenant") or meta.get("tenant") or "demo")
-    inputs = _convert_evops_refs(
-        rec.get("inputs") if "inputs" in rec else env.get("inputs"),
-        tenant=tenant,
-        sensitivity=sensitivity,
-        planned=planned,
+
+def _resolve_evops_inputs(
+    rec: dict[str, Any],
+    env: dict[str, Any],
+    *,
+    tenant: str,
+    sensitivity: str,
+    planned: bool,
+) -> tuple[DataRef, ...]:
+    """Convert declared inputs or synthesize stream DataRef when absent."""
+    raw_inputs = rec.get("inputs") if "inputs" in rec else env.get("inputs")
+    inputs = _convert_evops_refs(raw_inputs, tenant=tenant, sensitivity=sensitivity, planned=planned)
+    if inputs:
+        return inputs
+    stream_val = rec.get("stream") or env.get("stream")
+    if isinstance(stream_val, str) and stream_val.strip():
+        s_clean = stream_val.strip()
+        s_tok = _SAFE_TOK_RE.sub("-", s_clean).strip("-").lower() or "stream"
+        s_urn = _normalize_evops_urn(s_clean, tenant=tenant) or f"urn:evops:{_tok(tenant)}:stream:{s_tok}"
+        return (DataRef(urn=s_urn, role="stream", sensitivity=sensitivity, planned=planned),)
+    return inputs
+
+
+def _non_empty_str(value: Any) -> str | None:
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped or None
+    return None
+
+
+def _resolve_evops_outputs(
+    rec: dict[str, Any],
+    env: dict[str, Any],
+    *,
+    tenant: str,
+    sensitivity: str,
+    planned: bool,
+    fallback_hash: str | None,
+) -> tuple[DataRef, ...]:
+    """Convert declared outputs or synthesize event digest DataRef when available."""
+    raw_outputs = rec.get("outputs") if "outputs" in rec else env.get("outputs")
+    outputs = _convert_evops_refs(raw_outputs, tenant=tenant, sensitivity=sensitivity, planned=planned)
+    if outputs:
+        return outputs
+    ev_urn = _non_empty_str(rec.get("eventUrn") or env.get("eventUrn"))
+    hash_val = _non_empty_str(fallback_hash or env.get("eventHash") or rec.get("eventHash"))
+    if not (hash_val and ev_urn):
+        return outputs
+    norm_ev_urn = _normalize_evops_urn(ev_urn, tenant=tenant) or ev_urn
+    return (
+        DataRef(
+            urn=norm_ev_urn,
+            role="event",
+            digest=normalize_ni_sha256(hash_val),
+            sensitivity=sensitivity,
+            planned=planned,
+        ),
     )
-    if not inputs:
-        stream_val = rec.get("stream") or env.get("stream")
-        if isinstance(stream_val, str) and stream_val.strip():
-            s_clean = stream_val.strip()
-            s_urn = _normalize_evops_urn(s_clean, tenant=tenant) or (
-                f"urn:evops:{_tok(tenant)}:stream:{_SAFE_TOK_RE.sub('-', s_clean).strip('-').lower() or 'stream'}"
-            )
-            inputs = (DataRef(urn=s_urn, role="stream", sensitivity=sensitivity, planned=planned),)
 
-    outputs = _convert_evops_refs(
-        rec.get("outputs") if "outputs" in rec else env.get("outputs"),
-        tenant=tenant,
-        sensitivity=sensitivity,
-        planned=planned,
-    )
-    ev_urn_raw = rec.get("eventUrn") or env.get("eventUrn")
-    hash_raw = fallback_hash or env.get("eventHash") or rec.get("eventHash")
-    if not outputs and isinstance(hash_raw, str) and hash_raw.strip() and isinstance(ev_urn_raw, str) and ev_urn_raw.strip():
-        norm_ev_urn = _normalize_evops_urn(ev_urn_raw, tenant=tenant) or ev_urn_raw.strip()
-        outputs = (
-            DataRef(
-                urn=norm_ev_urn,
-                role="event",
-                digest=normalize_ni_sha256(hash_raw),
-                sensitivity=sensitivity,
-                planned=planned,
-            ),
-        )
 
-    status = str(rec.get("status") or env.get("status") or ("planned" if planned else "succeeded")).strip().lower()
-    log_type = str(rec.get("log_type") or rec.get("logType") or env.get("logType") or "lifecycle")
-    node = rec.get("node") or meta.get("node")
-    cust_raw = rec.get("custody") if isinstance(rec.get("custody"), dict) else {}
+def _first_present(values: tuple[Any, ...], default: Any) -> Any:
+    for val in values:
+        if val not in (None, ""):
+            return val
+    return default
+
+
+def _resolve_evops_custody(
+    rec: dict[str, Any], env: dict[str, Any], *, node: Any, principal: str
+) -> tuple[str, str, tuple[str, ...]]:
+    """Extract (commissioned_by, executed_by, delegation_chain) custody fields."""
+    cust = rec.get("custody")
+    cust_raw = cust if isinstance(cust, dict) else {}
     actor_raw = rec.get("actor") or env.get("actor")
-    actor_id = actor_raw.get("id") if isinstance(actor_raw, dict) else (actor_raw or cust_raw.get("commissionedBy"))
-    commissioned = str(cust_raw.get("commissionedBy") or cust_raw.get("commissioned_by") or actor_id or principal)
-    executed = str(cust_raw.get("executedBy") or cust_raw.get("executed_by") or node or "evops")
-    delegation = tuple(str(x) for x in (cust_raw.get("delegationChain") or cust_raw.get("delegation_chain") or ()))
-
-    event_id = rec.get("eventUrn") or env.get("eventUrn") or rec.get("event_id")
-    if not isinstance(event_id, str) or not event_id.strip():
-        digest_in = json.dumps({"uri": op_uri.raw, "at": at_us, "data": rec.get("data"), "node": node}, sort_keys=True)
-        event_id = f"evops-{hashlib.sha256(digest_in.encode('utf-8')).hexdigest()[:20]}"
-
-    extra_meta = {
-        k: v
-        for k, v in (
-            ("stream", rec.get("stream") or env.get("stream")),
-            ("event_type", event_type or None),
-            ("rule", rec.get("rule") or meta.get("rule")),
-            ("tier", rec.get("tier") if rec.get("tier") is not None else meta.get("tier")),
-            ("node", node),
-            ("seq", rec.get("seq") if rec.get("seq") is not None else env.get("seq")),
-            ("placement", meta.get("placement")),
-            ("data", rec.get("data") if "data" in rec else env.get("data")),
+    actor_id = actor_raw.get("id") if isinstance(actor_raw, dict) else actor_raw
+    commissioned = str(
+        _first_present(
+            (
+                cust_raw.get("commissionedBy"),
+                cust_raw.get("commissioned_by"),
+                actor_id,
+            ),
+            principal,
         )
-        if v is not None
+    )
+    executed = str(_first_present((cust_raw.get("executedBy"), cust_raw.get("executed_by"), node), "evops"))
+    chain_raw = _first_present((cust_raw.get("delegationChain"), cust_raw.get("delegation_chain")), ())
+    return commissioned, executed, tuple(str(x) for x in chain_raw)
+
+
+def _resolve_evops_event_id(
+    rec: dict[str, Any], env: dict[str, Any], *, op_uri: OperationUri, at_us: int, node: Any
+) -> str:
+    """Resolve explicit EventOps URN/event_id or compute a deterministic hash ID."""
+    event_id = rec.get("eventUrn") or env.get("eventUrn") or rec.get("event_id")
+    if isinstance(event_id, str) and event_id.strip():
+        return event_id.strip()
+    digest_in = json.dumps({"uri": op_uri.raw, "at": at_us, "data": rec.get("data"), "node": node}, sort_keys=True)
+    return f"evops-{hashlib.sha256(digest_in.encode('utf-8')).hexdigest()[:20]}"
+
+
+def _extract_evops_reason_code(rec: dict[str, Any]) -> str | None:
+    rec_data = rec.get("data")
+    if not isinstance(rec_data, dict):
+        return None
+    err = rec_data.get("error")
+    code = err.get("code") if isinstance(err, dict) else rec_data.get("code")
+    return str(code).lower() if code else None
+
+
+def _build_evops_extra_meta(
+    rec: dict[str, Any], env: dict[str, Any], meta: dict[str, Any], *, event_type: str, node: Any
+) -> dict[str, Any]:
+    """Assemble auxiliary metadata and optional reason_code from EventOps data payload."""
+    tier_val = rec["tier"] if rec.get("tier") is not None else meta.get("tier")
+    seq_val = rec["seq"] if rec.get("seq") is not None else env.get("seq")
+    data_val = rec.get("data") if "data" in rec else env.get("data")
+    pairs = (
+        ("stream", rec.get("stream") or env.get("stream")),
+        ("event_type", event_type or None),
+        ("rule", rec.get("rule") or meta.get("rule")),
+        ("tier", tier_val),
+        ("node", node),
+        ("seq", seq_val),
+        ("placement", meta.get("placement")),
+        ("data", data_val),
+    )
+    extra_meta = {k: v for k, v in pairs if v is not None}
+    reason_code = _extract_evops_reason_code(rec)
+    if reason_code is not None:
+        extra_meta["reason_code"] = reason_code
+    return extra_meta
+
+
+def _extract_evops_trace_fields(
+    rec: dict[str, Any], env: dict[str, Any], meta: dict[str, Any], *, op_uri: OperationUri, planned: bool, event_type: str
+) -> dict[str, Any]:
+    """Extract normalized tenant, status, log_type, node, run IDs, causation, and summary."""
+    status = str(
+        _first_present((rec.get("status"), env.get("status")), "planned" if planned else "succeeded")
+    ).strip().lower()
+    return {
+        "tenant": str(_first_present((rec.get("tenant"), env.get("tenant"), meta.get("tenant")), "demo")),
+        "status": status,
+        "log_type": str(_first_present((rec.get("log_type"), rec.get("logType"), env.get("logType")), "lifecycle")),
+        "node": _first_present((rec.get("node"), meta.get("node")), None),
+        "causation": _first_present((rec.get("causationUrn"), env.get("causationUrn"), rec.get("causation_id")), None),
+        "run_id": _first_present((rec.get("runId"), env.get("commandId"), rec.get("run_id")), None),
+        "parent_run_id": _first_present((rec.get("parentRunId"), rec.get("parent_run_id")), None),
+        "summary": event_type or f"evops {op_uri.op_path} ({status})",
     }
-    if isinstance(rec.get("data"), dict) and isinstance(rec["data"].get("error"), dict):
-        code = rec["data"]["error"].get("code")
-        if code:
-            extra_meta["reason_code"] = str(code).lower()
-    elif isinstance(rec.get("data"), dict) and rec["data"].get("code"):
-        extra_meta["reason_code"] = str(rec["data"]["code"]).lower()
+
+
+def _adapt_single_evops_entry(
+    entry: dict[str, Any],
+    *,
+    principal: str,
+    default_sensitivity: str,
+    fallback_hash: str | None = None,
+) -> UrtEventRecord:
+    env, rec, has_live_record, meta = _unwrap_evops_entry(entry)
+    subject = str(_first_present((entry.get("subjectUri"), rec.get("subject"), env.get("subjectUri")), ""))
+    event_type = str(_first_present((rec.get("eventType"), env.get("eventType")), "")).strip()
+    kind, planned = _resolve_evops_kind(rec, env, event_type, has_live_record)
+    op_uri, at_us = _parse_evops_uri_and_time(rec, env)
+    sensitivity = _resolve_evops_sensitivity(
+        rec,
+        env,
+        meta,
+        subject=subject,
+        default_sensitivity=default_sensitivity,
+        has_live_record=has_live_record,
+    )
+    fields = _extract_evops_trace_fields(rec, env, meta, op_uri=op_uri, planned=planned, event_type=event_type)
+    inputs = _resolve_evops_inputs(rec, env, tenant=fields["tenant"], sensitivity=sensitivity, planned=planned)
+    outputs = _resolve_evops_outputs(
+        rec, env, tenant=fields["tenant"], sensitivity=sensitivity, planned=planned, fallback_hash=fallback_hash
+    )
+    commissioned, executed, delegation = _resolve_evops_custody(
+        rec, env, node=fields["node"], principal=principal
+    )
+    event_id = _resolve_evops_event_id(rec, env, op_uri=op_uri, at_us=at_us, node=fields["node"])
+    extra_meta = _build_evops_extra_meta(rec, env, meta, event_type=event_type, node=fields["node"])
 
     return UrtEventRecord(
-        event_id=event_id.strip(),
+        event_id=event_id,
         kind=kind,
         source="evops",
         urt=UrtTime(at_us=at_us),
         uri=op_uri,
         inputs=inputs,
         outputs=outputs,
-        status=status,
+        status=fields["status"],
         actor=executed,
         sensitivity=sensitivity,
         owner_principal=principal,
-        causation_id=rec.get("causationUrn") or env.get("causationUrn") or rec.get("causation_id"),
-        summary=event_type or f"evops {op_uri.op_path} ({status})",
+        causation_id=fields["causation"],
+        summary=fields["summary"],
         metadata=extra_meta,
-        run_id=rec.get("runId") or env.get("commandId") or rec.get("run_id"),
-        parent_run_id=rec.get("parentRunId") or rec.get("parent_run_id"),
+        run_id=fields["run_id"],
+        parent_run_id=fields["parent_run_id"],
         stage=rec.get("stage"),
-        log_type=log_type,
+        log_type=fields["log_type"],
         custody=Custody(commissioned_by=commissioned, delegation_chain=delegation, executed_by=executed),
     )
 

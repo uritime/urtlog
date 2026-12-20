@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-286",
+  "summary": "Decompose _adapt_single_evops_entry helpers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-286/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/mesh_comm.py",
+    "tests/test_mesh_comm_evops_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "12f67ff8026308302500ddc6ec9755631b6780e7",
+    "outcome": "Decompose _adapt_single_evops_entry in src/urtlog/mesh_comm.py into cohesive module-level helpers (AST CC <= 10) with unit tests in tests/test_mesh_comm_evops_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to EventOps record adaptation or validation errors.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 25,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract unwrap, kind, URI/time, sensitivity, inputs/outputs, custody, event_id, and metadata helpers from _adapt_single_evops_entry at module scope.",
+      "components": [
+        {
+          "name": "urtlog-mesh-comm-evops",
+          "paths": [
+            "src/urtlog/mesh_comm.py",
+            "tests/test_mesh_comm_evops_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-286 commit; change is isolated to EventOps helper extraction."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src python3 -m pytest -q -p no:cacheprovider tests/test_mesh_comm_evops_helpers.py tests/test_mesh_comm.py",
+          "PYTHONPATH=src python3 -m pytest -q -p no:cacheprovider tests"
+        ],
+        "evidence": "AST CC of _adapt_single_evops_entry and every extracted helper is <= 10 and full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --actor ci --base 12f67ff8026308302500ddc6ec9755631b6780e7",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

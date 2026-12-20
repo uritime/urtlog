@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-275",
+  "summary": "URTLog verified store backup and restore",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-275/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/backup.py",
+    "tests/test_backup.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "78cdc0f539247518099b378fa3b28cf1fc11c328",
+    "outcome": "URTLog gains checksum-verified store backup and restore with a manifest, dry-run planning, symlink/tamper rejection and post-restore chain verification.",
+    "nonGoals": [
+      "No change to store write semantics or schema.",
+      "No external backup service dependency.",
+      "No package publication or push."
+    ],
+    "complexity": "M",
+    "estimatedMinutes": 50,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 1,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Add urtlog.backup with create_store_backup, verify_store_backup and restore_store_backup using manifest SHA-256 digests and atomic staging.",
+      "components": [
+        {
+          "name": "urtlog-backup",
+          "paths": [
+            "src/urtlog/backup.py",
+            "tests/test_backup.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "Additive urtlog.backup API: create_store_backup, verify_store_backup, restore_store_backup."
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-275 commit; no existing module behavior changes."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_backup.py"
+        ],
+        "evidence": "Backup manifest verifies digests, tamper fails closed, dry-run writes nothing, restore reproduces queryable chain-verified store."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "Full URTLog suite passes with no regression of existing public interfaces."
+      }
+    ]
+  }
+}

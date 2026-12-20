@@ -1,0 +1,74 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-278",
+  "summary": "URTLog verification and benchmark evidence summary",
+  "workstream": "integration",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-278/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "docs/VERIFICATION.md"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "78cdc0f539247518099b378fa3b28cf1fc11c328",
+    "outcome": "Record URTLog baseline/test/benchmark/verification evidence summary in docs/VERIFICATION.md for LOG-016/INT-010.",
+    "nonGoals": [
+      "No source or test changes.",
+      "No package publication or push.",
+      "No new standard."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 1,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Add docs/VERIFICATION.md summarizing measured URTLog test and benchmark evidence from ticket worktrees.",
+      "components": [
+        {
+          "name": "urtlog-verification-summary",
+          "paths": [
+            "docs/VERIFICATION.md"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-278 commit; documentation is additive."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "./project/governance-check.sh --base main",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "Governance gate and full URTLog suite pass; verification summary is present."
+      }
+    ]
+  }
+}

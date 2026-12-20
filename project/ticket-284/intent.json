@@ -1,0 +1,88 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-284",
+  "summary": "Add optional ApiFit read-only CLI preview profile and offline wheel contract",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-284/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/apifit_ask.py",
+    "tests/apifit/requirements.txt",
+    "tests/test_apifit_ask.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "d3576790bad027c5f6c4f00a10ee79f7d3e300ea",
+    "outcome": "Add optional read-only ApiFit CLI preview profile in src/urtlog/apifit_ask.py, offline wheel contract in tests/apifit/requirements.txt, and unit/round-trip tests in tests/test_apifit_ask.py.",
+    "nonGoals": [
+      "No mutating URTLog CLI operations exposed.",
+      "No mandatory runtime dependency added to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 3,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 1,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Expose pure stdlib read-only CLI preview registry and strict argv validator importing apifit.ask dynamically on demand.",
+      "components": [
+        {
+          "name": "urtlog-apifit-ask",
+          "paths": [
+            "src/urtlog/apifit_ask.py",
+            "tests/apifit/requirements.txt",
+            "tests/test_apifit_ask.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "src/urtlog/apifit_ask.py (optional standalone preview module)"
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-284 commit; change is additive and self-contained."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src python3 -m pytest -q -p no:cacheprovider -p no:wellmanifest_governance tests/test_apifit_ask.py tests/test_storage_benchmark.py",
+          "PYTHONPATH=src:<apifit-proto> python3 -m pytest -q -p no:cacheprovider -p no:wellmanifest_governance tests/test_apifit_ask.py"
+        ],
+        "evidence": "Registry read-only invariants, fail-closed checks, tampered preview rejection, and live ApiFit round-trip pass."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --actor ci --base d3576790bad027c5f6c4f00a10ee79f7d3e300ea",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

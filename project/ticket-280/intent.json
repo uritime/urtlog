@@ -1,0 +1,73 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-280",
+  "summary": "URTLog compatibility CI exact-head and base fix",
+  "workstream": "infrastructure",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-280/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    ".github/workflows/urtlog-compatibility.yml"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "30b2be2e6e25fa79074502db76a2cc9541f25463",
+    "outcome": "Harden URTLog compatibility workflow to check out exact PR head, fetch base history, provide governance base SHA and source-tree PYTHONPATH.",
+    "nonGoals": [
+      "No production source changes.",
+      "No new runtime dependency.",
+      "No package publication or push."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 15,
+    "budgets": {
+      "maxImplementationFiles": 1,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Mirror the proven URT ticket-035 workflow fix in urtlog-compatibility.yml.",
+      "components": [
+        {
+          "name": "urtlog-compatibility-ci",
+          "paths": [
+            ".github/workflows/urtlog-compatibility.yml"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-280 commit (workflow only)."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "Full URTLog suite passes and governance gate passes."
+      }
+    ]
+  }
+}

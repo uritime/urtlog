@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-307",
+  "summary": "Decompose UrtEventRecord.__post_init__ into validation and default helpers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-307/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/dsl.py",
+    "tests/test_dsl_post_init_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "f661c007722e524a272251d70217ab518ec098e0",
+    "outcome": "Decompose UrtEventRecord.__post_init__ in src/urtlog/dsl.py into kind/status validation, contract metadata normalization, stage resolution, custody defaulting, and call-path helpers (UrtEventRecord.__post_init__ AST CC <= 6, every new helper AST CC <= 10) with helper unit tests in tests/test_dsl_post_init_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to UrtEventRecord validation errors, inferred stages, custody defaults, or call_path derivation.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _INTENT_STATUSES, _KIND_STATUS_SETS, _LOG_STATUS_TO_STAGE, _validate_record_kind_status, _normalize_record_contract_metadata, _infer_record_stage, _resolve_record_stage_and_log_type, _default_record_custody, and _derive_record_call_path above UrtEventRecord.",
+      "components": [
+        {
+          "name": "urtlog-dsl-record-post-init",
+          "paths": [
+            "src/urtlog/dsl.py",
+            "tests/test_dsl_post_init_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-307 commit; changes are confined to src/urtlog/dsl.py and tests/test_dsl_post_init_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_dsl_post_init_helpers.py tests/test_dsl_from_dict_helpers.py tests/test_dsl_registry.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of UrtEventRecord.__post_init__ <= 6 and all helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base f661c007722e524a272251d70217ab518ec098e0",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

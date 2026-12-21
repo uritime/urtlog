@@ -113,8 +113,7 @@ def _validate_probabilities(dist: Any, expected_options: set[str]) -> dict[str, 
     return out
 
 
-def _normalize_decision_question(item: Any, seen_ids: set[str]) -> tuple[dict[str, Any], set[str]]:
-    """Validate and normalize a bounded D1 decision question (`choice`, `score`, or `noul`)."""
+def _parse_decision_question_header(item: Any, seen_ids: set[str]) -> tuple[str, str, str]:
     if not isinstance(item, Mapping):
         raise ValueError("each question must be an object mapping")
     qid = str(item.get("id") or "").strip()
@@ -124,67 +123,108 @@ def _normalize_decision_question(item: Any, seen_ids: set[str]) -> tuple[dict[st
         raise ValueError(
             "each question requires a unique id, supported type ('choice', 'score', 'noul'), and non-empty question"
         )
-    raw_opts = item.get("options")
-    normalized_opts: dict[str, str] | list[str]
-    expected: set[str]
-    if qtype == "noul":
-        if raw_opts is None:
-            normalized_opts = ["true", "false"]
-        elif isinstance(raw_opts, Mapping):
-            cleaned_noul: dict[str, str] = {}
-            for raw_key, raw_desc in raw_opts.items():
-                key = ("true" if raw_key else "false") if isinstance(raw_key, bool) else str(raw_key or "").strip()
-                if not key or key in cleaned_noul:
-                    raise ValueError(f"question {qid!r} contains an empty or duplicate option key")
-                cleaned_noul[key] = str(raw_desc or key)[:240]
-            if len(cleaned_noul) != 2 or set(cleaned_noul) != {"true", "false"}:
-                raise ValueError(f"question {qid!r} must supply options ['true', 'false']")
-            normalized_opts = cleaned_noul
-        elif isinstance(raw_opts, (list, tuple)):
-            noul_list: list[str] = []
-            for raw_opt in raw_opts:
-                if not isinstance(raw_opt, (str, bool)):
-                    raise ValueError(f"question {qid!r} must supply options ['true', 'false']")
-                key = ("true" if raw_opt else "false") if isinstance(raw_opt, bool) else raw_opt.strip()
-                if not key or key in noul_list:
-                    raise ValueError(f"question {qid!r} must supply options ['true', 'false']")
-                noul_list.append(key)
-            if len(noul_list) != 2 or set(noul_list) != {"true", "false"}:
-                raise ValueError(f"question {qid!r} must supply options ['true', 'false']")
-            normalized_opts = noul_list
-        else:
+    return qid, qtype, prompt
+
+
+def _noul_key(raw_value: Any) -> str:
+    if isinstance(raw_value, bool):
+        return "true" if raw_value else "false"
+    return str(raw_value or "").strip()
+
+
+def _normalize_noul_mapping(qid: str, raw_opts: Mapping[Any, Any]) -> dict[str, str]:
+    cleaned_noul: dict[str, str] = {}
+    for raw_key, raw_desc in raw_opts.items():
+        key = _noul_key(raw_key)
+        if not key or key in cleaned_noul:
+            raise ValueError(f"question {qid!r} contains an empty or duplicate option key")
+        cleaned_noul[key] = str(raw_desc or key)[:240]
+    if len(cleaned_noul) != 2 or set(cleaned_noul) != {"true", "false"}:
+        raise ValueError(f"question {qid!r} must supply options ['true', 'false']")
+    return cleaned_noul
+
+
+def _normalize_noul_sequence(qid: str, raw_opts: list[Any] | tuple[Any, ...]) -> list[str]:
+    noul_list: list[str] = []
+    for raw_opt in raw_opts:
+        if not isinstance(raw_opt, (str, bool)):
             raise ValueError(f"question {qid!r} must supply options ['true', 'false']")
-        expected = {"true", "false"}
+        key = _noul_key(raw_opt)
+        if not key or key in noul_list:
+            raise ValueError(f"question {qid!r} must supply options ['true', 'false']")
+        noul_list.append(key)
+    if len(noul_list) != 2 or set(noul_list) != {"true", "false"}:
+        raise ValueError(f"question {qid!r} must supply options ['true', 'false']")
+    return noul_list
+
+
+def _normalize_noul_options(qid: str, raw_opts: Any) -> tuple[dict[str, str] | list[str], set[str]]:
+    if raw_opts is None:
+        return ["true", "false"], {"true", "false"}
+    if isinstance(raw_opts, Mapping):
+        return _normalize_noul_mapping(qid, raw_opts), {"true", "false"}
+    if isinstance(raw_opts, (list, tuple)):
+        return _normalize_noul_sequence(qid, raw_opts), {"true", "false"}
+    raise ValueError(f"question {qid!r} must supply options ['true', 'false']")
+
+
+def _normalize_choice_mapping(
+    qid: str,
+    raw_opts: Mapping[Any, Any],
+    max_opts: int,
+) -> tuple[dict[str, str], set[str]]:
+    if not 2 <= len(raw_opts) <= max_opts:
+        raise ValueError(f"question {qid!r} must supply 2..{max_opts} options")
+    cleaned_map: dict[str, str] = {}
+    for raw_key, raw_desc in raw_opts.items():
+        key = str(raw_key or "").strip()
+        if not key or key in cleaned_map:
+            raise ValueError(f"question {qid!r} contains an empty or duplicate option key")
+        cleaned_map[key] = str(raw_desc or key)[:240]
+    return cleaned_map, set(cleaned_map)
+
+
+def _normalize_choice_sequence(
+    qid: str,
+    raw_opts: list[Any] | tuple[Any, ...],
+    max_opts: int,
+) -> tuple[list[str], set[str]]:
+    if not 2 <= len(raw_opts) <= max_opts:
+        raise ValueError(f"question {qid!r} must supply 2..{max_opts} options")
+    cleaned_list: list[str] = []
+    seen_opts: set[str] = set()
+    for raw_opt in raw_opts:
+        if isinstance(raw_opt, bool) or not isinstance(raw_opt, (str, int, float)):
+            raise ValueError(f"question {qid!r} contains an invalid option value")
+        key = str(raw_opt).strip()
+        if not key or key in seen_opts:
+            raise ValueError(f"question {qid!r} contains an empty or duplicate option key")
+        seen_opts.add(key)
+        cleaned_list.append(key[:240])
+    return cleaned_list, seen_opts
+
+
+def _normalize_choice_options(
+    qid: str,
+    qtype: str,
+    raw_opts: Any,
+) -> tuple[dict[str, str] | list[str], set[str]]:
+    max_opts = 10 if qtype == "score" else 64
+    if isinstance(raw_opts, Mapping):
+        return _normalize_choice_mapping(qid, raw_opts, max_opts)
+    if isinstance(raw_opts, (list, tuple)):
+        return _normalize_choice_sequence(qid, raw_opts, max_opts)
+    raise ValueError(f"question {qid!r} must supply 2..{max_opts} options")
+
+
+def _normalize_decision_question(item: Any, seen_ids: set[str]) -> tuple[dict[str, Any], set[str]]:
+    """Validate and normalize a bounded D1 decision question (`choice`, `score`, or `noul`)."""
+    qid, qtype, prompt = _parse_decision_question_header(item, seen_ids)
+    raw_opts = item.get("options")
+    if qtype == "noul":
+        normalized_opts, expected = _normalize_noul_options(qid, raw_opts)
     else:
-        max_opts = 10 if qtype == "score" else 64
-        if isinstance(raw_opts, Mapping):
-            if not 2 <= len(raw_opts) <= max_opts:
-                raise ValueError(f"question {qid!r} must supply 2..{max_opts} options")
-            cleaned_map: dict[str, str] = {}
-            for raw_key, raw_desc in raw_opts.items():
-                key = str(raw_key or "").strip()
-                if not key or key in cleaned_map:
-                    raise ValueError(f"question {qid!r} contains an empty or duplicate option key")
-                cleaned_map[key] = str(raw_desc or key)[:240]
-            normalized_opts = cleaned_map
-            expected = set(cleaned_map)
-        elif isinstance(raw_opts, (list, tuple)):
-            if not 2 <= len(raw_opts) <= max_opts:
-                raise ValueError(f"question {qid!r} must supply 2..{max_opts} options")
-            cleaned_list: list[str] = []
-            seen_opts: set[str] = set()
-            for raw_opt in raw_opts:
-                if isinstance(raw_opt, bool) or not isinstance(raw_opt, (str, int, float)):
-                    raise ValueError(f"question {qid!r} contains an invalid option value")
-                key = str(raw_opt).strip()
-                if not key or key in seen_opts:
-                    raise ValueError(f"question {qid!r} contains an empty or duplicate option key")
-                seen_opts.add(key)
-                cleaned_list.append(key[:240])
-            normalized_opts = cleaned_list
-            expected = seen_opts
-        else:
-            raise ValueError(f"question {qid!r} must supply 2..{max_opts} options")
+        normalized_opts, expected = _normalize_choice_options(qid, qtype, raw_opts)
     return {"id": qid, "type": qtype, "question": prompt[:600], "options": normalized_opts}, expected
 
 

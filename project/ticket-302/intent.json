@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-302",
+  "summary": "Decompose verify_for_request into time, binding, payload, and replay helpers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-302/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/approval_receipts.py",
+    "tests/test_approval_receipts_verify_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "5bef7822e677e4c92cecd5d9eca6b2c480966d7d",
+    "outcome": "Decompose ApprovalReceiptRegistry.verify_for_request in src/urtlog/approval_receipts.py into time-window, self-approval, core/contract binding, payload hash, and single-use replay helpers (verify_for_request AST CC <= 6, every new helper/method AST CC <= 10) with helper unit coverage in tests/test_approval_receipts_verify_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to approval receipt verification codes, short-circuit ordering, or replay store mutation timing.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _is_missing_raw_receipt, _normalize_contract_digest, _optional_field_mismatch, _verify_receipt_time_window, _verify_receipt_not_self_approved, _verify_receipt_core_bindings, _verify_receipt_contract_bindings, _verify_receipt_payload_hash, ApprovalReceiptRegistry._verify_or_consume_single_use, and ApprovalReceiptRegistry._verify_decoded_receipt.",
+      "components": [
+        {
+          "name": "urtlog-approval-receipt-verify",
+          "paths": [
+            "src/urtlog/approval_receipts.py",
+            "tests/test_approval_receipts_verify_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-302 commit; changes are confined to src/urtlog/approval_receipts.py and tests/test_approval_receipts_verify_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_approval_receipts_verify_helpers.py tests/test_approval_receipts.py tests/test_receipt_backed_permissions.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of verify_for_request <= 6 and all helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 5bef7822e677e4c92cecd5d9eca6b2c480966d7d",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

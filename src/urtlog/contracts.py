@@ -102,6 +102,130 @@ def _clean_nonempty_list(raw: Any, label: str, *, allow_empty: bool = False, for
     return out
 
 
+def _require_int_floor(label: str, val: Any, floor: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < floor:
+        raise ValueError(f"{label} must be an integer >= {floor}")
+    return val
+
+
+def _require_int_range(label: str, val: Any, low: int, high: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or not (low <= val <= high):
+        raise ValueError(f"{label} must be between {low} and {high}")
+    return val
+
+
+def _validate_mandate_header(raw_dict: Mapping[str, Any]) -> tuple[str, str]:
+    if str(raw_dict.get("schema") or "").strip() != CONTRACT_MANDATE_SCHEMA:
+        raise ValueError(f"mandate schema must be {CONTRACT_MANDATE_SCHEMA!r}")
+    contract_id = str(raw_dict.get("contract_id") or "").strip()
+    if not _CONTRACT_ID_RE.fullmatch(contract_id):
+        raise ValueError("invalid mandate contract_id")
+    scope_uri = str(raw_dict.get("scope_uri") or "").strip()
+    if not _SCOPE_URI_RE.fullmatch(scope_uri):
+        raise ValueError("invalid mandate scope_uri")
+    return contract_id, scope_uri
+
+
+def _normalize_mandate_grantor(raw_dict: Mapping[str, Any]) -> dict[str, Any]:
+    grantor_raw = raw_dict.get("grantor")
+    if not isinstance(grantor_raw, Mapping):
+        raise ValueError("mandate grantor must be an object")
+    principal = str(grantor_raw.get("principal") or "").strip()
+    issuer = str(grantor_raw.get("issuer") or "").strip()
+    if not principal or not issuer or "*" in principal:
+        raise ValueError("mandate grantor requires non-empty principal and issuer")
+    auth_strength = _clean_nonempty_list(
+        grantor_raw.get("auth_strength") or ["personauth_oidc"],
+        "grantor.auth_strength",
+    )
+    return {"principal": principal, "issuer": issuer, "auth_strength": auth_strength}
+
+
+def _normalize_mandate_time_window(raw_dict: Mapping[str, Any]) -> dict[str, Any]:
+    tw = raw_dict.get("time_window")
+    if not isinstance(tw, Mapping):
+        raise ValueError("mandate time_window must be an object")
+    effective = str(tw.get("effective") or "").strip()
+    expires = str(tw.get("expires") or "").strip()
+    if not effective or not expires:
+        raise ValueError("mandate time_window requires effective and expires")
+    if parse_utc_us(expires) <= parse_utc_us(effective):
+        raise ValueError("mandate expires must follow effective")
+    max_step_ttl_s = _require_int_floor("time_window.max_step_ttl_s", tw.get("max_step_ttl_s", 300), 1)
+    return {"effective": effective, "expires": expires, "max_step_ttl_s": max_step_ttl_s}
+
+
+def _normalize_mandate_resources(raw_dict: Mapping[str, Any]) -> dict[str, Any]:
+    res = raw_dict.get("resources")
+    if not isinstance(res, Mapping):
+        raise ValueError("mandate resources must be an object")
+    allowed_uris = _clean_nonempty_list(
+        res.get("allowed_uri_patterns"), "resources.allowed_uri_patterns", forbid_star=True
+    )
+    forbidden_uris = _clean_nonempty_list(
+        res.get("forbidden_uri_patterns") or [], "resources.forbidden_uri_patterns", allow_empty=True, forbid_star=False
+    )
+    raw_effects = _clean_nonempty_list(res.get("allowed_effects"), "resources.allowed_effects", forbid_star=True)
+    allowed_effects = sorted(e.lower() for e in raw_effects)
+    if set(allowed_effects) - VALID_EFFECT_CLASSES:
+        raise ValueError(f"invalid resources.allowed_effects: {allowed_effects}")
+    raw_placements = _clean_nonempty_list(
+        res.get("allowed_placements") or ["local"], "resources.allowed_placements", forbid_star=True
+    )
+    allowed_placements = sorted(p.lower() for p in raw_placements)
+    if set(allowed_placements) - VALID_PLACEMENTS:
+        raise ValueError(f"invalid resources.allowed_placements: {allowed_placements}")
+    return {
+        "allowed_uri_patterns": allowed_uris,
+        "forbidden_uri_patterns": forbidden_uris,
+        "allowed_effects": allowed_effects,
+        "allowed_placements": allowed_placements,
+    }
+
+
+def _normalize_mandate_credentials(raw_dict: Mapping[str, Any]) -> dict[str, Any]:
+    creds = raw_dict.get("credentials") or {}
+    if not isinstance(creds, Mapping):
+        raise ValueError("mandate credentials must be an object")
+    raw_refs = _clean_nonempty_list(
+        creds.get("allowed_credential_refs") or [], "credentials.allowed_credential_refs", allow_empty=True, forbid_star=True
+    )
+    cred_refs: list[str] = []
+    for ref in raw_refs:
+        if "*" in ref:
+            raise ValueError(f"credential_ref must not contain wildcards: {ref!r}")
+        DataRef(urn=ref, sensitivity="secret")
+        cred_refs.append(ref)
+    lease_ttl_s = _require_int_range("credentials.lease_ttl_s", creds.get("lease_ttl_s", 120), 1, 3600)
+    return {
+        "allowed_credential_refs": cred_refs,
+        "require_operation_lease": bool(creds.get("require_operation_lease", False)),
+        "lease_ttl_s": lease_ttl_s,
+    }
+
+
+def _normalize_mandate_rules(raw_dict: Mapping[str, Any]) -> dict[str, Any]:
+    rules = raw_dict.get("rules") or {}
+    if not isinstance(rules, Mapping):
+        raise ValueError("mandate rules must be an object")
+    max_risk_class = str(rules.get("max_risk_class") or "reversible").strip().lower()
+    if max_risk_class not in RISK_RANK:
+        raise ValueError(f"invalid rules.max_risk_class: {max_risk_class!r}")
+    on_out_of_scope = str(rules.get("on_out_of_scope") or "awaiting_human").strip().lower()
+    if on_out_of_scope not in _OUT_OF_SCOPE_MODES:
+        raise ValueError(f"invalid rules.on_out_of_scope: {on_out_of_scope!r}")
+    return {
+        "max_risk_class": max_risk_class,
+        "max_calls": _require_int_floor("rules.max_calls", rules.get("max_calls", 1), 1),
+        "max_mutations": _require_int_floor("rules.max_mutations", rules.get("max_mutations", 0), 0),
+        "rate_limit_per_min": _require_int_floor("rules.rate_limit_per_min", rules.get("rate_limit_per_min", 60), 1),
+        "max_delegation_depth": _require_int_floor("rules.max_delegation_depth", rules.get("max_delegation_depth", 1), 1),
+        "allow_subdelegation": bool(rules.get("allow_subdelegation", False)),
+        "require_plan_log_pair": bool(rules.get("require_plan_log_pair", True)),
+        "on_out_of_scope": on_out_of_scope,
+    }
+
+
 def normalize_contract_mandate(raw: Mapping[str, Any]) -> dict[str, Any]:
     """Validate and canonicalize a `uritime.contract-mandate/v1` document (secret-free)."""
     from .approval_receipts import assert_secret_free
@@ -111,128 +235,17 @@ def normalize_contract_mandate(raw: Mapping[str, Any]) -> dict[str, Any]:
     raw_dict = dict(raw)
     assert_secret_free(raw_dict, "contract_mandate")
 
-    if str(raw_dict.get("schema") or "").strip() != CONTRACT_MANDATE_SCHEMA:
-        raise ValueError(f"mandate schema must be {CONTRACT_MANDATE_SCHEMA!r}")
-    contract_id = str(raw_dict.get("contract_id") or "").strip()
-    if not _CONTRACT_ID_RE.fullmatch(contract_id):
-        raise ValueError("invalid mandate contract_id")
-    scope_uri = str(raw_dict.get("scope_uri") or "").strip()
-    if not _SCOPE_URI_RE.fullmatch(scope_uri):
-        raise ValueError("invalid mandate scope_uri")
-
-    grantor_raw = raw_dict.get("grantor")
-    if not isinstance(grantor_raw, Mapping):
-        raise ValueError("mandate grantor must be an object")
-    grantor_principal = str(grantor_raw.get("principal") or "").strip()
-    grantor_issuer = str(grantor_raw.get("issuer") or "").strip()
-    if not grantor_principal or not grantor_issuer or "*" in grantor_principal:
-        raise ValueError("mandate grantor requires non-empty principal and issuer")
-    auth_strength = _clean_nonempty_list(grantor_raw.get("auth_strength") or ["personauth_oidc"], "grantor.auth_strength")
-
-    grantees = _clean_nonempty_list(raw_dict.get("grantees"), "grantees", forbid_star=True)
-
-    tw = raw_dict.get("time_window")
-    if not isinstance(tw, Mapping):
-        raise ValueError("mandate time_window must be an object")
-    effective = str(tw.get("effective") or "").strip()
-    expires = str(tw.get("expires") or "").strip()
-    if not effective or not expires:
-        raise ValueError("mandate time_window requires effective and expires")
-    eff_us = parse_utc_us(effective)
-    exp_us = parse_utc_us(expires)
-    if exp_us <= eff_us:
-        raise ValueError("mandate expires must follow effective")
-    max_step_ttl_s = tw.get("max_step_ttl_s", 300)
-    if isinstance(max_step_ttl_s, bool) or not isinstance(max_step_ttl_s, int) or max_step_ttl_s < 1:
-        raise ValueError("time_window.max_step_ttl_s must be an integer >= 1")
-
-    res = raw_dict.get("resources")
-    if not isinstance(res, Mapping):
-        raise ValueError("mandate resources must be an object")
-    allowed_uris = _clean_nonempty_list(res.get("allowed_uri_patterns"), "resources.allowed_uri_patterns", forbid_star=True)
-    forbidden_uris = _clean_nonempty_list(
-        res.get("forbidden_uri_patterns") or [], "resources.forbidden_uri_patterns", allow_empty=True, forbid_star=False
-    )
-    allowed_effects = sorted(
-        e.lower() for e in _clean_nonempty_list(res.get("allowed_effects"), "resources.allowed_effects", forbid_star=True)
-    )
-    if set(allowed_effects) - VALID_EFFECT_CLASSES:
-        raise ValueError(f"invalid resources.allowed_effects: {allowed_effects}")
-    allowed_placements = sorted(
-        p.lower() for p in _clean_nonempty_list(res.get("allowed_placements") or ["local"], "resources.allowed_placements", forbid_star=True)
-    )
-    if set(allowed_placements) - VALID_PLACEMENTS:
-        raise ValueError(f"invalid resources.allowed_placements: {allowed_placements}")
-
-    creds = raw_dict.get("credentials") or {}
-    if not isinstance(creds, Mapping):
-        raise ValueError("mandate credentials must be an object")
-    raw_cred_refs = _clean_nonempty_list(
-        creds.get("allowed_credential_refs") or [], "credentials.allowed_credential_refs", allow_empty=True, forbid_star=True
-    )
-    cred_refs: list[str] = []
-    for ref in raw_cred_refs:
-        if "*" in ref:
-            raise ValueError(f"credential_ref must not contain wildcards: {ref!r}")
-        DataRef(urn=ref, sensitivity="secret")
-        cred_refs.append(ref)
-    require_lease = bool(creds.get("require_operation_lease", False))
-    lease_ttl_s = creds.get("lease_ttl_s", 120)
-    if isinstance(lease_ttl_s, bool) or not isinstance(lease_ttl_s, int) or not (1 <= lease_ttl_s <= 3600):
-        raise ValueError("credentials.lease_ttl_s must be between 1 and 3600")
-
-    rules = raw_dict.get("rules") or {}
-    if not isinstance(rules, Mapping):
-        raise ValueError("mandate rules must be an object")
-    max_risk_class = str(rules.get("max_risk_class") or "reversible").strip().lower()
-    if max_risk_class not in RISK_RANK:
-        raise ValueError(f"invalid rules.max_risk_class: {max_risk_class!r}")
-    max_calls = rules.get("max_calls", 1)
-    max_mutations = rules.get("max_mutations", 0)
-    rate_limit = rules.get("rate_limit_per_min", 60)
-    max_depth = rules.get("max_delegation_depth", 1)
-    for label, val, floor in (
-        ("rules.max_calls", max_calls, 1),
-        ("rules.max_mutations", max_mutations, 0),
-        ("rules.rate_limit_per_min", rate_limit, 1),
-        ("rules.max_delegation_depth", max_depth, 1),
-    ):
-        if isinstance(val, bool) or not isinstance(val, int) or val < floor:
-            raise ValueError(f"{label} must be an integer >= {floor}")
-    allow_subdelegation = bool(rules.get("allow_subdelegation", False))
-    require_plan_log_pair = bool(rules.get("require_plan_log_pair", True))
-    on_out_of_scope = str(rules.get("on_out_of_scope") or "awaiting_human").strip().lower()
-    if on_out_of_scope not in _OUT_OF_SCOPE_MODES:
-        raise ValueError(f"invalid rules.on_out_of_scope: {on_out_of_scope!r}")
-
+    contract_id, scope_uri = _validate_mandate_header(raw_dict)
     return {
         "schema": CONTRACT_MANDATE_SCHEMA,
         "contract_id": contract_id,
         "scope_uri": scope_uri,
-        "grantor": {"principal": grantor_principal, "issuer": grantor_issuer, "auth_strength": auth_strength},
-        "grantees": grantees,
-        "time_window": {"effective": effective, "expires": expires, "max_step_ttl_s": max_step_ttl_s},
-        "resources": {
-            "allowed_uri_patterns": allowed_uris,
-            "forbidden_uri_patterns": forbidden_uris,
-            "allowed_effects": allowed_effects,
-            "allowed_placements": allowed_placements,
-        },
-        "credentials": {
-            "allowed_credential_refs": cred_refs,
-            "require_operation_lease": require_lease,
-            "lease_ttl_s": lease_ttl_s,
-        },
-        "rules": {
-            "max_risk_class": max_risk_class,
-            "max_calls": max_calls,
-            "max_mutations": max_mutations,
-            "rate_limit_per_min": rate_limit,
-            "max_delegation_depth": max_depth,
-            "allow_subdelegation": allow_subdelegation,
-            "require_plan_log_pair": require_plan_log_pair,
-            "on_out_of_scope": on_out_of_scope,
-        },
+        "grantor": _normalize_mandate_grantor(raw_dict),
+        "grantees": _clean_nonempty_list(raw_dict.get("grantees"), "grantees", forbid_star=True),
+        "time_window": _normalize_mandate_time_window(raw_dict),
+        "resources": _normalize_mandate_resources(raw_dict),
+        "credentials": _normalize_mandate_credentials(raw_dict),
+        "rules": _normalize_mandate_rules(raw_dict),
     }
 
 

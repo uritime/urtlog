@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-295",
+  "summary": "Decompose normalize_contract_mandate section validators in contracts.py",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-295/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/contracts.py",
+    "tests/test_contracts_mandate_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "777ab0e15b9c6e1e8a2688588300970e178cc6d9",
+    "outcome": "Decompose normalize_contract_mandate in src/urtlog/contracts.py into cohesive header, grantor, time_window, resources, credentials, and rules validators (normalize_contract_mandate AST CC <= 4, every new helper AST CC <= 10) with helper unit tests in tests/test_contracts_mandate_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to uritime.contract-mandate/v1 normalization or ValueError validation messages.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _require_int_floor, _require_int_range, _validate_mandate_header, _normalize_mandate_grantor, _normalize_mandate_time_window, _normalize_mandate_resources, _normalize_mandate_credentials, and _normalize_mandate_rules above normalize_contract_mandate.",
+      "components": [
+        {
+          "name": "urtlog-contract-mandate",
+          "paths": [
+            "src/urtlog/contracts.py",
+            "tests/test_contracts_mandate_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-295 commit; changes are confined to src/urtlog/contracts.py and tests/test_contracts_mandate_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_contracts_mandate_helpers.py tests/test_contracts.py tests/test_contract_handler_helpers.py tests/test_sink_contract.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of normalize_contract_mandate <= 4 and all new helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 777ab0e15b9c6e1e8a2688588300970e178cc6d9",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

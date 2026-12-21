@@ -371,32 +371,24 @@ def sync_tellmesh_services_and_devices(
     return {"services": svc_count, "devices": dev_count, "credentials": cred_count}
 
 
-def validate_mcp_registry_document(
+def _unwrap_mcp_registry_document(
     document: Mapping[str, Any],
-    *,
-    expected_digest: str | None = None,
-    expected_urn: str | None = None,
-) -> dict[str, Any]:
-    """Validate `wellmanifest.mcp/registry/v1` (or unwrap & verify `uritime.urtlog.delegation-surface/v1`)."""
+) -> tuple[dict[str, Any], str | None, str | None]:
     if not isinstance(document, Mapping):
         raise RegistryValidationError("registry document must be an object")
+    if document.get("schema") != DELEGATION_SURFACE_SCHEMA:
+        return deepcopy(dict(document)), None, None
+    inner = document.get("mcp_registry")
+    if not isinstance(inner, Mapping):
+        raise RegistryValidationError("delegation bundle missing 'mcp_registry' object")
+    raw_bd = document.get("registry_digest")
+    bundle_digest = raw_bd.strip().lower() if isinstance(raw_bd, str) and raw_bd.strip() else None
+    raw_bu = document.get("registry_urn")
+    bundle_urn = raw_bu.strip().lower() if isinstance(raw_bu, str) and raw_bu.strip() else None
+    return deepcopy(dict(inner)), bundle_digest, bundle_urn
 
-    bundle_digest: str | None = None
-    bundle_urn: str | None = None
-    if document.get("schema") == DELEGATION_SURFACE_SCHEMA:
-        inner = document.get("mcp_registry")
-        if not isinstance(inner, Mapping):
-            raise RegistryValidationError("delegation bundle missing 'mcp_registry' object")
-        raw_bd = document.get("registry_digest")
-        if isinstance(raw_bd, str) and raw_bd.strip():
-            bundle_digest = raw_bd.strip().lower()
-        raw_bu = document.get("registry_urn")
-        if isinstance(raw_bu, str) and raw_bu.strip():
-            bundle_urn = raw_bu.strip().lower()
-        reg = deepcopy(dict(inner))
-    else:
-        reg = deepcopy(dict(document))
 
+def _validate_mcp_registry_header(reg: Mapping[str, Any]) -> list[Any]:
     if set(reg.keys()) != _REGISTRY_ROOT_KEYS:
         raise RegistryValidationError(f"invalid registry root keys: {sorted(reg.keys())}")
     if reg.get("schema") != MCP_REGISTRY_SCHEMA:
@@ -409,62 +401,99 @@ def validate_mcp_registry_document(
         parse_utc_us(reg["expiresAt"])
     except (ValueError, TypeError) as exc:
         raise RegistryValidationError(f"invalid expiresAt timestamp: {exc}") from exc
-
     ops = reg.get("operations")
     if not isinstance(ops, list) or not (1 <= len(ops) <= 128):
         raise RegistryValidationError("operations must contain between 1 and 128 items")
+    return ops
+
+
+def _validate_mcp_operation_identity(
+    idx: int,
+    op: Any,
+    seen_ids: set[str],
+    seen_uris: set[str],
+) -> None:
+    if not isinstance(op, Mapping):
+        raise RegistryValidationError(f"operations[{idx}] must be an object")
+    keys = set(op.keys())
+    if not (_OP_REQUIRED_KEYS <= keys <= _OP_ALLOWED_KEYS):
+        raise RegistryValidationError(f"operations[{idx}] has invalid keys: {sorted(keys)}")
+    op_id = op["id"]
+    if not isinstance(op_id, str) or not _MCP_OP_ID_RE.fullmatch(op_id) or op_id in seen_ids:
+        raise RegistryValidationError(f"operations[{idx}] invalid or duplicate id: {op_id!r}")
+    seen_ids.add(op_id)
+    op_uri = op["uri"]
+    if not isinstance(op_uri, str) or not _MCP_OP_URI_RE.fullmatch(op_uri) or op_uri in seen_uris:
+        raise RegistryValidationError(f"operations[{idx}] invalid or duplicate uri: {op_uri!r}")
+    seen_uris.add(op_uri)
+
+
+def _validate_mcp_operation_availability(idx: int, op: Mapping[str, Any]) -> None:
+    if not isinstance(op["available"], bool):
+        raise RegistryValidationError(f"operations[{idx}] available must be boolean")
+    if op["available"] and "unavailableReason" in op:
+        raise RegistryValidationError(f"operations[{idx}] must omit unavailableReason when available=True")
+    if not op["available"] and (
+        not isinstance(op.get("unavailableReason"), str) or not op["unavailableReason"].strip()
+    ):
+        raise RegistryValidationError(f"operations[{idx}] unavailableReason required when available=False")
+
+
+def _validate_mcp_operation_fields(idx: int, op: Mapping[str, Any]) -> None:
+    desc = op["description"]
+    if not isinstance(desc, str) or not (1 <= len(desc) <= 2000):
+        raise RegistryValidationError(f"operations[{idx}] invalid description length")
+    if not isinstance(op["owner"], str) or not op["owner"].strip():
+        raise RegistryValidationError(f"operations[{idx}] invalid owner")
+    if op["effect"] not in {"read", "pure", "mutating"}:
+        raise RegistryValidationError(f"operations[{idx}] invalid effect: {op['effect']!r}")
+    _validate_mcp_operation_availability(idx, op)
+    if not isinstance(op["deploymentRevision"], str) or not op["deploymentRevision"].strip():
+        raise RegistryValidationError(f"operations[{idx}] invalid deploymentRevision")
+
+
+def _validate_mcp_operation_schemas(idx: int, op: Mapping[str, Any]) -> None:
+    for schema_key in ("inputSchema", "outputSchema"):
+        schema_obj = op[schema_key]
+        if not isinstance(schema_obj, Mapping) or schema_obj.get("type") != "object":
+            raise RegistryValidationError(f"operations[{idx}].{schema_key} must be a JSON object schema")
+        if _has_forbidden_refs(schema_obj):
+            raise RegistryValidationError(f"operations[{idx}].{schema_key} must not contain $ref/$dynamicRef")
+
+
+def _verify_mcp_registry_digests(
+    reg: Mapping[str, Any],
+    expected_digests: tuple[str | None, ...],
+    expected_urns: tuple[str | None, ...],
+) -> None:
+    actual_digest = hashlib.sha256(_canonical_json(reg).encode("utf-8")).hexdigest().lower()
+    actual_urn = f"ni:///sha-256;{actual_digest}"
+    for expected in expected_digests:
+        if expected is not None and not hmac.compare_digest(actual_digest, expected.strip().lower()):
+            raise RegistryValidationError("registry sha256 digest mismatch")
+    for expected in expected_urns:
+        if expected is not None and not hmac.compare_digest(actual_urn, expected.strip().lower()):
+            raise RegistryValidationError("registry ni:// URN mismatch")
+
+
+def validate_mcp_registry_document(
+    document: Mapping[str, Any],
+    *,
+    expected_digest: str | None = None,
+    expected_urn: str | None = None,
+) -> dict[str, Any]:
+    """Validate `wellmanifest.mcp/registry/v1` (or unwrap & verify `uritime.urtlog.delegation-surface/v1`)."""
+    reg, bundle_digest, bundle_urn = _unwrap_mcp_registry_document(document)
+    ops = _validate_mcp_registry_header(reg)
 
     seen_ids: set[str] = set()
     seen_uris: set[str] = set()
     for idx, op in enumerate(ops):
-        if not isinstance(op, Mapping):
-            raise RegistryValidationError(f"operations[{idx}] must be an object")
-        keys = set(op.keys())
-        if not (_OP_REQUIRED_KEYS <= keys <= _OP_ALLOWED_KEYS):
-            raise RegistryValidationError(f"operations[{idx}] has invalid keys: {sorted(keys)}")
-        op_id = op["id"]
-        if not isinstance(op_id, str) or not _MCP_OP_ID_RE.fullmatch(op_id) or op_id in seen_ids:
-            raise RegistryValidationError(f"operations[{idx}] invalid or duplicate id: {op_id!r}")
-        seen_ids.add(op_id)
+        _validate_mcp_operation_identity(idx, op, seen_ids, seen_uris)
+        _validate_mcp_operation_fields(idx, op)
+        _validate_mcp_operation_schemas(idx, op)
 
-        op_uri = op["uri"]
-        if not isinstance(op_uri, str) or not _MCP_OP_URI_RE.fullmatch(op_uri) or op_uri in seen_uris:
-            raise RegistryValidationError(f"operations[{idx}] invalid or duplicate uri: {op_uri!r}")
-        seen_uris.add(op_uri)
-
-        desc = op["description"]
-        if not isinstance(desc, str) or not (1 <= len(desc) <= 2000):
-            raise RegistryValidationError(f"operations[{idx}] invalid description length")
-        if not isinstance(op["owner"], str) or not op["owner"].strip():
-            raise RegistryValidationError(f"operations[{idx}] invalid owner")
-        if op["effect"] not in {"read", "pure", "mutating"}:
-            raise RegistryValidationError(f"operations[{idx}] invalid effect: {op['effect']!r}")
-        if not isinstance(op["available"], bool):
-            raise RegistryValidationError(f"operations[{idx}] available must be boolean")
-        if op["available"] and "unavailableReason" in op:
-            raise RegistryValidationError(f"operations[{idx}] must omit unavailableReason when available=True")
-        if not op["available"] and (
-            not isinstance(op.get("unavailableReason"), str) or not op["unavailableReason"].strip()
-        ):
-            raise RegistryValidationError(f"operations[{idx}] unavailableReason required when available=False")
-        if not isinstance(op["deploymentRevision"], str) or not op["deploymentRevision"].strip():
-            raise RegistryValidationError(f"operations[{idx}] invalid deploymentRevision")
-
-        for schema_key in ("inputSchema", "outputSchema"):
-            schema_obj = op[schema_key]
-            if not isinstance(schema_obj, Mapping) or schema_obj.get("type") != "object":
-                raise RegistryValidationError(f"operations[{idx}].{schema_key} must be a JSON object schema")
-            if _has_forbidden_refs(schema_obj):
-                raise RegistryValidationError(f"operations[{idx}].{schema_key} must not contain $ref/$dynamicRef")
-
-    actual_digest = hashlib.sha256(_canonical_json(reg).encode("utf-8")).hexdigest().lower()
-    actual_urn = f"ni:///sha-256;{actual_digest}"
-    for expected in (bundle_digest, expected_digest):
-        if expected is not None and not hmac.compare_digest(actual_digest, expected.strip().lower()):
-            raise RegistryValidationError("registry sha256 digest mismatch")
-    for expected in (bundle_urn, expected_urn):
-        if expected is not None and not hmac.compare_digest(actual_urn, expected.strip().lower()):
-            raise RegistryValidationError("registry ni:// URN mismatch")
+    _verify_mcp_registry_digests(reg, (bundle_digest, expected_digest), (bundle_urn, expected_urn))
     return reg
 
 

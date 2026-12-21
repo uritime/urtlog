@@ -174,76 +174,114 @@ def create_store_backup(
     }
 
 
-def verify_store_backup(backup_dir: str | Path) -> dict[str, Any]:
-    """Verify manifest schema, relative paths, sizes and SHA-256 digests."""
-    root = Path(backup_dir)
-    errors: list[str] = []
-    try:
-        _reject_symlink(root)
-    except BackupError as exc:
-        return {"schema": VERIFY_SCHEMA, "valid": False, "errors": [str(exc)], "file_count": 0, "total_bytes": 0}
-    if not root.is_dir():
-        return {"schema": VERIFY_SCHEMA, "valid": False, "errors": ["backup directory missing"], "file_count": 0, "total_bytes": 0}
+def _verify_error_report(error: str) -> dict[str, Any]:
+    """Return a fail-closed `verify_store_backup` report for top-level manifest failures."""
+    return {"schema": VERIFY_SCHEMA, "valid": False, "errors": [error], "file_count": 0, "total_bytes": 0}
+
+
+def _load_backup_manifest(root: Path) -> tuple[Path, list[Any] | None, str | None]:
+    """Validate backup root/manifest paths, parse JSON, and extract `files` list."""
     manifest_path = root / MANIFEST_NAME
     try:
+        _reject_symlink(root)
+        if not root.is_dir():
+            return manifest_path, None, "backup directory missing"
         _reject_symlink(manifest_path)
     except BackupError as exc:
-        return {"schema": VERIFY_SCHEMA, "valid": False, "errors": [str(exc)], "file_count": 0, "total_bytes": 0}
+        return manifest_path, None, str(exc)
     if not manifest_path.is_file():
-        return {"schema": VERIFY_SCHEMA, "valid": False, "errors": ["manifest missing"], "file_count": 0, "total_bytes": 0}
+        return manifest_path, None, "manifest missing"
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
-        return {"schema": VERIFY_SCHEMA, "valid": False, "errors": [f"invalid manifest: {exc}"], "file_count": 0, "total_bytes": 0}
+        return manifest_path, None, f"invalid manifest: {exc}"
     if not isinstance(manifest, dict) or manifest.get("schema") != MANIFEST_SCHEMA:
-        return {"schema": VERIFY_SCHEMA, "valid": False, "errors": ["unsupported manifest schema"], "file_count": 0, "total_bytes": 0}
+        return manifest_path, None, "unsupported manifest schema"
     raw_files = manifest.get("files")
     if not isinstance(raw_files, list):
-        return {"schema": VERIFY_SCHEMA, "valid": False, "errors": ["manifest files must be a list"], "file_count": 0, "total_bytes": 0}
+        return manifest_path, None, "manifest files must be a list"
+    return manifest_path, raw_files, None
+
+
+def _is_unsafe_manifest_path(relative: Any) -> bool:
+    """Reject empty, non-string, absolute, traversing, or manifest-colliding relative paths."""
+    return (
+        not isinstance(relative, str)
+        or not relative
+        or relative.startswith("/")
+        or ".." in Path(relative).parts
+        or relative == MANIFEST_NAME
+    )
+
+
+def _is_valid_sha256_hex(digest: Any) -> bool:
+    """Check whether `digest` is a lowercase 64-character SHA-256 hex digest."""
+    return isinstance(digest, str) and len(digest) == 64 and all(ch in "0123456789abcdef" for ch in digest)
+
+
+def _validate_manifest_entry_fields(
+    entry: Any,
+    listed: set[str],
+) -> tuple[tuple[str, int, str] | None, str | None]:
+    """Validate schema, safety, and uniqueness of one manifest `files` entry."""
+    if not isinstance(entry, dict):
+        return None, "manifest entry is not an object"
+    relative = entry.get("path")
+    size = entry.get("size")
+    digest = entry.get("sha256")
+    if _is_unsafe_manifest_path(relative):
+        return None, f"unsafe manifest path: {relative!r}"
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        return None, f"invalid size for {relative}"
+    if not _is_valid_sha256_hex(digest):
+        return None, f"invalid sha256 for {relative}"
+    if relative in listed:
+        return None, f"duplicate manifest path: {relative}"
+    assert isinstance(relative, str)
+    assert isinstance(size, int)
+    assert isinstance(digest, str)
+    return (relative, size, digest), None
+
+
+def _verify_manifest_file_entry(root: Path, relative: str, size: int, digest: str) -> tuple[int, str | None]:
+    """Verify symlink safety, file presence, byte size, and SHA-256 digest of one backed-up file."""
+    target = root / relative
+    try:
+        _reject_symlink(target)
+    except BackupError as exc:
+        return 0, str(exc)
+    if not target.is_file():
+        return 0, f"missing backup file: {relative}"
+    actual_size = target.stat().st_size
+    if actual_size != size:
+        return actual_size, f"size mismatch for {relative}"
+    if _sha256_file(target) != digest:
+        return actual_size, f"sha256 mismatch for {relative}"
+    return actual_size, None
+
+
+def _verify_manifest_entries(root: Path, raw_files: list[Any]) -> tuple[set[str], int, list[str]]:
+    """Verify all entries declared in `manifest['files']` and accumulate errors/bytes."""
     listed: set[str] = set()
     total_bytes = 0
+    errors: list[str] = []
     for entry in raw_files:
-        if not isinstance(entry, dict):
-            errors.append("manifest entry is not an object")
+        parsed, err = _validate_manifest_entry_fields(entry, listed)
+        if parsed is None:
+            assert err is not None
+            errors.append(err)
             continue
-        relative = entry.get("path")
-        size = entry.get("size")
-        digest = entry.get("sha256")
-        if (
-            not isinstance(relative, str)
-            or not relative
-            or relative.startswith("/")
-            or ".." in Path(relative).parts
-            or relative == MANIFEST_NAME
-        ):
-            errors.append(f"unsafe manifest path: {relative!r}")
-            continue
-        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
-            errors.append(f"invalid size for {relative}")
-            continue
-        if not isinstance(digest, str) or len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
-            errors.append(f"invalid sha256 for {relative}")
-            continue
-        if relative in listed:
-            errors.append(f"duplicate manifest path: {relative}")
-            continue
+        relative, size, digest = parsed
         listed.add(relative)
-        target = root / relative
-        try:
-            _reject_symlink(target)
-        except BackupError as exc:
-            errors.append(str(exc))
-            continue
-        if not target.is_file():
-            errors.append(f"missing backup file: {relative}")
-            continue
-        actual_size = target.stat().st_size
-        total_bytes += actual_size
-        if actual_size != size:
-            errors.append(f"size mismatch for {relative}")
-            continue
-        if _sha256_file(target) != digest:
-            errors.append(f"sha256 mismatch for {relative}")
+        entry_bytes, file_err = _verify_manifest_file_entry(root, relative, size, digest)
+        total_bytes += entry_bytes
+        if file_err is not None:
+            errors.append(file_err)
+    return listed, total_bytes, errors
+
+
+def _collect_backup_tree_drift(root: Path, listed: set[str], errors: list[str]) -> None:
+    """Append unexpected or unlisted missing files found when walking `backup_dir`."""
     actual_files = {
         path.relative_to(root).as_posix()
         for path in root.rglob("*")
@@ -254,6 +292,16 @@ def verify_store_backup(backup_dir: str | Path) -> dict[str, Any]:
     for missing in sorted(listed - actual_files):
         if not any(missing in message for message in errors):
             errors.append(f"missing backup file: {missing}")
+
+
+def verify_store_backup(backup_dir: str | Path) -> dict[str, Any]:
+    """Verify manifest schema, relative paths, sizes and SHA-256 digests."""
+    root = Path(backup_dir)
+    manifest_path, raw_files, load_error = _load_backup_manifest(root)
+    if load_error is not None or raw_files is None:
+        return _verify_error_report(load_error or "invalid manifest")
+    listed, total_bytes, errors = _verify_manifest_entries(root, raw_files)
+    _collect_backup_tree_drift(root, listed, errors)
     return {
         "schema": VERIFY_SCHEMA,
         "valid": not errors,

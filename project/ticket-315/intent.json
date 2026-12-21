@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-315",
+  "summary": "Decompose verify_store_backup into manifest and entry verifier helpers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-315/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/backup.py",
+    "tests/test_backup_verify_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "0b95aea1cfcf1af202541c20ef91b15e0499ed13",
+    "outcome": "Decompose verify_store_backup in src/urtlog/backup.py into manifest loading, entry validation, file verification, and tree-drift helpers (verify_store_backup AST CC <= 6, every new helper AST CC <= 10) with helper unit tests in tests/test_backup_verify_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to backup verification, symlink rejection, digest validation, or tree-drift errors.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _verify_error_report, _load_backup_manifest, _is_unsafe_manifest_path, _is_valid_sha256_hex, _validate_manifest_entry_fields, _verify_manifest_file_entry, _verify_manifest_entries, and _collect_backup_tree_drift above verify_store_backup.",
+      "components": [
+        {
+          "name": "urtlog-backup-verify",
+          "paths": [
+            "src/urtlog/backup.py",
+            "tests/test_backup_verify_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-315 commit; changes are confined to src/urtlog/backup.py and tests/test_backup_verify_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_backup_verify_helpers.py tests/test_backup.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of verify_store_backup <= 6 and all helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 0b95aea1cfcf1af202541c20ef91b15e0499ed13",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

@@ -432,11 +432,13 @@ def _supervisor_receipt_to_record(
     )
 
 
-def adapt_supervisor_events_jsonl(
-    path: Path, *, principal: str = "subactor:supervisor", location_ip6: str | None = None, limit: int = 5000,
-) -> list[UrtEventRecord]:
-    """Convert `supervisor-events.jsonl` streams into canonical UrtEventRecord items with IPv6 + URN labels."""
-    loc = detect_location_label(location_ip6=location_ip6)
+def _nonempty_str(value: Any, default: str) -> str:
+    """Return trimmed `value` as text or fall back to `default` when blank."""
+    return str(value or default).strip() or default
+
+
+def _collect_tail_jsonl_lines(path: Path, *, limit: int) -> list[str]:
+    """Read non-empty JSONL lines from `path` keeping only the newest `limit` entries."""
     entries: list[str] = []
     for jsonl_file in _iter_jsonl_files(path):
         for raw_line in jsonl_file.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -444,8 +446,106 @@ def adapt_supervisor_events_jsonl(
                 entries.append(raw_line)
     # Keep the newest tail entries so bounded periodic ingest never stalls on historical head records.
     if limit > 0 and len(entries) > limit:
-        entries = entries[-limit:]
+        return entries[-limit:]
+    return entries
 
+
+def _parse_supervisor_at_us(item: dict[str, Any]) -> tuple[str, int]:
+    """Resolve raw timestamp string and microsecond timestamp for a supervisor event."""
+    at_raw = str(item.get("timestamp") or item.get("at") or "").strip()
+    at_us = parse_utc_us(at_raw) if at_raw else int(datetime.now(UTC).timestamp() * 1_000_000)
+    return at_raw, at_us
+
+
+def _supervisor_event_id(
+    item: dict[str, Any], details: dict[str, Any], action: str, at_raw: str, raw_line: str
+) -> str:
+    """Build a `sup-` prefixed event ID from explicit IDs or a deterministic hash."""
+    raw_event_id = str(details.get("eventId") or item.get("event_id") or "").strip()
+    if raw_event_id:
+        clean_id = re.sub(r"[^A-Za-z0-9._:-]+", "-", raw_event_id).strip("-")
+        return clean_id if clean_id.startswith("sup-") else f"sup-{clean_id}"
+    digest = hashlib.sha256(f"{action}|{at_raw}|{raw_line}".encode()).hexdigest()[:16]
+    return f"sup-{digest}"
+
+
+def _supervisor_event_uri(item: dict[str, Any], action: str) -> str:
+    """Resolve explicit operation URI or derive one under `proc://subactor/supervisor/event/`."""
+    uri_raw = str(item.get("uri") or "").strip()
+    if uri_raw:
+        return uri_raw
+    action_slug = re.sub(r"[^a-z0-9._-]+", "-", action.lower()).strip("-") or "event"
+    return f"proc://subactor/supervisor/event/{action_slug}"
+
+
+def _normalize_supervisor_status_stage(item: dict[str, Any]) -> tuple[str, str, str]:
+    """Return `(raw_status, normalized_status, stage)` for a supervisor event record."""
+    raw_status = str(item.get("status") or "succeeded").strip().lower()
+    mapped = _SUPERVISOR_STATUS_MAP.get(raw_status, raw_status)
+    status = mapped if mapped in VALID_STATUSES else "unknown"
+    stage_raw = str(item.get("stage") or "completed").strip().lower()
+    stage = stage_raw if stage_raw in VALID_STAGES else "completed"
+    return raw_status, status, stage
+
+
+def _supervisor_project_inputs_summary(details: dict[str, Any], action: str) -> tuple[tuple[DataRef, ...], str]:
+    """Build project input URN reference and bounded summary string."""
+    project = str(details.get("project") or "").strip()
+    project_slug = re.sub(r"[^a-z0-9._-]+", "-", project.lower()).strip("-")
+    inputs = (DataRef(urn=f"urn:subactor:project:{project_slug}"),) if project_slug else ()
+    summary = (f"{action} ({project})" if project else action)[:240]
+    return inputs, summary
+
+
+def _supervisor_event_to_record(
+    item: dict[str, Any], *, raw_line: str, principal: str, loc: dict[str, Any]
+) -> UrtEventRecord:
+    """Normalize a single parsed supervisor event JSON dict into `UrtEventRecord`."""
+    details = item.get("details") if isinstance(item.get("details"), dict) else {}
+    action = _nonempty_str(item.get("action") or details.get("type"), "supervisor.event")
+    at_raw, at_us = _parse_supervisor_at_us(item)
+    event_id = _supervisor_event_id(item, details, action, at_raw, raw_line)
+    uri_raw = _supervisor_event_uri(item, action)
+    raw_status, status, stage = _normalize_supervisor_status_stage(item)
+    actor = _nonempty_str(item.get("actor"), principal)
+    src = _nonempty_str(details.get("source"), "subactor-supervisor")
+    inputs, summary = _supervisor_project_inputs_summary(details, action)
+    meta: dict[str, Any] = {
+        "schema": item.get("schema"),
+        "action": action,
+        "host": item.get("host"),
+        "details": details,
+        "location_ip6": loc["ip6"],
+        "location_urn": loc["location_urn"],
+        "host_urn": loc["host_urn"],
+    }
+    if status != raw_status:
+        meta["raw_status"] = raw_status
+
+    return UrtEventRecord(
+        event_id=event_id,
+        kind="log",
+        source=src,
+        urt=UrtTime(at_us=at_us),
+        uri=OperationUri.parse(uri_raw),
+        inputs=inputs,
+        outputs=(DataRef(urn=loc["location_urn"]), DataRef(urn=loc["host_urn"])),
+        status=status,
+        stage=stage,
+        actor=actor,
+        owner_principal=actor,
+        summary=summary,
+        metadata=meta,
+        custody=Custody(commissioned_by=principal, executed_by=actor),
+    )
+
+
+def adapt_supervisor_events_jsonl(
+    path: Path, *, principal: str = "subactor:supervisor", location_ip6: str | None = None, limit: int = 5000,
+) -> list[UrtEventRecord]:
+    """Convert `supervisor-events.jsonl` streams into canonical UrtEventRecord items with IPv6 + URN labels."""
+    loc = detect_location_label(location_ip6=location_ip6)
+    entries = _collect_tail_jsonl_lines(path, limit=limit)
     out: list[UrtEventRecord] = []
     for raw_line in entries:
         item = json.loads(raw_line)
@@ -454,65 +554,7 @@ def adapt_supervisor_events_jsonl(
         if item.get("schema") == "wellmanifest.service-update-receipt/v1":
             out.append(_supervisor_receipt_to_record(item, principal=principal, loc=loc))
             continue
-
-        details = item.get("details") if isinstance(item.get("details"), dict) else {}
-        action = str(item.get("action") or details.get("type") or "supervisor.event").strip()
-        at_raw = str(item.get("timestamp") or item.get("at") or "").strip()
-        at_us = parse_utc_us(at_raw) if at_raw else int(datetime.now(UTC).timestamp() * 1_000_000)
-        raw_event_id = str(details.get("eventId") or item.get("event_id") or "").strip()
-        if raw_event_id:
-            clean_id = re.sub(r"[^A-Za-z0-9._:-]+", "-", raw_event_id).strip("-")
-            event_id = clean_id if clean_id.startswith("sup-") else f"sup-{clean_id}"
-        else:
-            digest = hashlib.sha256(f"{action}|{at_raw}|{raw_line}".encode()).hexdigest()[:16]
-            event_id = f"sup-{digest}"
-
-        uri_raw = str(item.get("uri") or "").strip()
-        if not uri_raw:
-            action_slug = re.sub(r"[^a-z0-9._-]+", "-", action.lower()).strip("-") or "event"
-            uri_raw = f"proc://subactor/supervisor/event/{action_slug}"
-        raw_status = str(item.get("status") or "succeeded").strip().lower()
-        mapped = _SUPERVISOR_STATUS_MAP.get(raw_status, raw_status)
-        status = mapped if mapped in VALID_STATUSES else "unknown"
-        stage_raw = str(item.get("stage") or "completed").strip().lower()
-        stage = stage_raw if stage_raw in VALID_STAGES else "completed"
-        actor = str(item.get("actor") or principal).strip() or principal
-        src = str(details.get("source") or "subactor-supervisor").strip() or "subactor-supervisor"
-        project = str(details.get("project") or "").strip()
-        project_slug = re.sub(r"[^a-z0-9._-]+", "-", project.lower()).strip("-")
-        inputs = (DataRef(urn=f"urn:subactor:project:{project_slug}"),) if project_slug else ()
-        outputs = (DataRef(urn=loc["location_urn"]), DataRef(urn=loc["host_urn"]))
-        summary = (f"{action} ({project})" if project else action)[:240]
-        meta: dict[str, Any] = {
-            "schema": item.get("schema"),
-            "action": action,
-            "host": item.get("host"),
-            "details": details,
-            "location_ip6": loc["ip6"],
-            "location_urn": loc["location_urn"],
-            "host_urn": loc["host_urn"],
-        }
-        if status != raw_status:
-            meta["raw_status"] = raw_status
-
-        out.append(
-            UrtEventRecord(
-                event_id=event_id,
-                kind="log",
-                source=src,
-                urt=UrtTime(at_us=at_us),
-                uri=OperationUri.parse(uri_raw),
-                inputs=inputs,
-                outputs=outputs,
-                status=status,
-                stage=stage,
-                actor=actor,
-                owner_principal=actor,
-                summary=summary,
-                metadata=meta,
-                custody=Custody(commissioned_by=principal, executed_by=actor),
-            )
-        )
+        out.append(_supervisor_event_to_record(item, raw_line=raw_line, principal=principal, loc=loc))
     return out
 
 

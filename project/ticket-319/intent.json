@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-319",
+  "summary": "refactor(ops_ingest): decompose adapt_supervisor_events_jsonl helpers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-319/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/ops_ingest.py",
+    "tests/test_ops_ingest_supervisor_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "45a7d0245645b8a5115ef4e63c60a1ff72399784",
+    "outcome": "Decompose adapt_supervisor_events_jsonl in src/urtlog/ops_ingest.py into tail collection, timestamp/ID/URI resolution, status/stage normalization, and UrtEventRecord builder helpers (adapt_supervisor_events_jsonl AST CC <= 4, every new helper AST CC <= 6) with unit tests in tests/test_ops_ingest_supervisor_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to supervisor JSONL or service-update-receipt ingestion semantics.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _nonempty_str, _collect_tail_jsonl_lines, _parse_supervisor_at_us, _supervisor_event_id, _supervisor_event_uri, _normalize_supervisor_status_stage, _supervisor_project_inputs_summary, and _supervisor_event_to_record above adapt_supervisor_events_jsonl.",
+      "components": [
+        {
+          "name": "urtlog-supervisor-ingest",
+          "paths": [
+            "src/urtlog/ops_ingest.py",
+            "tests/test_ops_ingest_supervisor_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-319 commit; changes are confined to src/urtlog/ops_ingest.py and tests/test_ops_ingest_supervisor_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_ops_ingest_supervisor_helpers.py tests/test_ops_ingest_and_chain_anchor.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of adapt_supervisor_events_jsonl <= 4 and all helpers <= 6; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 45a7d0245645b8a5115ef4e63c60a1ff72399784",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

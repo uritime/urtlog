@@ -197,6 +197,85 @@ def _format_metadata_values(metadata: Any) -> str:
     return " ".join(pairs)
 
 
+_KIND_LABELS: dict[str, str] = {
+    "log": "LOG",
+    "intent": "PLAN",
+    "template": "TEMPLATE",
+    "trigger": "TRIGGER",
+    "sensor": "SENSOR",
+    "contract": "CONTRACT",
+}
+
+
+def _dict_field(event: dict[str, Any], key: str) -> dict[str, Any]:
+    """Return nested dictionary field or empty dict when absent/non-mapping."""
+    val = event.get(key)
+    return val if isinstance(val, dict) else {}
+
+
+def _extract_row_header(event: dict[str, Any]) -> tuple[str, str, str, str, str]:
+    """Extract normalized `(kind_label, status, stage, event_id, source)` cells."""
+    kind_raw = str(event.get("kind") or "log").lower()
+    kind_label = _KIND_LABELS.get(kind_raw, kind_raw.upper())
+    status = sanitize_cell_text(event.get("status") or "unknown")
+    stage = sanitize_cell_text(event.get("stage") or "completed")
+    event_id = sanitize_cell_text(event.get("event_id") or "")
+    source = sanitize_cell_text(event.get("source") or "")
+    return kind_label, status, stage, event_id, source
+
+
+def _format_urt_address(urt: dict[str, Any], *, urt_width: int) -> str:
+    """Format URT address line preferring full URT URI at wide widths."""
+    if urt_width >= 36 and urt.get("urt_uri"):
+        return sanitize_cell_text(urt.get("urt_uri"))
+    tpath = sanitize_cell_text(urt.get("time_path") or "")
+    # `t/YYYY/MM/DD/HH/MM/SS` (21 chars) fits narrow columns while preserving full date/second.
+    return tpath[:21] if tpath else sanitize_cell_text(urt.get("at") or "-")
+
+
+def _format_urt_value(urt: dict[str, Any], *, kind_label: str, status: str, stage: str) -> str:
+    """Format URT value line including kind, status, stage, and optional step/interval."""
+    parts = [kind_label, status, stage]
+    step_s = int(urt.get("step_seconds") or 0)
+    if step_s > 0:
+        parts.append(f"PT{step_s}S")
+    elif urt.get("kind") == "interval" and urt.get("start") and urt.get("end"):
+        parts.append(f"{urt['start']}..{urt['end']}")
+    return " ".join(parts)
+
+
+def _format_uri_columns(uri: dict[str, Any], *, source: str, seq: int | None, event_id: str) -> tuple[str, str]:
+    """Format `(uri_address, uri_value)` columns from operation URI dict and event metadata."""
+    uri_addr = sanitize_cell_text(uri.get("raw") or "-")
+    parts = [p for p in (source, f"#{seq}" if seq is not None else "", event_id) if p]
+    params = uri.get("params")
+    if isinstance(params, dict) and params:
+        param_str = " ".join(f"{k}={sanitize_cell_text(v)}" for k, v in sorted(params.items())[:2])
+        parts.append(param_str)
+    return uri_addr, " ".join(parts) if parts else "-"
+
+
+def _format_actor_address(event: dict[str, Any]) -> str:
+    """Format actor/custody address line with call_path fallback for system actors and repository tag."""
+    custody = _dict_field(event, "custody")
+    executed_by = sanitize_cell_text(custody.get("executed_by") or event.get("actor") or "system")
+    call_path = sanitize_cell_text(event.get("call_path") or "")
+    repository = sanitize_cell_text(event.get("repository") or "")
+    actor_addr = call_path if (executed_by == "system" and call_path) else executed_by
+    return f"{actor_addr} @{repository}" if repository else actor_addr
+
+
+def _format_row_summary(event: dict[str, Any]) -> str:
+    """Resolve row summary text from `summary`, serialized `metadata`, or `dsl` fallback."""
+    summary = sanitize_cell_text(event.get("summary") or "")
+    if summary:
+        return summary
+    summary = _format_metadata_values(event.get("metadata"))
+    if summary:
+        return summary
+    return sanitize_cell_text(event.get("dsl") or "-")
+
+
 def extract_table_row(
     event: dict[str, Any],
     *,
@@ -204,64 +283,11 @@ def extract_table_row(
     urt_width: int = 22,
 ) -> dict[str, Any]:
     """Extract normalized 2-line (addresses vs. values) fields in URTLog standard."""
-    kind_raw = str(event.get("kind") or "log").lower()
-    kind_label = {
-        "log": "LOG",
-        "intent": "PLAN",
-        "template": "TEMPLATE",
-        "trigger": "TRIGGER",
-        "sensor": "SENSOR",
-        "contract": "CONTRACT",
-    }.get(kind_raw, kind_raw.upper())
-    status = sanitize_cell_text(event.get("status") or "unknown")
-    stage = sanitize_cell_text(event.get("stage") or "completed")
-    event_id = sanitize_cell_text(event.get("event_id") or "")
-    source = sanitize_cell_text(event.get("source") or "")
-
-    urt = event.get("urt") if isinstance(event.get("urt"), dict) else {}
-    if urt_width >= 36 and urt.get("urt_uri"):
-        urt_addr = sanitize_cell_text(urt.get("urt_uri"))
-    else:
-        tpath = sanitize_cell_text(urt.get("time_path") or "")
-        # `t/YYYY/MM/DD/HH/MM/SS` (21 chars) fits narrow columns while preserving full date/second.
-        urt_addr = tpath[:21] if tpath else sanitize_cell_text(urt.get("at") or "-")
-
-    urt_val_parts = [kind_label, status, stage]
-    step_s = int(urt.get("step_seconds") or 0)
-    if step_s > 0:
-        urt_val_parts.append(f"PT{step_s}S")
-    elif urt.get("kind") == "interval" and urt.get("start") and urt.get("end"):
-        urt_val_parts.append(f"{urt['start']}..{urt['end']}")
-
-    uri = event.get("uri") if isinstance(event.get("uri"), dict) else {}
-    uri_addr = sanitize_cell_text(uri.get("raw") or "-")
-    uri_val_parts = [p for p in (source, f"#{seq}" if seq is not None else "", event_id) if p]
-    params = uri.get("params")
-    if isinstance(params, dict) and params:
-        param_str = " ".join(f"{k}={sanitize_cell_text(v)}" for k, v in sorted(params.items())[:2])
-        uri_val_parts.append(param_str)
-
+    kind_label, status, stage, event_id, source = _extract_row_header(event)
+    urt = _dict_field(event, "urt")
+    uri_addr, uri_val = _format_uri_columns(_dict_field(event, "uri"), source=source, seq=seq, event_id=event_id)
     inputs = event.get("inputs")
     outputs = event.get("outputs")
-    urn_in_addr = _format_urn_address(inputs)
-    urn_out_addr = _format_urn_address(outputs)
-    urn_in_val = _format_urn_value(inputs)
-    urn_out_val = _format_urn_value(outputs)
-
-    custody = event.get("custody") if isinstance(event.get("custody"), dict) else {}
-    executed_by = sanitize_cell_text(custody.get("executed_by") or event.get("actor") or "system")
-    call_path = sanitize_cell_text(event.get("call_path") or "")
-    repository = sanitize_cell_text(event.get("repository") or "")
-    actor_addr = call_path if (executed_by == "system" and call_path) else executed_by
-    if repository:
-        actor_addr = f"{actor_addr} @{repository}"
-
-    summary = sanitize_cell_text(event.get("summary") or "")
-    if not summary:
-        summary = _format_metadata_values(event.get("metadata"))
-    if not summary:
-        summary = sanitize_cell_text(event.get("dsl") or "-")
-
     return {
         "seq": seq,
         "event_id": event_id,
@@ -269,18 +295,18 @@ def extract_table_row(
         "status": status,
         "stage": stage,
         "addresses": {
-            "urt": urt_addr,
+            "urt": _format_urt_address(urt, urt_width=urt_width),
             "uri": uri_addr,
-            "urn_in": urn_in_addr,
-            "urn_out": urn_out_addr,
-            "actor": actor_addr,
+            "urn_in": _format_urn_address(inputs),
+            "urn_out": _format_urn_address(outputs),
+            "actor": _format_actor_address(event),
         },
         "values": {
-            "urt": " ".join(urt_val_parts),
-            "uri": " ".join(uri_val_parts) if uri_val_parts else "-",
-            "urn_in": urn_in_val,
-            "urn_out": urn_out_val,
-            "value": summary,
+            "urt": _format_urt_value(urt, kind_label=kind_label, status=status, stage=stage),
+            "uri": uri_val,
+            "urn_in": _format_urn_value(inputs),
+            "urn_out": _format_urn_value(outputs),
+            "value": _format_row_summary(event),
         },
     }
 

@@ -551,6 +551,445 @@ def _deny(
     )
 
 
+def _nonempty_stripped(values: Iterable[str]) -> list[str]:
+    return [str(v).strip() for v in values if str(v).strip()]
+
+
+def _load_verified_contract_mandate(
+    conn: sqlite3.Connection,
+    cid: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str, ContractEvaluationResult | None]:
+    state = get_contract_state(conn, cid)
+    if state is None:
+        return None, None, "", _deny("contract_not_found", f"contract {cid!r} not found", contract_id=cid)
+    digest = state["digest"]
+    mandate = state.get("mandate")
+    if not isinstance(mandate, dict):
+        return None, None, digest, _deny(
+            "contract_mandate_missing", f"contract {cid!r} lacks mandate document", contract_id=cid, contract_digest=digest
+        )
+    try:
+        norm_mandate = normalize_contract_mandate(mandate)
+        computed = compute_mandate_digest(norm_mandate)
+    except ValueError as exc:
+        return None, None, digest, _deny("contract_mandate_invalid", str(exc), contract_id=cid, contract_digest=digest)
+    if computed != digest:
+        return None, None, digest, _deny(
+            "contract_digest_mismatch", f"computed {computed} != {digest}", contract_id=cid, contract_digest=digest
+        )
+    return state, norm_mandate, digest, None
+
+
+def _check_contract_attestation(
+    norm_mandate: dict[str, Any],
+    *,
+    cid: str,
+    digest: str,
+    scope_uri: str,
+    grantor: str,
+    eff_actor: str,
+    uri: str,
+    eff_norm: str,
+    is_mutating: bool,
+    tenant: str,
+    approval_receipt: ApprovalReceipt | Mapping[str, Any] | str | None,
+    receipt_verifier: ApprovalReceiptRegistry | None,
+    now_us: int | None,
+) -> ContractEvaluationResult | None:
+    if not grantor or grantor == eff_actor:
+        return _deny(
+            "contract_self_approval_denied",
+            "grantor and executor cannot be the same principal",
+            contract_id=cid,
+            contract_digest=digest,
+            scope_uri=scope_uri,
+        )
+    if receipt_verifier is not None and (is_mutating or approval_receipt is not None):
+        ver = receipt_verifier.verify_for_request(
+            approval_receipt,
+            principal=eff_actor,
+            uri=uri,
+            effect=eff_norm,
+            tenant=tenant,
+            contract_id=cid,
+            contract_digest=digest,
+            scope_uri=scope_uri,
+            consume=False,
+            now_us=now_us,
+        )
+        if not ver.valid:
+            return _deny(ver.reason_code, ver.reason, contract_id=cid, contract_digest=digest, scope_uri=scope_uri)
+    return None
+
+
+def _check_contract_window_and_status(
+    state: dict[str, Any],
+    norm_mandate: dict[str, Any],
+    *,
+    cid: str,
+    digest: str,
+    scope_uri: str,
+    cur_us: int,
+    revocation_checker: Callable[[str, str | None], bool] | None,
+) -> ContractEvaluationResult | None:
+    eff_us = parse_utc_us(norm_mandate["time_window"]["effective"])
+    exp_us = parse_utc_us(norm_mandate["time_window"]["expires"])
+    if cur_us < eff_us - CONTRACT_CLOCK_SKEW_US:
+        return _deny(
+            "contract_not_yet_effective",
+            "contract is not yet effective",
+            contract_id=cid,
+            contract_digest=digest,
+            scope_uri=scope_uri,
+        )
+    if cur_us >= exp_us:
+        return _deny(
+            "contract_expired",
+            "contract time window has expired",
+            contract_id=cid,
+            contract_digest=digest,
+            scope_uri=scope_uri,
+        )
+    if state["status"] != "active":
+        return _deny(
+            f"contract_{state['status']}",
+            f"contract status is {state['status']!r}",
+            contract_id=cid,
+            contract_digest=digest,
+            scope_uri=scope_uri,
+        )
+    if revocation_checker is not None and revocation_checker(cid, state.get("receipt_id")):
+        return _deny(
+            "contract_revoked",
+            "contract was revoked in remote authority store",
+            contract_id=cid,
+            contract_digest=digest,
+            scope_uri=scope_uri,
+        )
+    return None
+
+
+def _check_contract_grantee_and_depth(
+    norm_mandate: dict[str, Any],
+    *,
+    cid: str,
+    digest: str,
+    scope_uri: str,
+    eff_actor: str,
+    chain_list: list[str],
+) -> ContractEvaluationResult | None:
+    if eff_actor not in norm_mandate["grantees"]:
+        return _deny(
+            "contract_grantee_denied",
+            f"actor {eff_actor!r} not in contract grantees",
+            contract_id=cid,
+            contract_digest=digest,
+            scope_uri=scope_uri,
+        )
+    if len(chain_list) > norm_mandate["rules"]["max_delegation_depth"]:
+        return _deny(
+            "contract_delegation_depth_exceeded",
+            "delegation chain exceeds max_delegation_depth",
+            contract_id=cid,
+            contract_digest=digest,
+            scope_uri=scope_uri,
+        )
+    return None
+
+
+def _check_contract_uri_and_effect_scope(
+    norm_mandate: dict[str, Any],
+    *,
+    cid: str,
+    digest: str,
+    scope_uri: str,
+    uri: str,
+    eff_norm: str,
+    on_oos_wait: bool,
+) -> ContractEvaluationResult | None:
+    if _is_immutable_owner_only(uri):
+        return _deny(
+            "contract_forbidden_owner_only",
+            "owner-only governance/merge action cannot be delegated via CONTRACT",
+            contract_id=cid,
+            contract_digest=digest,
+            scope_uri=scope_uri,
+            awaiting_human=False,
+        )
+    if _matches_any(uri, norm_mandate["resources"]["forbidden_uri_patterns"]):
+        return _deny(
+            "contract_uri_forbidden",
+            f"uri {uri!r} matched contract forbidden_uri_patterns",
+            contract_id=cid,
+            contract_digest=digest,
+            scope_uri=scope_uri,
+            awaiting_human=on_oos_wait,
+        )
+    if not _matches_any(uri, norm_mandate["resources"]["allowed_uri_patterns"]):
+        code = "contract_out_of_scope_awaiting_human" if on_oos_wait else "contract_uri_not_allowed"
+        return _deny(
+            code,
+            f"uri {uri!r} outside contract allowed_uri_patterns",
+            contract_id=cid,
+            contract_digest=digest,
+            scope_uri=scope_uri,
+            awaiting_human=on_oos_wait,
+        )
+    if eff_norm not in norm_mandate["resources"]["allowed_effects"]:
+        code = "contract_out_of_scope_awaiting_human" if on_oos_wait else "contract_effect_not_allowed"
+        return _deny(
+            code,
+            f"effect {eff_norm!r} not allowed by contract",
+            contract_id=cid,
+            contract_digest=digest,
+            scope_uri=scope_uri,
+            awaiting_human=on_oos_wait,
+        )
+    return None
+
+
+def _check_contract_placement_risk_creds(
+    norm_mandate: dict[str, Any],
+    *,
+    cid: str,
+    digest: str,
+    scope_uri: str,
+    placement: str,
+    risk_class: str,
+    credential_refs: Iterable[str],
+    on_oos_wait: bool,
+) -> ContractEvaluationResult | None:
+    if placement.strip().lower() not in norm_mandate["resources"]["allowed_placements"]:
+        return _deny(
+            "contract_placement_not_allowed",
+            f"placement {placement!r} not allowed",
+            contract_id=cid,
+            contract_digest=digest,
+            scope_uri=scope_uri,
+            awaiting_human=on_oos_wait,
+        )
+    req_risk = risk_class.strip().lower()
+    if req_risk not in RISK_RANK or RISK_RANK[req_risk] > RISK_RANK[norm_mandate["rules"]["max_risk_class"]]:
+        return _deny(
+            "contract_risk_exceeded",
+            f"risk_class {risk_class!r} exceeds contract max_risk_class",
+            contract_id=cid,
+            contract_digest=digest,
+            scope_uri=scope_uri,
+            awaiting_human=on_oos_wait,
+        )
+    cred_list = _nonempty_stripped(credential_refs)
+    disallowed_creds = set(cred_list) - set(norm_mandate["credentials"]["allowed_credential_refs"])
+    if disallowed_creds:
+        code = "contract_out_of_scope_awaiting_human" if on_oos_wait else "contract_credential_forbidden"
+        return _deny(
+            code,
+            f"credential_refs {sorted(disallowed_creds)} outside contract",
+            contract_id=cid,
+            contract_digest=digest,
+            scope_uri=scope_uri,
+            awaiting_human=on_oos_wait,
+        )
+    return None
+
+
+def _evaluate_contract_policy_gates(
+    state: dict[str, Any],
+    norm_mandate: dict[str, Any],
+    *,
+    cid: str,
+    digest: str,
+    scope_uri: str,
+    grantor: str,
+    eff_actor: str,
+    uri: str,
+    eff_norm: str,
+    is_mutating: bool,
+    placement: str,
+    risk_class: str,
+    credential_refs: Iterable[str],
+    approval_receipt: ApprovalReceipt | Mapping[str, Any] | str | None,
+    receipt_verifier: ApprovalReceiptRegistry | None,
+    revocation_checker: Callable[[str, str | None], bool] | None,
+    chain_list: list[str],
+    tenant: str,
+    cur_us: int,
+    now_us: int | None,
+    on_oos_wait: bool,
+) -> ContractEvaluationResult | None:
+    gate_checks = (
+        lambda: _check_contract_attestation(
+            norm_mandate,
+            cid=cid,
+            digest=digest,
+            scope_uri=scope_uri,
+            grantor=grantor,
+            eff_actor=eff_actor,
+            uri=uri,
+            eff_norm=eff_norm,
+            is_mutating=is_mutating,
+            tenant=tenant,
+            approval_receipt=approval_receipt,
+            receipt_verifier=receipt_verifier,
+            now_us=now_us,
+        ),
+        lambda: _check_contract_window_and_status(
+            state,
+            norm_mandate,
+            cid=cid,
+            digest=digest,
+            scope_uri=scope_uri,
+            cur_us=cur_us,
+            revocation_checker=revocation_checker,
+        ),
+        lambda: _check_contract_grantee_and_depth(
+            norm_mandate,
+            cid=cid,
+            digest=digest,
+            scope_uri=scope_uri,
+            eff_actor=eff_actor,
+            chain_list=chain_list,
+        ),
+        lambda: _check_contract_uri_and_effect_scope(
+            norm_mandate,
+            cid=cid,
+            digest=digest,
+            scope_uri=scope_uri,
+            uri=uri,
+            eff_norm=eff_norm,
+            on_oos_wait=on_oos_wait,
+        ),
+        lambda: _check_contract_placement_risk_creds(
+            norm_mandate,
+            cid=cid,
+            digest=digest,
+            scope_uri=scope_uri,
+            placement=placement,
+            risk_class=risk_class,
+            credential_refs=credential_refs,
+            on_oos_wait=on_oos_wait,
+        ),
+    )
+    for check in gate_checks:
+        denial = check()
+        if denial is not None:
+            return denial
+    return None
+
+
+def _load_contract_usage(conn: sqlite3.Connection, cid: str, cur_us: int) -> dict[str, Any]:
+    return get_contract_usage(conn, cid) or {
+        "contract_id": cid,
+        "calls_used": 0,
+        "mutations_used": 0,
+        "window_start_us": cur_us,
+        "window_calls": 0,
+        "last_call_us": 0,
+    }
+
+
+def _record_contract_usage_consumption(
+    conn: sqlite3.Connection,
+    cid: str,
+    usage: dict[str, Any],
+    *,
+    cur_window_calls: int,
+    new_window_start: int,
+    cur_us: int,
+    is_mutating: bool,
+) -> dict[str, Any]:
+    new_calls = usage["calls_used"] + 1
+    new_mut = usage["mutations_used"] + (1 if is_mutating else 0)
+    new_win_calls = cur_window_calls + 1
+    conn.execute(
+        """
+        INSERT INTO contract_usage(contract_id, calls_used, mutations_used, window_start_us, window_calls, last_call_us)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(contract_id) DO UPDATE SET
+            calls_used=excluded.calls_used,
+            mutations_used=excluded.mutations_used,
+            window_start_us=excluded.window_start_us,
+            window_calls=excluded.window_calls,
+            last_call_us=excluded.last_call_us
+        """,
+        (cid, new_calls, new_mut, new_window_start, new_win_calls, cur_us),
+    )
+    conn.commit()
+    return {
+        "contract_id": cid,
+        "calls_used": new_calls,
+        "mutations_used": new_mut,
+        "window_start_us": new_window_start,
+        "window_calls": new_win_calls,
+        "last_call_us": cur_us,
+    }
+
+
+def _check_and_record_contract_usage(
+    conn: sqlite3.Connection,
+    norm_mandate: dict[str, Any],
+    *,
+    cid: str,
+    digest: str,
+    scope_uri: str,
+    is_mutating: bool,
+    cur_us: int,
+    on_oos_wait: bool,
+    consume: bool,
+) -> tuple[dict[str, Any] | None, ContractEvaluationResult | None]:
+    usage = _load_contract_usage(conn, cid, cur_us)
+    in_same_window = usage["window_start_us"] > 0 and (cur_us - usage["window_start_us"]) < CONTRACT_RATE_WINDOW_US
+    cur_window_calls = usage["window_calls"] if in_same_window else 0
+    new_window_start = usage["window_start_us"] if in_same_window else cur_us
+    if usage["calls_used"] >= norm_mandate["rules"]["max_calls"]:
+        return None, _deny(
+            "contract_quota_exceeded",
+            "contract max_calls exhausted",
+            contract_id=cid,
+            contract_digest=digest,
+            scope_uri=scope_uri,
+            awaiting_human=on_oos_wait,
+        )
+    if is_mutating and usage["mutations_used"] >= norm_mandate["rules"]["max_mutations"]:
+        return None, _deny(
+            "contract_quota_exceeded",
+            "contract max_mutations exhausted",
+            contract_id=cid,
+            contract_digest=digest,
+            scope_uri=scope_uri,
+            awaiting_human=on_oos_wait,
+        )
+    if cur_window_calls >= norm_mandate["rules"]["rate_limit_per_min"]:
+        return None, _deny(
+            "contract_rate_limited",
+            "contract rate_limit_per_min exceeded",
+            contract_id=cid,
+            contract_digest=digest,
+            scope_uri=scope_uri,
+            awaiting_human=False,
+        )
+    if consume:
+        usage = _record_contract_usage_consumption(
+            conn,
+            cid,
+            usage,
+            cur_window_calls=cur_window_calls,
+            new_window_start=new_window_start,
+            cur_us=cur_us,
+            is_mutating=is_mutating,
+        )
+    return usage, None
+
+
+def _build_contract_custody(grantor: str, eff_actor: str, chain_list: list[str]) -> dict[str, Any]:
+    return {
+        "commissioned_by": grantor,
+        "delegation_chain": chain_list or [grantor, eff_actor],
+        "executed_by": eff_actor,
+        "recipients": [eff_actor],
+    }
+
+
 def evaluate_contract_step(
     conn: sqlite3.Connection,
     *,
@@ -571,140 +1010,58 @@ def evaluate_contract_step(
 ) -> ContractEvaluationResult:
     """Execute the 8-point fail-closed CONTRACT gate before delegating a step."""
     cid = contract_id.strip()
-    state = get_contract_state(conn, cid)
-    if state is None:
-        return _deny("contract_not_found", f"contract {cid!r} not found", contract_id=cid)
-    digest = state["digest"]
-    mandate = state.get("mandate")
-    if not isinstance(mandate, dict):
-        return _deny("contract_mandate_missing", f"contract {cid!r} lacks mandate document", contract_id=cid, contract_digest=digest)
-    try:
-        norm_mandate = normalize_contract_mandate(mandate)
-        computed = compute_mandate_digest(norm_mandate)
-    except ValueError as exc:
-        return _deny("contract_mandate_invalid", str(exc), contract_id=cid, contract_digest=digest)
-    if computed != digest:
-        return _deny("contract_digest_mismatch", f"computed {computed} != {digest}", contract_id=cid, contract_digest=digest)
-
+    state, norm_mandate, digest, load_denial = _load_verified_contract_mandate(conn, cid)
+    if load_denial is not None:
+        return load_denial
+    assert state is not None
+    assert norm_mandate is not None
     scope_uri = norm_mandate["scope_uri"]
     grantor = str(norm_mandate["grantor"]["principal"]).strip()
     eff_actor = actor.strip()
     eff_norm = effect.strip().lower()
     is_mutating = eff_norm in MUTATING_EFFECTS or eff_norm == "mutating"
-
-    # Gate 2: Non-self-approval + cryptographic attestation verification
-    if not grantor or grantor == eff_actor:
-        return _deny("contract_self_approval_denied", "grantor and executor cannot be the same principal", contract_id=cid, contract_digest=digest, scope_uri=scope_uri)
-    if receipt_verifier is not None and (is_mutating or approval_receipt is not None):
-        ver = receipt_verifier.verify_for_request(
-            approval_receipt,
-            principal=eff_actor,
-            uri=uri,
-            effect=eff_norm,
-            tenant=tenant,
-            contract_id=cid,
-            contract_digest=digest,
-            scope_uri=scope_uri,
-            consume=False,
-            now_us=now_us,
-        )
-        if not ver.valid:
-            return _deny(ver.reason_code, ver.reason, contract_id=cid, contract_digest=digest, scope_uri=scope_uri)
-
-    # Gate 3: URT window
     cur_us = _now_us() if now_us is None else int(now_us)
-    eff_us = parse_utc_us(norm_mandate["time_window"]["effective"])
-    exp_us = parse_utc_us(norm_mandate["time_window"]["expires"])
-    if cur_us < eff_us - CONTRACT_CLOCK_SKEW_US:
-        return _deny("contract_not_yet_effective", "contract is not yet effective", contract_id=cid, contract_digest=digest, scope_uri=scope_uri)
-    if cur_us >= exp_us:
-        return _deny("contract_expired", "contract time window has expired", contract_id=cid, contract_digest=digest, scope_uri=scope_uri)
-
-    # Gate 4: Active status & live revocation
-    if state["status"] != "active":
-        return _deny(f"contract_{state['status']}", f"contract status is {state['status']!r}", contract_id=cid, contract_digest=digest, scope_uri=scope_uri)
-    if revocation_checker is not None and revocation_checker(cid, state.get("receipt_id")):
-        return _deny("contract_revoked", "contract was revoked in remote authority store", contract_id=cid, contract_digest=digest, scope_uri=scope_uri)
-
-    # Gate 5: Grantee membership & delegation depth
-    chain_list = [str(p).strip() for p in delegation_chain if str(p).strip()]
-    if eff_actor not in norm_mandate["grantees"]:
-        return _deny("contract_grantee_denied", f"actor {eff_actor!r} not in contract grantees", contract_id=cid, contract_digest=digest, scope_uri=scope_uri)
-    if len(chain_list) > norm_mandate["rules"]["max_delegation_depth"]:
-        return _deny("contract_delegation_depth_exceeded", "delegation chain exceeds max_delegation_depth", contract_id=cid, contract_digest=digest, scope_uri=scope_uri)
-
-    # Gate 6: Immutable owner-only boundary FIRST, then mandate boundaries
-    if _is_immutable_owner_only(uri):
-        return _deny("contract_forbidden_owner_only", "owner-only governance/merge action cannot be delegated via CONTRACT", contract_id=cid, contract_digest=digest, scope_uri=scope_uri, awaiting_human=False)
     on_oos_wait = norm_mandate["rules"]["on_out_of_scope"] == "awaiting_human"
-    if _matches_any(uri, norm_mandate["resources"]["forbidden_uri_patterns"]):
-        return _deny("contract_uri_forbidden", f"uri {uri!r} matched contract forbidden_uri_patterns", contract_id=cid, contract_digest=digest, scope_uri=scope_uri, awaiting_human=on_oos_wait)
-    if not _matches_any(uri, norm_mandate["resources"]["allowed_uri_patterns"]):
-        code = "contract_out_of_scope_awaiting_human" if on_oos_wait else "contract_uri_not_allowed"
-        return _deny(code, f"uri {uri!r} outside contract allowed_uri_patterns", contract_id=cid, contract_digest=digest, scope_uri=scope_uri, awaiting_human=on_oos_wait)
-    if eff_norm not in norm_mandate["resources"]["allowed_effects"]:
-        code = "contract_out_of_scope_awaiting_human" if on_oos_wait else "contract_effect_not_allowed"
-        return _deny(code, f"effect {eff_norm!r} not allowed by contract", contract_id=cid, contract_digest=digest, scope_uri=scope_uri, awaiting_human=on_oos_wait)
-    if placement.strip().lower() not in norm_mandate["resources"]["allowed_placements"]:
-        return _deny("contract_placement_not_allowed", f"placement {placement!r} not allowed", contract_id=cid, contract_digest=digest, scope_uri=scope_uri, awaiting_human=on_oos_wait)
-    req_risk = risk_class.strip().lower()
-    if req_risk not in RISK_RANK or RISK_RANK[req_risk] > RISK_RANK[norm_mandate["rules"]["max_risk_class"]]:
-        return _deny("contract_risk_exceeded", f"risk_class {risk_class!r} exceeds contract max_risk_class", contract_id=cid, contract_digest=digest, scope_uri=scope_uri, awaiting_human=on_oos_wait)
-    cred_list = [str(c).strip() for c in credential_refs if str(c).strip()]
-    disallowed_creds = set(cred_list) - set(norm_mandate["credentials"]["allowed_credential_refs"])
-    if disallowed_creds:
-        code = "contract_out_of_scope_awaiting_human" if on_oos_wait else "contract_credential_forbidden"
-        return _deny(code, f"credential_refs {sorted(disallowed_creds)} outside contract", contract_id=cid, contract_digest=digest, scope_uri=scope_uri, awaiting_human=on_oos_wait)
+    chain_list = _nonempty_stripped(delegation_chain)
 
-    # Gate 7: Atomic quota & rate-limit accounting
-    usage = get_contract_usage(conn, cid) or {
-        "contract_id": cid, "calls_used": 0, "mutations_used": 0, "window_start_us": cur_us, "window_calls": 0, "last_call_us": 0,
-    }
-    in_same_window = usage["window_start_us"] > 0 and (cur_us - usage["window_start_us"]) < CONTRACT_RATE_WINDOW_US
-    cur_window_calls = usage["window_calls"] if in_same_window else 0
-    new_window_start = usage["window_start_us"] if in_same_window else cur_us
-    if usage["calls_used"] >= norm_mandate["rules"]["max_calls"]:
-        return _deny("contract_quota_exceeded", "contract max_calls exhausted", contract_id=cid, contract_digest=digest, scope_uri=scope_uri, awaiting_human=on_oos_wait)
-    if is_mutating and usage["mutations_used"] >= norm_mandate["rules"]["max_mutations"]:
-        return _deny("contract_quota_exceeded", "contract max_mutations exhausted", contract_id=cid, contract_digest=digest, scope_uri=scope_uri, awaiting_human=on_oos_wait)
-    if cur_window_calls >= norm_mandate["rules"]["rate_limit_per_min"]:
-        return _deny("contract_rate_limited", "contract rate_limit_per_min exceeded", contract_id=cid, contract_digest=digest, scope_uri=scope_uri, awaiting_human=False)
-
-    if consume:
-        new_calls = usage["calls_used"] + 1
-        new_mut = usage["mutations_used"] + (1 if is_mutating else 0)
-        new_win_calls = cur_window_calls + 1
-        conn.execute(
-            """
-            INSERT INTO contract_usage(contract_id, calls_used, mutations_used, window_start_us, window_calls, last_call_us)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(contract_id) DO UPDATE SET
-                calls_used=excluded.calls_used,
-                mutations_used=excluded.mutations_used,
-                window_start_us=excluded.window_start_us,
-                window_calls=excluded.window_calls,
-                last_call_us=excluded.last_call_us
-            """,
-            (cid, new_calls, new_mut, new_window_start, new_win_calls, cur_us),
-        )
-        conn.commit()
-        usage = {
-            "contract_id": cid,
-            "calls_used": new_calls,
-            "mutations_used": new_mut,
-            "window_start_us": new_window_start,
-            "window_calls": new_win_calls,
-            "last_call_us": cur_us,
-        }
-
-    # Gate 8: Custody metadata (never grants merge authority)
-    eff_chain = chain_list or [grantor, eff_actor]
-    custody = {
-        "commissioned_by": grantor,
-        "delegation_chain": eff_chain,
-        "executed_by": eff_actor,
-        "recipients": [eff_actor],
-    }
+    denial = _evaluate_contract_policy_gates(
+        state,
+        norm_mandate,
+        cid=cid,
+        digest=digest,
+        scope_uri=scope_uri,
+        grantor=grantor,
+        eff_actor=eff_actor,
+        uri=uri,
+        eff_norm=eff_norm,
+        is_mutating=is_mutating,
+        placement=placement,
+        risk_class=risk_class,
+        credential_refs=credential_refs,
+        approval_receipt=approval_receipt,
+        receipt_verifier=receipt_verifier,
+        revocation_checker=revocation_checker,
+        chain_list=chain_list,
+        tenant=tenant,
+        cur_us=cur_us,
+        now_us=now_us,
+        on_oos_wait=on_oos_wait,
+    )
+    if denial is not None:
+        return denial
+    usage, usage_denial = _check_and_record_contract_usage(
+        conn,
+        norm_mandate,
+        cid=cid,
+        digest=digest,
+        scope_uri=scope_uri,
+        is_mutating=is_mutating,
+        cur_us=cur_us,
+        on_oos_wait=on_oos_wait,
+        consume=consume,
+    )
+    if usage_denial is not None:
+        return usage_denial
     return ContractEvaluationResult(
         allowed=True,
         reason_code="allowed",
@@ -714,7 +1071,7 @@ def evaluate_contract_step(
         scope_uri=scope_uri,
         awaiting_human=False,
         grants_merge_authority=False,
-        custody=custody,
+        custody=_build_contract_custody(grantor, eff_actor, chain_list),
         usage=usage,
     )
 

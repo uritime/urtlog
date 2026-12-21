@@ -19,6 +19,121 @@ from .security_acl import (
 )
 
 
+def _extract_vault_acl(meta: dict[str, Any]) -> tuple[set[str], set[str], set[str], set[str]]:
+    """Extract normalized principal, role, group, and recipient ACL sets from metadata."""
+    return (
+        set(meta.get("allowed_principals") or ()),
+        set(meta.get("allowed_roles") or ()),
+        set(meta.get("allowed_groups") or ()),
+        set(meta.get("recipients") or ()),
+    )
+
+
+def _matches_prefixed_member(recipients: set[str], items: Any, prefix: str) -> bool:
+    """Return True if any item matches recipients directly or via `prefix:item`."""
+    for item in items:
+        if item in recipients or f"{prefix}:{item}" in recipients:
+            return True
+    return False
+
+
+def _matches_vault_recipient(recipients: set[str], ctx: AccessContext) -> bool:
+    """Check whether `ctx` matches the URN's envelope recipients list."""
+    if not recipients:
+        return False
+    if ctx.principal in recipients or f"user:{ctx.principal}" in recipients:
+        return True
+    return _matches_prefixed_member(recipients, ctx.groups, "group") or _matches_prefixed_member(
+        recipients, ctx.roles, "role"
+    )
+
+
+def _has_explicit_vault_grant(
+    owner: Any,
+    allowed_p: set[str],
+    allowed_r: set[str],
+    allowed_g: set[str],
+    recipient_grant: bool,
+    ctx: AccessContext,
+) -> bool:
+    """Return True when ownership, explicit vault ACLs, or recipients authorize access."""
+    if recipient_grant or ctx.principal in allowed_p:
+        return True
+    if owner and ctx.principal == owner:
+        return True
+    if allowed_r and not allowed_r.isdisjoint(ctx.roles):
+        return True
+    return bool(allowed_g and not allowed_g.isdisjoint(ctx.groups))
+
+
+def _find_explicit_urn_deny(
+    policy: SecurityPolicy,
+    urn: str,
+    res_path: str,
+    ctx: AccessContext,
+) -> tuple[str, str] | None:
+    """Return `(rule_label, reason)` for the first explicit policy DENY matching `urn`."""
+    for rule in policy.rules:
+        if rule.target != "urn" or not rule.matches(urn, normalized_path=res_path):
+            continue
+        denied, why = rule.explicitly_denies(ctx)
+        if denied:
+            return rule.label, why
+    return None
+
+
+def _resolve_vault_allow_rule(*, recipient_grant: bool, explicit_grant: bool, rule_reason: str) -> str:
+    """Compute the audit `matched_rule` tag for an allowed vault read."""
+    if recipient_grant:
+        return "vault:recipient"
+    if explicit_grant:
+        return "vault:explicit"
+    return rule_reason.split(":", 1)[0]
+
+
+def _is_vault_access_allowed(explicit_grant: bool, ok_policy: bool, acl_sets: tuple[set[str], ...]) -> bool:
+    """Allow on explicit vault grant, or on policy allow when no narrow vault ACL restricts access."""
+    return explicit_grant or (ok_policy and not any(acl_sets))
+
+
+def _load_verified_blob(blobs_dir: Path, urn: str, meta: dict[str, Any]) -> bytes:
+    """Read raw vault blob bytes and verify their NI SHA-256 digest against metadata."""
+    blob_path = blobs_dir / meta["sha256"]
+    raw = blob_path.read_bytes()
+    if compute_ni_sha256(raw) != meta["digest"]:
+        raise ValueError(f"integrity mismatch for URN '{urn}'")
+    return raw
+
+
+def _emit_vault_read_audit(
+    policy: SecurityPolicy,
+    ctx: AccessContext,
+    *,
+    target_ref: str,
+    res_path: str,
+    decision: str,
+    matched_rule: str,
+    reason: str,
+    commissioned_by: Any,
+    run_id: str | None,
+    at_us: int | None,
+) -> None:
+    """Emit a standardized URN read audit event via the backing `SecurityPolicy`."""
+    policy._emit_audit(
+        ctx,
+        target_kind="urn",
+        target_ref=target_ref,
+        target_path=res_path,
+        action="read",
+        decision=decision,
+        matched_rule=matched_rule,
+        reason=reason,
+        commissioned_by=commissioned_by,
+        run_id=run_id,
+        at_us=at_us,
+    )
+
+
 class UrnVault:
     """Content-addressed blob store separating sensitive URN payloads from the index with full read-access auditing."""
 
@@ -112,46 +227,29 @@ class UrnVault:
         commissioned_by = meta.get("commissioned_by")
         sensitivity = meta.get("sensitivity", "restricted")
         res_path = meta.get("res_path") or res_prefix_path(urn)
-        allowed_p = set(meta.get("allowed_principals") or ())
-        allowed_r = set(meta.get("allowed_roles") or ())
-        allowed_g = set(meta.get("allowed_groups") or ())
-        recipients = set(meta.get("recipients") or ())
+        allowed_p, allowed_r, allowed_g, recipients = _extract_vault_acl(meta)
 
         # Explicit policy DENY always overrides vault-level grants!
-        for rule in self.policy.rules:
-            if rule.target == "urn" and rule.matches(urn, normalized_path=res_path):
-                denied, why = rule.explicitly_denies(ctx)
-                if denied:
-                    self.policy._emit_audit(
-                        ctx,
-                        target_kind="urn",
-                        target_ref=_redacted_token("urn", urn),
-                        target_path=res_path,
-                        action="read",
-                        decision="DENY",
-                        matched_rule=rule.label,
-                        reason=why,
-                        commissioned_by=commissioned_by,
-                        run_id=run_id,
-                        at_us=at_us,
-                    )
-                    raise AccessDeniedError(f"principal '{ctx.principal}' explicitly denied access to URN '{urn}'")
-
-        recipient_grant = bool(
-            recipients
-            and (
-                ctx.principal in recipients
-                or f"user:{ctx.principal}" in recipients
-                or any(f"group:{g}" in recipients or g in recipients for g in ctx.groups)
-                or any(f"role:{r}" in recipients or r in recipients for r in ctx.roles)
+        explicit_deny = _find_explicit_urn_deny(self.policy, urn, res_path, ctx)
+        if explicit_deny is not None:
+            rule_label, why = explicit_deny
+            _emit_vault_read_audit(
+                self.policy,
+                ctx,
+                target_ref=_redacted_token("urn", urn),
+                res_path=res_path,
+                decision="DENY",
+                matched_rule=rule_label,
+                reason=why,
+                commissioned_by=commissioned_by,
+                run_id=run_id,
+                at_us=at_us,
             )
-        )
-        explicit_grant = (
-            (owner and ctx.principal == owner)
-            or ctx.principal in allowed_p
-            or bool(allowed_r and not allowed_r.isdisjoint(ctx.roles))
-            or bool(allowed_g and not allowed_g.isdisjoint(ctx.groups))
-            or recipient_grant
+            raise AccessDeniedError(f"principal '{ctx.principal}' explicitly denied access to URN '{urn}'")
+
+        recipient_grant = _matches_vault_recipient(recipients, ctx)
+        explicit_grant = _has_explicit_vault_grant(
+            owner, allowed_p, allowed_r, allowed_g, recipient_grant, ctx
         )
         ok_policy, _, rule_reason = self.policy._evaluate(
             target="urn",
@@ -161,15 +259,12 @@ class UrnVault:
             ctx=ctx,
             owner_principal=owner,
         )
-        has_narrow_acl = bool(allowed_p or allowed_r or allowed_g or recipients)
-        allowed = explicit_grant or (ok_policy and not has_narrow_acl)
-        if not allowed:
-            self.policy._emit_audit(
+        if not _is_vault_access_allowed(explicit_grant, ok_policy, (allowed_p, allowed_r, allowed_g, recipients)):
+            _emit_vault_read_audit(
+                self.policy,
                 ctx,
-                target_kind="urn",
                 target_ref=_redacted_token("urn", urn),
-                target_path=res_path,
-                action="read",
+                res_path=res_path,
                 decision="DENY",
                 matched_rule=rule_reason.split(":", 1)[0],
                 reason="vault_acl_denied",
@@ -179,19 +274,18 @@ class UrnVault:
             )
             raise AccessDeniedError(f"principal '{ctx.principal}' denied access to URN '{urn}'")
 
-        blob_path = self.blobs_dir / meta["sha256"]
-        raw = blob_path.read_bytes()
-        if compute_ni_sha256(raw) != meta["digest"]:
-            raise ValueError(f"integrity mismatch for URN '{urn}'")
-
-        self.policy._emit_audit(
+        raw = _load_verified_blob(self.blobs_dir, urn, meta)
+        _emit_vault_read_audit(
+            self.policy,
             ctx,
-            target_kind="urn",
             target_ref=urn,
-            target_path=res_path,
-            action="read",
+            res_path=res_path,
             decision="ALLOW",
-            matched_rule="vault:recipient" if recipient_grant else ("vault:explicit" if explicit_grant else rule_reason.split(":", 1)[0]),
+            matched_rule=_resolve_vault_allow_rule(
+                recipient_grant=recipient_grant,
+                explicit_grant=explicit_grant,
+                rule_reason=rule_reason,
+            ),
             reason="ok",
             commissioned_by=commissioned_by,
             run_id=run_id,

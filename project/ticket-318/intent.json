@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-318",
+  "summary": "refactor(delegation): decompose _validate_schema_value constraint helpers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-318/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/delegation_runtime.py",
+    "tests/test_delegation_runtime_schema_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "1415e575ec4eb71efb81e6404d2aa4988db4f39d",
+    "outcome": "Decompose _validate_schema_value in src/urtlog/delegation_runtime.py into type, const/enum, numeric-bound, and credential-reference helpers (_validate_schema_value AST CC == 1, every new helper AST CC <= 7) with helper unit tests in tests/test_delegation_runtime_schema_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to ArgumentConstraintError messages or fail-closed credential reference validation.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _SCHEMA_SIMPLE_TYPES, _validate_schema_string, _validate_schema_numeric_type, _validate_schema_type, _validate_schema_const_enum, _validate_schema_numeric_bounds, and _validate_credential_prop above _validate_schema_value.",
+      "components": [
+        {
+          "name": "urtlog-schema-validator",
+          "paths": [
+            "src/urtlog/delegation_runtime.py",
+            "tests/test_delegation_runtime_schema_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-318 commit; changes are confined to src/urtlog/delegation_runtime.py and tests/test_delegation_runtime_schema_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_delegation_runtime_schema_helpers.py tests/test_delegation_runtime.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of _validate_schema_value == 1 and all helpers <= 7; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 1415e575ec4eb71efb81e6404d2aa4988db4f39d",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

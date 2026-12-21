@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-298",
+  "summary": "Decompose stream_import_jsonl into checkpoint, decode, and quarantine helpers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-298/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/jsonl_stream.py",
+    "tests/test_jsonl_stream_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "397c2b8cb08c58216b6e6698e5b93b3de7264d0e",
+    "outcome": "Decompose stream_import_jsonl in src/urtlog/jsonl_stream.py into checkpoint, decode, validation, quarantine, and stream-loop helpers (stream_import_jsonl AST CC <= 6, every new helper AST CC <= 10) with helper unit coverage in tests/test_jsonl_stream_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to JSONL streaming import, checkpoint resume, or quarantine reports.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _validate_sha256_hex, _validate_import_args, _checksum_mismatch_report, _load_import_checkpoint, _write_import_checkpoint, _drain_oversized_line, _decode_and_validate_jsonl_line, _record_import_quarantine, _apply_parsed_jsonl_line, _process_import_line, and _run_import_stream_loop above stream_import_jsonl.",
+      "components": [
+        {
+          "name": "urtlog-jsonl-stream",
+          "paths": [
+            "src/urtlog/jsonl_stream.py",
+            "tests/test_jsonl_stream_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-298 commit; changes are confined to src/urtlog/jsonl_stream.py and tests/test_jsonl_stream_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_jsonl_stream_helpers.py tests/test_jsonl_stream.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of stream_import_jsonl <= 6 and all new helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 397c2b8cb08c58216b6e6698e5b93b3de7264d0e",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

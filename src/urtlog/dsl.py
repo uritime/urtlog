@@ -631,6 +631,103 @@ def _resolve_record_event_id(
     return f"evt-{hashlib.sha256(basis).hexdigest()[:16]}"
 
 
+_INTENT_STATUSES = frozenset({"planned", "canceled"})
+_KIND_STATUS_SETS: dict[str, frozenset[str]] = {
+    "intent": _INTENT_STATUSES,
+    "template": _TEMPLATE_STATUSES,
+    "trigger": _TRIGGER_STATUSES,
+    "sensor": _SENSOR_STATUSES,
+    "contract": _CONTRACT_STATUSES,
+}
+_LOG_STATUS_TO_STAGE: dict[str, str] = {
+    "started": "started",
+    "awaiting_human": "awaiting_human",
+    "approved": "human_decided",
+    "rejected": "human_decided",
+    "deployed": "deployed",
+}
+
+
+def _validate_record_kind_status(kind: str, status: str, sensitivity: str) -> None:
+    if kind not in VALID_KINDS:
+        raise ValueError(f"invalid kind: {kind}")
+    if status not in VALID_STATUSES:
+        raise ValueError(f"invalid status: {status}")
+    if sensitivity not in VALID_SENSITIVITIES:
+        raise ValueError(f"invalid sensitivity: {sensitivity}")
+    if kind == "intent" and status not in _INTENT_STATUSES:
+        raise ValueError("intent records must have status 'planned' or 'canceled'")
+    allowed_statuses = _KIND_STATUS_SETS.get(kind)
+    if allowed_statuses is not None and status not in allowed_statuses:
+        raise ValueError(f"{kind} records require status in {sorted(allowed_statuses)}, got: {status}")
+
+
+def _normalize_record_contract_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(metadata.get("contract"), dict):
+        raise ValueError("contract records require metadata['contract']")
+    updated = dict(metadata)
+    updated["contract"] = normalize_contract_metadata(updated["contract"])
+    return updated
+
+
+def _infer_record_stage(kind: str, status: str) -> str:
+    if kind == "intent":
+        return "commissioned"
+    if kind == "template":
+        return "defined"
+    if kind == "trigger":
+        return "fired" if status == "fired" else "armed"
+    if kind == "sensor":
+        return "observed"
+    if kind == "contract":
+        if status in {"superseded", "revoked", "expired", "canceled"}:
+            return "completed"
+        return "ratified" if status == "active" else "defined"
+    return _LOG_STATUS_TO_STAGE.get(status, "completed")
+
+
+def _resolve_record_stage_and_log_type(kind: str, status: str, stage: str | None, log_type: str) -> str:
+    resolved_stage = _infer_record_stage(kind, status) if stage is None else stage
+    if resolved_stage not in VALID_STAGES:
+        raise ValueError(f"invalid stage: {resolved_stage}")
+    if log_type not in VALID_LOG_TYPES:
+        raise ValueError(f"invalid log_type: {log_type}")
+    return resolved_stage
+
+
+def _default_record_custody(
+    custody: Custody | None,
+    *,
+    owner_principal: str | None,
+    actor: str,
+) -> Custody:
+    if custody is not None:
+        return custody
+    return Custody(
+        commissioned_by=owner_principal or actor,
+        executed_by=actor,
+    )
+
+
+def _derive_record_call_path(
+    event_id: str,
+    stage: str,
+    *,
+    parent_run_id: str | None,
+    causation_id: str | None,
+    run_id: str | None,
+) -> str:
+    if parent_run_id and run_id:
+        return f"/{parent_run_id}/{run_id}/{stage}"
+    if causation_id and run_id:
+        return f"/{causation_id}/{run_id}/{stage}"
+    if causation_id:
+        return f"/{causation_id}/{event_id}"
+    if run_id:
+        return f"/{run_id}/{stage}"
+    return f"/{event_id}"
+
+
 @dataclass(frozen=True)
 class UrtEventRecord:
     """Canonical 4-tuple temporal event or planned DSL operation with prefix families, lifecycle stage, and custody."""
@@ -659,77 +756,30 @@ class UrtEventRecord:
     custody: Custody | None = None
 
     def __post_init__(self) -> None:
-        if self.kind not in VALID_KINDS:
-            raise ValueError(f"invalid kind: {self.kind}")
-        if self.status not in VALID_STATUSES:
-            raise ValueError(f"invalid status: {self.status}")
-        if self.sensitivity not in VALID_SENSITIVITIES:
-            raise ValueError(f"invalid sensitivity: {self.sensitivity}")
-        if self.kind == "intent" and self.status not in {"planned", "canceled"}:
-            raise ValueError("intent records must have status 'planned' or 'canceled'")
-        if self.kind == "template" and self.status not in _TEMPLATE_STATUSES:
-            raise ValueError(f"template records require status in {sorted(_TEMPLATE_STATUSES)}, got: {self.status}")
-        if self.kind == "trigger" and self.status not in _TRIGGER_STATUSES:
-            raise ValueError(f"trigger records require status in {sorted(_TRIGGER_STATUSES)}, got: {self.status}")
-        if self.kind == "sensor" and self.status not in _SENSOR_STATUSES:
-            raise ValueError(f"sensor records require status in {sorted(_SENSOR_STATUSES)}, got: {self.status}")
+        _validate_record_kind_status(self.kind, self.status, self.sensitivity)
         if self.kind == "contract":
-            if self.status not in _CONTRACT_STATUSES:
-                raise ValueError(f"contract records require status in {sorted(_CONTRACT_STATUSES)}, got: {self.status}")
-            if not isinstance(self.metadata.get("contract"), dict):
-                raise ValueError("contract records require metadata['contract']")
-            metadata = dict(self.metadata)
-            metadata["contract"] = normalize_contract_metadata(metadata["contract"])
-            object.__setattr__(self, "metadata", metadata)
+            object.__setattr__(self, "metadata", _normalize_record_contract_metadata(self.metadata))
+        resolved_stage = _resolve_record_stage_and_log_type(self.kind, self.status, self.stage, self.log_type)
         if self.stage is None:
-            if self.kind == "intent":
-                inferred = "commissioned"
-            elif self.kind == "template":
-                inferred = "defined"
-            elif self.kind == "trigger":
-                inferred = "fired" if self.status == "fired" else "armed"
-            elif self.kind == "sensor":
-                inferred = "observed"
-            elif self.kind == "contract":
-                inferred = (
-                    "completed" if self.status in {"superseded", "revoked", "expired", "canceled"}
-                    else "ratified" if self.status == "active"
-                    else "defined"
-                )
-            else:
-                inferred = (
-                    "started" if self.status == "started"
-                    else "awaiting_human" if self.status == "awaiting_human"
-                    else "human_decided" if self.status in {"approved", "rejected"}
-                    else "deployed" if self.status == "deployed"
-                    else "completed"
-                )
-            object.__setattr__(self, "stage", inferred)
-        if self.stage not in VALID_STAGES:
-            raise ValueError(f"invalid stage: {self.stage}")
-        if self.log_type not in VALID_LOG_TYPES:
-            raise ValueError(f"invalid log_type: {self.log_type}")
+            object.__setattr__(self, "stage", resolved_stage)
         if self.custody is None:
             object.__setattr__(
                 self,
                 "custody",
-                Custody(
-                    commissioned_by=self.owner_principal or self.actor,
-                    executed_by=self.actor,
-                ),
+                _default_record_custody(self.custody, owner_principal=self.owner_principal, actor=self.actor),
             )
         if self.call_path is None:
-            if self.parent_run_id and self.run_id:
-                derived_path = f"/{self.parent_run_id}/{self.run_id}/{self.stage}"
-            elif self.causation_id and self.run_id:
-                derived_path = f"/{self.causation_id}/{self.run_id}/{self.stage}"
-            elif self.causation_id:
-                derived_path = f"/{self.causation_id}/{self.event_id}"
-            elif self.run_id:
-                derived_path = f"/{self.run_id}/{self.stage}"
-            else:
-                derived_path = f"/{self.event_id}"
-            object.__setattr__(self, "call_path", derived_path)
+            object.__setattr__(
+                self,
+                "call_path",
+                _derive_record_call_path(
+                    self.event_id,
+                    resolved_stage,
+                    parent_run_id=self.parent_run_id,
+                    causation_id=self.causation_id,
+                    run_id=self.run_id,
+                ),
+            )
 
     @property
     def time_path(self) -> str:

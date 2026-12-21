@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-308",
+  "summary": "Decompose parse_dsl_line into clause and metadata helpers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-308/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/dsl.py",
+    "tests/test_dsl_parse_line_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "5bb4575ae48e74873d4d7be933edca72a3996e81",
+    "outcome": "Decompose parse_dsl_line in src/urtlog/dsl.py into header/block parsing, URT clause parsing, contract metadata parsing, custody building, event ID derivation, and metadata/summary resolution helpers (parse_dsl_line AST CC <= 5, every new helper AST CC <= 10) with helper unit tests in tests/test_dsl_parse_line_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to DSL parsing, validation errors, custody defaults, or deterministic event ID derivation.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _PROACTIVE_AT_TOKENS, _DSL_RESERVED_META_KEYS, and 10 focused helpers above parse_dsl_line in src/urtlog/dsl.py.",
+      "components": [
+        {
+          "name": "urtlog-dsl-parse-line",
+          "paths": [
+            "src/urtlog/dsl.py",
+            "tests/test_dsl_parse_line_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-308 commit; changes are confined to src/urtlog/dsl.py and tests/test_dsl_parse_line_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_dsl_parse_line_helpers.py tests/test_dsl_post_init_helpers.py tests/test_dsl_from_dict_helpers.py tests/test_dsl_registry.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of parse_dsl_line <= 5 and all helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 5bb4575ae48e74873d4d7be933edca72a3996e81",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

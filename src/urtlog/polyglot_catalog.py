@@ -55,6 +55,109 @@ def _paxlet_effects_from_permissions(perms: dict[str, Any]) -> tuple[str, ...]:
     return tuple(effects) if effects else ("pure",)
 
 
+_DOCKURI_LANGUAGES = frozenset({"python", "node", "rust", "shell", "service"})
+
+
+def _load_dockuri_sqlite_operations(path: Path) -> list[dict[str, Any]]:
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        tables = {
+            row["name"]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        table = "operations" if "operations" in tables else ("procedures" if "procedures" in tables else None)
+        if not table:
+            return []
+        return [dict(row) for row in conn.execute(f"SELECT * FROM {table}").fetchall()]
+    finally:
+        conn.close()
+
+
+def _load_dockuri_json_operations(path: Path) -> list[dict[str, Any]]:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict)]
+    if isinstance(raw, dict):
+        items = raw.get("operations") or raw.get("procedures") or ()
+        return [item for item in items if isinstance(item, dict)]
+    return []
+
+
+def _load_dockuri_operations(path: Path) -> list[dict[str, Any]]:
+    if path.suffix in {".sqlite", ".sqlite3", ".db"}:
+        return _load_dockuri_sqlite_operations(path)
+    return _load_dockuri_json_operations(path)
+
+
+def _parse_dockuri_advisory_permissions(op: dict[str, Any]) -> tuple[str, ...] | None:
+    if "advisory_permissions" not in op:
+        return None
+    memberships = op["advisory_permissions"]
+    if not isinstance(memberships, list) or not memberships:
+        raise ValueError("Dockuri advisory_permissions must be a nonempty list of membership names")
+    if not all(isinstance(name, str) and name and name == name.strip() for name in memberships):
+        raise ValueError("Dockuri advisory_permissions must be a nonempty list of membership names")
+    return tuple(memberships)
+
+
+def _parse_dockuri_admission_owner(op: dict[str, Any]) -> str | None:
+    if "admission_owner" not in op or op["admission_owner"] is None:
+        return None
+    raw_owner = op["admission_owner"]
+    if not isinstance(raw_owner, str) or not raw_owner.strip() or raw_owner != raw_owner.strip():
+        raise ValueError("Dockuri admission_owner must be a nonempty trimmed string")
+    return raw_owner
+
+
+def _parse_dockuri_proposal_binding(
+    op: dict[str, Any],
+    advisory_permissions: tuple[str, ...] | None,
+) -> tuple[bool, str | None]:
+    raw_proposal = op.get("proposal_only", False)
+    if not isinstance(raw_proposal, bool):
+        raise ValueError("Dockuri proposal_only must be a boolean")
+    admission_owner = _parse_dockuri_admission_owner(op)
+    if raw_proposal and (admission_owner is None or advisory_permissions is None):
+        raise ValueError("Dockuri proposal_only bindings require admission_owner and advisory_permissions")
+    if admission_owner is not None and not raw_proposal:
+        raise ValueError("Dockuri admission_owner is only valid for proposal_only bindings")
+    return raw_proposal, admission_owner
+
+
+def _resolve_dockuri_entrypoint_and_lang(op: dict[str, Any], registry_dir: Path) -> tuple[Path | None, str]:
+    entry_raw = op.get("entry") or op.get("entrypoint") or op.get("script")
+    entrypoint = (registry_dir / str(entry_raw)).resolve() if entry_raw else None
+    lang = str(op.get("language") or op.get("runtime") or "python").lower()
+    if lang not in _DOCKURI_LANGUAGES:
+        lang = "python"
+    return entrypoint, lang
+
+
+def _build_dockuri_capability(op: dict[str, Any], registry_dir: Path) -> ResolvedCapability | None:
+    uri = str(op.get("uri") or "").strip()
+    if not uri:
+        return None
+    entrypoint, lang = _resolve_dockuri_entrypoint_and_lang(op, registry_dir)
+    effects = _normalize_effects(op.get("effects"))
+    advisory_permissions = _parse_dockuri_advisory_permissions(op)
+    proposal_only, admission_owner = _parse_dockuri_proposal_binding(op, advisory_permissions)
+    return ResolvedCapability(
+        uri=uri,
+        runtime="dockuri",
+        language=lang,
+        target=str(entrypoint or op.get("target") or uri),
+        effects=effects,
+        required_permissions=("dockuri:call",),
+        entrypoint=entrypoint,
+        version=str(op.get("version") or "") or None,
+        metadata={"status": op.get("status", "declared")},
+        advisory_permissions=advisory_permissions,
+        proposal_only=proposal_only,
+        admission_owner=admission_owner,
+    )
+
+
 class PolyglotUriCatalog:
     """Resolve `proc://`, `urn:paxlet:...`, `paxlet://`, `taskand://`, and `file://` addresses without ambient execution."""
 
@@ -159,79 +262,12 @@ class PolyglotUriCatalog:
         an advisory-only binding that cannot resolve for execution.
         """
         path = Path(registry_path).resolve()
-        operations: list[dict[str, Any]] = []
-        if path.suffix in {".sqlite", ".sqlite3", ".db"}:
-            conn = sqlite3.connect(path)
-            conn.row_factory = sqlite3.Row
-            try:
-                tables = {
-                    row["name"]
-                    for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-                }
-                table = "operations" if "operations" in tables else ("procedures" if "procedures" in tables else None)
-                if table:
-                    for row in conn.execute(f"SELECT * FROM {table}").fetchall():
-                        operations.append(dict(row))
-            finally:
-                conn.close()
-        else:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(raw, list):
-                operations = [item for item in raw if isinstance(item, dict)]
-            elif isinstance(raw, dict):
-                operations = [
-                    item for item in (raw.get("operations") or raw.get("procedures") or ()) if isinstance(item, dict)
-                ]
-
         registered = 0
-        for op in operations:
-            uri = str(op.get("uri") or "").strip()
-            if not uri:
+        for op in _load_dockuri_operations(path):
+            cap = _build_dockuri_capability(op, path.parent)
+            if cap is None:
                 continue
-            entry_raw = op.get("entry") or op.get("entrypoint") or op.get("script")
-            entrypoint = (path.parent / str(entry_raw)).resolve() if entry_raw else None
-            lang = str(op.get("language") or op.get("runtime") or "python").lower()
-            if lang not in {"python", "node", "rust", "shell", "service"}:
-                lang = "python"
-            effects = _normalize_effects(op.get("effects"))
-            advisory_permissions = None
-            if "advisory_permissions" in op:
-                memberships = op["advisory_permissions"]
-                if not isinstance(memberships, list) or not memberships or not all(
-                    isinstance(name, str) and name and name == name.strip() for name in memberships
-                ):
-                    raise ValueError("Dockuri advisory_permissions must be a nonempty list of membership names")
-                advisory_permissions = tuple(memberships)
-            raw_proposal = op.get("proposal_only", False)
-            if not isinstance(raw_proposal, bool):
-                raise ValueError("Dockuri proposal_only must be a boolean")
-            proposal_only = raw_proposal
-            admission_owner: str | None = None
-            if "admission_owner" in op and op["admission_owner"] is not None:
-                raw_owner = op["admission_owner"]
-                if not isinstance(raw_owner, str) or not raw_owner.strip() or raw_owner != raw_owner.strip():
-                    raise ValueError("Dockuri admission_owner must be a nonempty trimmed string")
-                admission_owner = raw_owner
-            if proposal_only and (admission_owner is None or advisory_permissions is None):
-                raise ValueError("Dockuri proposal_only bindings require admission_owner and advisory_permissions")
-            if admission_owner is not None and not proposal_only:
-                raise ValueError("Dockuri admission_owner is only valid for proposal_only bindings")
-            self.register(
-                ResolvedCapability(
-                    uri=uri,
-                    runtime="dockuri",
-                    language=lang,
-                    target=str(entrypoint or op.get("target") or uri),
-                    effects=effects,
-                    required_permissions=("dockuri:call",),
-                    entrypoint=entrypoint,
-                    version=str(op.get("version") or "") or None,
-                    metadata={"status": op.get("status", "declared")},
-                    advisory_permissions=advisory_permissions,
-                    proposal_only=proposal_only,
-                    admission_owner=admission_owner,
-                )
-            )
+            self.register(cap)
             registered += 1
         return registered
 

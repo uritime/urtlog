@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from collections import defaultdict, deque
+from collections import deque
 from contextlib import closing
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -184,6 +184,73 @@ def urt_bus_subject(
     return f"{prefix}.{_tok(tenant)}.{lane_mode}.{context}.{action}"
 
 
+_URT_MODE_LANES = {
+    "plan": ("urt_plan", LanePriority.P2_FACT),
+    "template": ("urt_template", LanePriority.P3_CONTROL),
+    "trigger": ("urt_trigger", LanePriority.P1_COMMAND),
+}
+
+
+def _extract_mesh_payload_parts(payload: dict[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return {}, {}
+    rec = payload.get("record") if isinstance(payload.get("record"), dict) else payload
+    env = payload.get("envelope") if isinstance(payload.get("envelope"), dict) else {}
+    return rec, env
+
+
+def _extract_mesh_alarm_signals(rec: dict[str, Any], env: dict[str, Any]) -> tuple[Any, str, str]:
+    meta = env.get("meta") if isinstance(env.get("meta"), dict) else {}
+    tier = rec.get("tier") if rec.get("tier") is not None else meta.get("tier")
+    log_type = str(rec.get("log_type") or rec.get("logType") or "").lower()
+    ev_type = str(rec.get("eventType") or env.get("eventType") or "").lower()
+    return tier, log_type, ev_type
+
+
+def _is_mesh_alarm(subject: str, rec: dict[str, Any], env: dict[str, Any], *, urgent: bool) -> bool:
+    tier, log_type, ev_type = _extract_mesh_alarm_signals(rec, env)
+    return bool(
+        urgent
+        or tier == 2
+        or log_type == "security"
+        or ev_type.startswith("anomaly.")
+        or ".anomaly." in subject
+        or ".sys.mesh." in subject
+    )
+
+
+def _classify_simple_mesh_head(head: str, *, is_alarm: bool, urgent: bool) -> tuple[str, LanePriority] | None:
+    if head in ("tlm", "tlml"):
+        lane = "telemetry_local" if head == "tlml" else "telemetry"
+        return lane, (LanePriority.P0_ALARM if urgent else LanePriority.P5_TELEMETRY)
+    if head == "poa":
+        return "poa_rpc", (LanePriority.P0_ALARM if is_alarm else LanePriority.P1_COMMAND)
+    if head == "urtl":
+        return "urt_local", (LanePriority.P0_ALARM if is_alarm else LanePriority.P2_FACT)
+    return None
+
+
+def _classify_mesh_control_lane(parts: list[str], *, is_alarm: bool, urgent: bool) -> tuple[str, LanePriority]:
+    sub = parts[2] if len(parts) >= 3 else ""
+    if sub == "intake":
+        return "device_intake", (LanePriority.P0_ALARM if is_alarm else LanePriority.P1_COMMAND)
+    if sub == "replay":
+        return "mesh_replay", LanePriority.P4_BACKFILL
+    return "mesh_control", (LanePriority.P0_ALARM if urgent else LanePriority.P3_CONTROL)
+
+
+def _classify_urt_lane(parts: list[str], rec: dict[str, Any], *, is_alarm: bool) -> tuple[str, LanePriority]:
+    mode = parts[2] if len(parts) >= 3 else "log"
+    if mode in _URT_MODE_LANES:
+        lane, normal_prio = _URT_MODE_LANES[mode]
+        return lane, (LanePriority.P0_ALARM if is_alarm else normal_prio)
+    if mode == "sensor":
+        rec_status = str(rec.get("status") or "").lower()
+        alarm = is_alarm or rec_status in {"alert", "critical"}
+        return "urt_sensor", (LanePriority.P0_ALARM if alarm else LanePriority.P5_TELEMETRY)
+    return "urt_log", (LanePriority.P0_ALARM if is_alarm else LanePriority.P2_FACT)
+
+
 def classify_mesh_subject(
     subject: str,
     *,
@@ -195,54 +262,15 @@ def classify_mesh_subject(
     if not parts:
         raise ValueError("mesh subject must be non-empty")
     head = parts[0]
-
-    rec: dict[str, Any] = {}
-    env: dict[str, Any] = {}
-    if isinstance(payload, dict):
-        rec = payload.get("record") if isinstance(payload.get("record"), dict) else payload
-        env = payload.get("envelope") if isinstance(payload.get("envelope"), dict) else {}
-
-    meta = env.get("meta") if isinstance(env.get("meta"), dict) else {}
-    tier = rec.get("tier") if rec.get("tier") is not None else meta.get("tier")
-    log_type = str(rec.get("log_type") or rec.get("logType") or "").lower()
-    ev_type = str(rec.get("eventType") or env.get("eventType") or "").lower()
-    is_alarm = bool(
-        urgent
-        or tier == 2
-        or log_type == "security"
-        or ev_type.startswith("anomaly.")
-        or ".anomaly." in subject
-        or ".sys.mesh." in subject
-    )
-
-    if head in ("tlm", "tlml"):
-        lane = "telemetry_local" if head == "tlml" else "telemetry"
-        return lane, (LanePriority.P0_ALARM if urgent else LanePriority.P5_TELEMETRY)
-    if head == "poa":
-        return "poa_rpc", (LanePriority.P0_ALARM if is_alarm else LanePriority.P1_COMMAND)
+    rec, env = _extract_mesh_payload_parts(payload)
+    is_alarm = _is_mesh_alarm(subject, rec, env, urgent=urgent)
+    simple = _classify_simple_mesh_head(head, is_alarm=is_alarm, urgent=urgent)
+    if simple is not None:
+        return simple
     if head == "mesh":
-        sub = parts[2] if len(parts) >= 3 else ""
-        if sub == "intake":
-            return "device_intake", (LanePriority.P0_ALARM if is_alarm else LanePriority.P1_COMMAND)
-        if sub == "replay":
-            return "mesh_replay", LanePriority.P4_BACKFILL
-        return "mesh_control", (LanePriority.P0_ALARM if urgent else LanePriority.P3_CONTROL)
-    if head == "urtl":
-        return "urt_local", (LanePriority.P0_ALARM if is_alarm else LanePriority.P2_FACT)
+        return _classify_mesh_control_lane(parts, is_alarm=is_alarm, urgent=urgent)
     if head == "urt":
-        mode = parts[2] if len(parts) >= 3 else "log"
-        rec_status = str(rec.get("status") or "").lower()
-        if mode == "plan":
-            return "urt_plan", (LanePriority.P0_ALARM if is_alarm else LanePriority.P2_FACT)
-        if mode == "template":
-            return "urt_template", (LanePriority.P0_ALARM if is_alarm else LanePriority.P3_CONTROL)
-        if mode == "trigger":
-            return "urt_trigger", (LanePriority.P0_ALARM if is_alarm else LanePriority.P1_COMMAND)
-        if mode == "sensor":
-            return "urt_sensor", (
-                LanePriority.P0_ALARM if (is_alarm or rec_status in {"alert", "critical"}) else LanePriority.P5_TELEMETRY
-            )
-        return "urt_log", (LanePriority.P0_ALARM if is_alarm else LanePriority.P2_FACT)
+        return _classify_urt_lane(parts, rec, is_alarm=is_alarm)
     raise ValueError(f"unknown mesh subject lane: {subject!r}")
 
 

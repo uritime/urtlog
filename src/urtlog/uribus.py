@@ -572,7 +572,10 @@ class UriBus:
         roles: Iterable[str] = (), tenant: str | None = None, idempotency_key: str | None = None,
         sensitivity: str | None = None, placement_mode: str | None = None, causation_id: str | None = None,
         parent_run_id: str | None = None, plan_only: bool = False, _remote_hop: bool = False,
+        requires_explicit_execution: bool = False,
     ) -> dict[str, Any]:
+        if requires_explicit_execution and not plan_only:
+            raise ValueError("the explicit execution policy requires a plan-only request")
         op_uri = uri if isinstance(uri, OperationUri) else OperationUri.parse(uri)
         eff_tenant, args = tenant or self.tenant, dict(arguments or {})
         enforce_inline_payload_limit(args, max_bytes=self.max_args_bytes)
@@ -590,6 +593,7 @@ class UriBus:
                 eff_sens=eff_sens, eff_place=eff_place, idempotency_key=idempotency_key, idem_id=idem_id,
                 input_digest=input_digest, sensitivity=sensitivity, placement_mode=placement_mode,
                 causation_id=causation_id, parent_run_id=parent_run_id, plan_only=plan_only, _remote_hop=_remote_hop,
+                requires_explicit_execution=requires_explicit_execution,
             )
 
     def _dispatch_call(
@@ -598,6 +602,7 @@ class UriBus:
         idempotency_key: str | None, idem_id: str | None, input_digest: str,
         sensitivity: str | None, placement_mode: str | None, causation_id: str | None,
         parent_run_id: str | None, plan_only: bool, _remote_hop: bool,
+        requires_explicit_execution: bool = False,
     ) -> dict[str, Any]:
         if handler is None and not _remote_hop and self.transport is not None and not plan_only:
             fwd = {"uri": op_uri.raw, "arguments": args, "actor": actor, "roles": list(roles), "tenant": eff_tenant, "idempotency_key": idempotency_key, "sensitivity": sensitivity, "placement_mode": placement_mode, "causation_id": causation_id, "parent_run_id": parent_run_id}
@@ -623,7 +628,14 @@ class UriBus:
             return replayed
         command_id = uuid.uuid4().hex
         plan_id = f"uribus-plan-{command_id[:16]}"
-        plan_rec = UrtEventRecord(event_id=plan_id, kind="intent", source="uribus", urt=UrtTime(at_us=_now_us()), uri=op_uri, status="planned", stage="commissioned", actor=actor, sensitivity=eff_sens, owner_principal=actor, causation_id=causation_id, run_id=command_id, parent_run_id=parent_run_id or command_id, summary=f"PLAN {op_uri.raw}", metadata={"tenant": eff_tenant, "arguments": args, "roles": list(roles), "idempotency_key": idempotency_key, "idem_id": idem_id, "input_digest": input_digest, "placement_mode": eff_place}, custody=Custody(commissioned_by=actor, executed_by=f"uribus:{self.node_id}"))
+        metadata = {
+            "tenant": eff_tenant, "arguments": args, "roles": list(roles),
+            "idempotency_key": idempotency_key, "idem_id": idem_id,
+            "input_digest": input_digest, "placement_mode": eff_place,
+        }
+        if requires_explicit_execution:
+            metadata["requires_explicit_execution"] = True
+        plan_rec = UrtEventRecord(event_id=plan_id, kind="intent", source="uribus", urt=UrtTime(at_us=_now_us()), uri=op_uri, status="planned", stage="commissioned", actor=actor, sensitivity=eff_sens, owner_principal=actor, causation_id=causation_id, run_id=command_id, parent_run_id=parent_run_id or command_id, summary=f"PLAN {op_uri.raw}", metadata=metadata, custody=Custody(commissioned_by=actor, executed_by=f"uribus:{self.node_id}"))
         cmd_env = self._command_for_plan(plan_rec, eff_tenant)
         ephemeral_if = handler.get("ephemeral_if") if handler is not None else None
         if ephemeral_if is not None and idem_id is None and not plan_only and not _remote_hop:
@@ -673,6 +685,11 @@ class UriBus:
                     saved = self.store.get_record(claim.plan_event_id)
                 if saved is None:
                     raise UriBusConflictError("IDEMPOTENCY_EXPIRED", "idempotency key refers to a retained reservation without its event")
+                if requires_explicit_execution and saved.metadata.get("requires_explicit_execution") is not True:
+                    raise UriBusConflictError(
+                        "EXPLICIT_EXECUTION_POLICY_MISMATCH",
+                        "the existing plan uses a different execution policy",
+                    )
                 plan_rec, cmd_env = saved, self._command_for_plan(saved, eff_tenant)
         if plan_only:
             return {"schema": URIBUS_SCHEMA, "ok": True, "status": "planned", "uri": op_uri.raw, "tenant": eff_tenant, "command_id": plan_rec.run_id, "plan_event_id": plan_rec.event_id, "node": self.node_id, "replayed": plan_rec.event_id != plan_id}
@@ -729,6 +746,7 @@ class UriBus:
             unsettled, recovered, skipped_unauthorized, skipped_details = [], [], [], []
             caller_roles = set(ctx.roles)
             skipped_claims: dict[str, str] = {}
+            requires_explicit_execution: list[str] = []
             for row in reversed(plans):
                 pid = str(row["event_id"])
                 if pid in settled: continue
@@ -736,7 +754,16 @@ class UriBus:
                 row_tenant = str(meta.get("tenant") or self.tenant)
                 if tenant and row_tenant != tenant: continue
                 unsettled.append({"event_id": pid, "uri": row["uri"]["raw"], "tenant": row_tenant, "run_id": row.get("run_id")})
-                if not reexecute or (plan_rec := self.store.get_record(pid)) is None or (handler := self._match_handler(plan_rec.uri.raw)) is None: continue
+                if meta.get("requires_explicit_execution") is True:
+                    requires_explicit_execution.append(pid)
+                    continue
+                if not reexecute or (plan_rec := self.store.get_record(pid)) is None:
+                    continue
+                if plan_rec.metadata.get("requires_explicit_execution") is True:
+                    requires_explicit_execution.append(pid)
+                    continue
+                if (handler := self._match_handler(plan_rec.uri.raw)) is None:
+                    continue
                 if not recovery_grant_allowed(ctx, owner_principal=plan_rec.owner_principal, handler_roles=handler["roles"]):
                     skipped_unauthorized.append(pid)
                     skipped_details.append({"event_id": pid, "uri": plan_rec.uri.raw, "tenant": row_tenant, "owner_principal": plan_rec.owner_principal, "reason": "recovery_grant_denied"})
@@ -768,6 +795,7 @@ class UriBus:
             "recovered_count": len(recovered), "unsettled": unsettled, "recovered": recovered,
             "skipped_unauthorized": skipped_unauthorized, "skipped_unauthorized_details": skipped_details,
             "skipped_claims": skipped_claims,
+            "requires_explicit_execution": requires_explicit_execution,
         }
 
     def enqueue(self, subject: str, payload: dict[str, Any], *, urgent: bool = False) -> LanePriority: return self.lanes.push(subject, payload, urgent=urgent)

@@ -64,6 +64,7 @@ from .uribus_autonomy_status import AUTONOMY_STATUS_HANDLERS
 from .uribus_device_queue import DEVICE_QUEUE_HANDLERS
 from .uribus_fleet_observability import FLEET_OBSERVABILITY_HANDLERS
 from .uribus_observability import OBSERVABILITY_URIBUS_HANDLERS
+from .uribus_plan_ack import PLAN_ACK_MEDIA_TYPE, plan_ack, require_plan_ack_request, wants_plan_ack
 from .uribus_task_bridge import active_caller_context, register_facade_uribus_handlers
 
 
@@ -232,7 +233,13 @@ class UrtServiceFacade:
     def uribus_status(self, ctx: AccessContext) -> dict[str, Any]:
         return {**self.uribus.status(), "principal": ctx.principal}
 
-    def uribus_call(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+    def uribus_call(
+        self,
+        ctx: AccessContext,
+        params: dict[str, Any],
+        *,
+        requires_explicit_execution: bool = False,
+    ) -> dict[str, Any]:
         uri = str(params.get("uri") or "").strip()
         if not uri:
             raise ValueError("uri is required")
@@ -252,6 +259,7 @@ class UrtServiceFacade:
                 causation_id=params.get("causation_id"),
                 parent_run_id=params.get("parent_run_id"),
                 plan_only=bool(params.get("plan_only") or params.get("planOnly", False)),
+                requires_explicit_execution=requires_explicit_execution,
             )
 
     def uribus_recover(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
@@ -788,6 +796,7 @@ class _LoopbackHTTPServer(ThreadingHTTPServer):
 _KNOWN_POST_PATHS: tuple[str, ...] = (
     "/v1/decide",
     "/v1/uribus/call",
+    "/v1/uribus/plans",
     "/v1/events/dsl",
     "/v1/plans/run-due",
     "/v1/evaluation/record",
@@ -1197,13 +1206,16 @@ class _UrtRestHandler(BaseHTTPRequestHandler):
     def _ctx(self) -> AccessContext:
         return _parse_access_context(self.headers, self._state().fallback_ctx)
 
-    def _send(self, code: int, obj: Any) -> None:
+    def _send(self, code: int, obj: Any, *, media_type: str = "application/json") -> None:
         body = json.dumps(obj, ensure_ascii=False, sort_keys=True).encode("utf-8")
         try:
             self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            if self.path.partition("?")[0] in _POA_READ_PATHS:
+            self.send_header("Content-Type", f"{media_type}; charset=utf-8")
+            route = self.path.partition("?")[0]
+            if route in _POA_READ_PATHS or route in ("/v1/uribus/call", "/v1/uribus/plans"):
                 self.send_header("Cache-Control", "no-store")
+            if route == "/v1/uribus/call":
+                self.send_header("Vary", "Accept")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1299,6 +1311,13 @@ class _UrtRestHandler(BaseHTTPRequestHandler):
             body = self._read_json()
             if parsed.path == "/v1/decide":
                 return self._send(200, state.facade.decide_d1(ctx, body, store_lock=state.req_lock))
+            accept = ",".join(self.headers.get_all("Accept", []))
+            if parsed.path == "/v1/uribus/plans" or (
+                parsed.path == "/v1/uribus/call" and wants_plan_ack(accept)
+            ):
+                uri = require_plan_ack_request(body)
+                result = state.facade.uribus_call(ctx, body, requires_explicit_execution=True)
+                return self._send(202, plan_ack(result, uri), media_type=PLAN_ACK_MEDIA_TYPE)
             if parsed.path == "/v1/uribus/call":
                 _preflight_uribus_rbac(state.facade, ctx, body)
                 if (fast := _try_fast_uribus_replay(state, ctx, body)) is not None:

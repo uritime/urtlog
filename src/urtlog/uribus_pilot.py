@@ -233,6 +233,9 @@ def _empty_plan_to_log_metrics(
         "settled_canceled": 0,
         "unsettled_pending": 0,
         "unsettled_stale": 0,
+        "awaiting_explicit_execution": 0,
+        "explicit_execution_in_flight": 0,
+        "explicit_execution_unknown": 0,
         "stale_after_seconds": stale_after,
         "conversion_rate": 0.0,
         "success_rate": 0.0,
@@ -319,6 +322,16 @@ def _record_settled_plan(
         blocker_counts[code] += 1
 
 
+def _record_explicit_pending_phase(row: Any, counts: Counter[str]) -> None:
+    claim_phase = row["claim_phase"]
+    if claim_phase == "planned" or (claim_phase is None and row["idem_id"] is None):
+        counts["awaiting_explicit_execution"] += 1
+    elif claim_phase == "running":
+        counts["explicit_execution_in_flight"] += 1
+    else:
+        counts["explicit_execution_unknown"] += 1
+
+
 def _record_pending_plan(
     pid: str,
     row: Any,
@@ -326,8 +339,12 @@ def _record_pending_plan(
     stale_after: int,
     counts: Counter[str],
     unsettled_plan_ids: list[str],
+    *,
+    uri_allowed: bool = False,
 ) -> None:
     counts["pending"] += 1
+    if uri_allowed and row["explicit_only"]:
+        _record_explicit_pending_phase(row, counts)
     plan_us = int(row["at_us"] or 0)
     if plan_us <= 0 or now_us - plan_us > stale_after * 1_000_000:
         counts["stale"] += 1
@@ -363,7 +380,7 @@ def _aggregate_plan_rows(
         if status in _TERMINAL_STATUSES:
             _record_settled_plan(status, row, log_entry, counts, blocker_counts, latencies_ms)
         else:
-            _record_pending_plan(pid, row, now_us, stale_after, counts, unsettled_plan_ids)
+            _record_pending_plan(pid, row, now_us, stale_after, counts, unsettled_plan_ids, uri_allowed=uri_allowed)
     return plans_total, counts, blocker_counts, latencies_ms, unsettled_plan_ids
 
 
@@ -396,6 +413,9 @@ def _summarize_plan_to_log_metrics(
         "settled_canceled": counts["canceled"],
         "unsettled_pending": counts["pending"],
         "unsettled_stale": counts["stale"],
+        "awaiting_explicit_execution": counts["awaiting_explicit_execution"],
+        "explicit_execution_in_flight": counts["explicit_execution_in_flight"],
+        "explicit_execution_unknown": counts["explicit_execution_unknown"],
         "stale_after_seconds": stale_after,
         "conversion_rate": round(settled_total / plans_total, 4) if plans_total else 0.0,
         "success_rate": round(counts["succeeded"] / plans_total, 4) if plans_total else 0.0,
@@ -421,17 +441,24 @@ def compute_plan_to_log_metrics(
 
     ``unsettled_pending`` counts every plan without a terminal log, including one that
     started a moment ago. ``unsettled_stale`` counts only plans older than
-    ``stale_after_seconds``; health gates should use it so in-flight work is not an outage.
+    ``stale_after_seconds``. The explicit-execution fields distinguish guarded plans
+    awaiting a caller from guarded executions whose reservation is already running.
     """
     now_us = _now_us()
     stale_after = max(0, int(stale_after_seconds))
     since_us = now_us - max(1, int(window_seconds)) * 1_000_000
     bounded = max(1, min(int(limit), 5000))
     plan_cols = (
-        "e.at_us, json_extract(e.record_json, '$.metadata.tenant') AS tenant_val"
-        if tenant
-        else "e.at_us"
+        "e.at_us, e.source = 'uribus' AND "
+        "json_type(e.record_json, '$.metadata.requires_explicit_execution') = 'true' AS explicit_only, "
+        "json_extract(e.record_json, '$.metadata.idem_id') AS idem_id, "
+        "CASE WHEN e.source = 'uribus' AND "
+        "json_type(e.record_json, '$.metadata.requires_explicit_execution') = 'true' THEN "
+        "(SELECT phase FROM uribus_idempotency WHERE plan_event_id = e.event_id "
+        "AND idem_id = json_extract(e.record_json, '$.metadata.idem_id')) END AS claim_phase"
     )
+    if tenant:
+        plan_cols += ", json_extract(e.record_json, '$.metadata.tenant') AS tenant_val"
     plans = _query_visible_pilot_rows(
         store,
         ctx,

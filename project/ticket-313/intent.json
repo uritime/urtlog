@@ -1,0 +1,29 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-313",
+  "summary": "Define distinct UriBus plan acknowledgement and explicit execution policy",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-313/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/server.py",
+    "src/urtlog/uribus.py",
+    "src/urtlog/uribus_pilot.py",
+    "src/urtlog/uribus_plan_ack.py",
+    "tests/test_uribus_explicit_execution.py",
+    "tests/test_uribus_plan_ack_http.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

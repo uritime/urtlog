@@ -5,6 +5,7 @@ from collections import OrderedDict
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from hashlib import sha256
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -31,7 +32,7 @@ from .delegation_runtime import (
     RegistryValidationError,
     TaskRegistryEnforcer,
 )
-from .dsl import parse_dsl_line, parse_utc_us
+from .dsl import UrtEventRecord, parse_dsl_line, parse_utc_us
 from .evaluation import (
     build_operation_evaluation,
     evaluate_circuit_breaker,
@@ -484,12 +485,32 @@ class UrtServiceFacade:
         return {"schema": "wellmanifest.mcp/search-result/v1", "count": page["count"], "items": page["items"],
                 "next_cursor": page["next_cursor"]}
 
+    @staticmethod
+    def _plan_execution_binding(plan: UrtEventRecord) -> dict[str, str]:
+        record = json.dumps(plan.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return {
+            "schema": "uritime.urtlog.task-execution-binding/v1",
+            "plan_event_id": plan.event_id,
+            "uri": plan.uri.raw,
+            "principal": plan.owner_principal or plan.actor,
+            "tenant": plan.metadata.get("tenant") or "default",
+            "record_sha256": sha256(record.encode("utf-8")).hexdigest(),
+        }
+
     def task_plan(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
         dsl = str(params.get("dsl") or "").strip()
         if not dsl.startswith("PLAN "):
             raise ValueError("task_plan requires a 'PLAN ...' DSL statement")
         rec = parse_dsl_line(dsl, source="mcp", actor=ctx.principal, owner_principal=ctx.principal, commissioned_by=ctx.principal)
-        inserted = self.store.append(rec)
+        if rec.owner_principal != ctx.principal or rec.actor != ctx.principal:
+            raise PermissionError("task_plan_principal_mismatch")
+        inserted = self.store.append(rec, strict=True)
+        persisted = self.store.get_record(rec.event_id)
+        projection = self.store.policy.project_record(persisted, ctx) if persisted is not None else None
+        can_bind = (
+            persisted is not None and (persisted.owner_principal or persisted.actor) == ctx.principal
+            and projection is not None and not projection.get("redacted_fields")
+        )
         dag = self.store.plan_dag(ctx, repository=rec.repository)
         return {
             "schema": "wellmanifest.mcp/task-plan/v1",
@@ -498,105 +519,121 @@ class UrtServiceFacade:
             "dsl": rec.to_dsl(),
             "dag_ok": dag["ok"],
             "pending_steps": len(dag["steps"]),
+            **({"execution_binding": self._plan_execution_binding(persisted)} if can_bind else {}),
         }
 
-    def _find_registered_plan_receipt(
-        self,
-        *,
-        principal: str,
-        target_uri: str,
-        plan_hash: str,
-        tenant: str,
-    ) -> Any:
-        if self.receipt_verifier is None:
+    def _find_registered_plan_receipt(self, scope: dict[str, Any]) -> Any:
+        verifier = self.receipt_verifier
+        if verifier is None:
             return None
-        matches: list[Any] = []
-        with self.receipt_verifier._lock:
-            candidates = list(self.receipt_verifier._receipts.values())
-        for rcpt in candidates:
-            if plan_hash and (rcpt.plan_hash or "").lower() != plan_hash.lower():
-                continue
-            if rcpt.principal and rcpt.principal != principal:
-                continue
-            if rcpt.tenant and rcpt.tenant != tenant:
-                continue
-            if target_uri:
-                res = self.receipt_verifier.verify_for_request(
-                    rcpt,
-                    principal=principal,
-                    uri=target_uri,
-                    effect="mutating",
-                    tenant=tenant,
-                    plan_hash=plan_hash or None,
-                    consume=False,
-                )
-                if not res.valid:
-                    continue
-            matches.append(rcpt)
-        if len(matches) == 1:
-            return matches[0]
+        with verifier._lock:
+            candidates = list(verifier._receipts.values())
+        matches = [
+            candidate for candidate in candidates
+            if candidate.effective_single_use
+            and candidate.command_payload_sha256
+            and (candidate.plan_hash or "").lower() == scope["plan_hash"]
+            and verifier.verify_for_request(candidate, **scope).valid
+        ]
         if len(matches) > 1:
             raise PermissionError("ambiguous_approval_receipt: multiple registered receipts match execution target")
-        return None
+        return matches[0] if matches else None
 
-    def task_execute(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
+    def task_execute(
+        self, ctx: AccessContext, params: dict[str, Any], *, require_approval: bool = False,
+    ) -> dict[str, Any]:
         now_us = parse_utc_us(params["now"]) if params.get("now") else _now_us()
         plan_event_id = str(params.get("plan_event_id") or "").strip()
-        plan_hash = str(params.get("plan_hash") or "").strip()
-        target_uri = str(params.get("uri") or "").strip()
-        if plan_event_id and not target_uri:
-            planned_rec = self.store.get_record(plan_event_id)
-            if planned_rec is not None:
-                target_uri = planned_rec.uri.raw
-
-        eff_principal = str(params.get("principal") or ctx.principal).strip() or ctx.principal
+        plan_hash = str(params.get("plan_hash") or "").strip().lower()
         tenant = str(params.get("tenant") or "default").strip() or "default"
-        raw_receipt = params.get("approval_receipt") or params.get("receipt") or params.get("grant")
+        target_uri = str(params.get("uri") or "").strip()
+        requested_principal = str(params.get("principal") or ctx.principal).strip()
+        receipt_fields = ("approval_receipt", "receipt", "grant")
+        supplied = [params[key] for key in receipt_fields if key in params]
+        granted = require_approval or bool(supplied) or "plan_hash" in params
+        repository = params.get("repository")
         effective_effects = set(self.allowed_effects)
         effective_catalog: Any = self.catalog
+        before_execute = None
 
-        if raw_receipt is not None or plan_hash:
-            if self.receipt_verifier is None:
-                raise PermissionError("approval_receipt_verifier_unavailable: cannot verify TellMesh execution grant")
-            if not target_uri:
-                raise PermissionError("approval_receipt_uri_required: uri or plan_event_id is required for granted execution")
-            candidate = raw_receipt
-            if candidate is None and plan_hash:
-                candidate = self._find_registered_plan_receipt(
-                    principal=eff_principal,
-                    target_uri=target_uri,
-                    plan_hash=plan_hash,
-                    tenant=tenant,
+        if granted and not plan_event_id:
+            raise PermissionError("approval_receipt_plan_required: grant execution requires an exact plan")
+        if "plan_event_id" in params and not plan_event_id:
+            raise ValueError("invalid plan_event_id")
+
+        with self._store_lock:
+            if plan_event_id:
+                record = self.store.get_record(plan_event_id)
+                projection = self.store.policy.project_record(record, ctx) if record is not None else None
+                if (record is None or record.kind != "intent" or record.status != "planned"
+                        or projection is None or projection.get("redacted_fields")
+                        or (record.metadata.get("tenant") or "default") != tenant):
+                    raise PermissionError("task_plan_unavailable")
+                if (target_uri and target_uri != record.uri.raw) or (repository is not None and repository != record.repository):
+                    raise PermissionError("task_plan_scope_mismatch")
+                if record.metadata.get("requires_explicit_execution") is True:
+                    raise PermissionError("task_plan_uses_uribus_execution")
+
+            if granted:
+                verifier = self.receipt_verifier
+                if verifier is None:
+                    raise PermissionError("approval_receipt_verifier_unavailable")
+                if not re.fullmatch(r"[a-f0-9]{64}", plan_hash):
+                    raise PermissionError("approval_receipt_plan_hash_required")
+                if len(supplied) > 1 or (supplied and not supplied[0]):
+                    raise PermissionError("approval_receipt_ambiguous")
+                binding = self._plan_execution_binding(record)
+                if ctx.principal != binding["principal"] or requested_principal != ctx.principal:
+                    raise PermissionError("approval_receipt_principal_mismatch")
+                if any(not ref.digest for ref in record.inputs):
+                    raise PermissionError("approval_receipt_immutable_inputs_required")
+                scope = {
+                    "principal": ctx.principal, "uri": record.uri.raw, "effect": "mutating",
+                    "tenant": tenant, "plan_hash": plan_hash, "payload": binding,
+                }
+                candidate = supplied[0] if supplied else self._find_registered_plan_receipt(scope)
+                verified = verifier.verify_for_request(candidate, **scope)
+                if not verified.valid or verified.receipt is None:
+                    raise PermissionError(f"{verified.reason_code}: {verified.reason}")
+                receipt = verified.receipt
+                if (not receipt.effective_single_use or not receipt.command_payload_sha256
+                        or (receipt.plan_hash or "").lower() != plan_hash):
+                    raise PermissionError("approval_receipt_exact_binding_required")
+
+                def consume_approval() -> None:
+                    consumed = verifier.verify_and_consume_for_request(receipt, **scope)
+                    if not consumed.valid:
+                        raise PermissionError(f"{consumed.reason_code}: {consumed.reason}")
+
+                before_execute = consume_approval
+                now_us = min(now_us, _now_us())
+                for effect in receipt.effects:
+                    low = effect.strip().lower()
+                    if low:
+                        effective_effects.add(low)
+                        if low in {"write", "exec", "actuate", "deploy", "mutating"}:
+                            effective_effects.add("mutating")
+                effective_catalog = _SingleApprovedUriCatalog(
+                    self.catalog, approved_uri=record.uri.raw, base_effects=self.allowed_effects,
                 )
-            ver = self.receipt_verifier.verify_and_consume_for_request(
-                candidate,
-                principal=eff_principal,
-                uri=target_uri,
-                effect="mutating",
-                tenant=tenant,
-                plan_hash=plan_hash or None,
-            )
-            if not ver.valid or ver.receipt is None:
-                raise PermissionError(f"{ver.reason_code}: {ver.reason}")
-            for eff in ver.receipt.effects:
-                low = str(eff).strip().lower()
-                if low:
-                    effective_effects.add(low)
-                    if low in {"write", "exec", "actuate", "deploy", "mutating"}:
-                        effective_effects.add("mutating")
-            effective_catalog = _SingleApprovedUriCatalog(
-                self.catalog,
-                approved_uri=target_uri,
-                base_effects=self.allowed_effects,
-            )
 
-        executor = UrtExecutor(
-            self.store,
-            self.vault,
-            effective_catalog,
-            allowed_effects=frozenset(effective_effects),
-        )
-        return executor.run_due(ctx, now_us=now_us, repository=params.get("repository"), max_steps=int(params.get("max_steps", 20)))
+            prior_status = (
+                self.store.settled_plan_statuses([plan_event_id]).get(plan_event_id) if plan_event_id else None
+            )
+            executor = UrtExecutor(
+                self.store, self.vault, effective_catalog, allowed_effects=frozenset(effective_effects),
+            )
+            result = executor.run_due(
+                ctx, now_us=now_us, repository=repository, max_steps=int(params.get("max_steps", 20)),
+                plan_event_id=plan_event_id or None, before_execute=before_execute,
+            )
+            if plan_event_id:
+                result["plan_event_id"] = plan_event_id
+                settled_status = self.store.settled_plan_statuses([plan_event_id]).get(plan_event_id)
+                result["status"] = "already_settled" if prior_status else (settled_status or "pending")
+                if settled_status:
+                    result["settled_status"] = settled_status
+            return result
 
     def task_status(self, ctx: AccessContext, params: dict[str, Any]) -> dict[str, Any]:
         event_id = params.get("event_id")
@@ -1157,11 +1194,20 @@ def _post_delegation_authorize(
         return 400, {"allowed": False, "code": type(exc).__name__, "error": str(exc)}
 
 
+def _post_plans_run_due(
+    facade: UrtServiceFacade, ctx: AccessContext, body: dict[str, Any]
+) -> tuple[int, Any]:
+    try:
+        return 200, facade.task_execute(ctx, body)
+    except PermissionError as exc:
+        return 403, {"error": str(exc)}
+
+
 _LockedPostHandler = Callable[[UrtServiceFacade, AccessContext, dict[str, Any]], tuple[int, Any]]
 
 _LOCKED_POST_HANDLERS: dict[str, _LockedPostHandler] = {
     "/v1/events/dsl": _post_events_dsl,
-    "/v1/plans/run-due": lambda f, c, b: (200, f.task_execute(c, b)),
+    "/v1/plans/run-due": _post_plans_run_due,
     "/v1/evaluation/record": lambda f, c, b: (200, f.eval_record(c, b)),
     "/v1/uribus/recover": lambda f, c, b: (200, f.uribus_recover(c, b)),
     "/v1/delegation/mcp-registry": lambda f, c, b: _post_with_permission_flag(

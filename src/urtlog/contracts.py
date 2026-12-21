@@ -706,6 +706,267 @@ def evaluate_contract_step(
     )
 
 
+def _clean_str(*values: Any, default: str = "") -> str:
+    for value in values:
+        if value:
+            text = str(value).strip()
+            if text:
+                return text
+    return default
+
+
+def _handle_contract_propose(
+    facade: Any,
+    ctx_resolver: Callable[[Any], Any],
+    args: dict[str, Any],
+    env: Any,
+) -> dict[str, Any]:
+    ctx = ctx_resolver(env)
+    mandate = normalize_contract_mandate(args.get("mandate") or {})
+    cid = mandate["contract_id"]
+    digest = compute_mandate_digest(mandate)
+    supersedes = _clean_str(args.get("supersedes")) or None
+    if get_contract_state(facade.store.conn, cid) is not None:
+        raise ValueError(f"contract {cid!r} already exists; use a new id with supersedes")
+    now_val = _now_us()
+    eff_s = mandate["time_window"]["effective"]
+    exp_s = mandate["time_window"]["expires"]
+    parties = [mandate["grantor"]["principal"], *mandate["grantees"]]
+    terms = [f"urn:uritime:mandate:{cid}", mandate["scope_uri"], *mandate["credentials"]["allowed_credential_refs"]]
+    contract_meta: dict[str, Any] = {
+        "id": cid, "digest": digest, "parties": parties, "terms": terms, "effective": eff_s, "expires": exp_s,
+    }
+    if supersedes:
+        contract_meta["supersedes"] = supersedes
+    rec = UrtEventRecord(
+        event_id=f"contract-propose-{hashlib.sha256(f'{cid}|{now_val}'.encode()).hexdigest()[:16]}",
+        kind="contract",
+        source="contracts",
+        urt=UrtTime(at_us=now_val, start_us=parse_utc_us(eff_s), end_us=parse_utc_us(exp_s)),
+        uri=OperationUri.parse("proc://uribus/contracts/propose"),
+        inputs=(DataRef(urn=f"urn:uritime:mandate:{cid}", digest=digest),),
+        status="proposed",
+        stage="defined",
+        log_type="contract",
+        actor=ctx.principal,
+        owner_principal=mandate["grantor"]["principal"],
+        summary=f"Proposed contract {cid} ({mandate['scope_uri']})",
+        metadata={"contract": contract_meta, "mandate": mandate, "grantor": mandate["grantor"]["principal"]},
+        custody=Custody(commissioned_by=mandate["grantor"]["principal"], executed_by=ctx.principal),
+    )
+    facade.store.append(rec)
+    return {"ok": True, "contract_id": cid, "digest": digest, "status": "proposed", "event_id": rec.event_id}
+
+
+def _verify_ratify_receipt(
+    facade: Any,
+    ctx: Any,
+    cid: str,
+    mandate: dict[str, Any],
+    digest: str,
+    args: dict[str, Any],
+    env: Any,
+) -> Any:
+    verifier: ApprovalReceiptRegistry | None = getattr(facade, "receipt_verifier", None)
+    if verifier is None:
+        raise PermissionError("receipt_verifier is required to ratify a contract")
+    ver = verifier.verify_for_request(
+        args.get("approval_receipt"),
+        principal=_clean_str(args.get("principal"), mandate["grantees"][0]),
+        uri=_clean_str(args.get("uri"), mandate["resources"]["allowed_uri_patterns"][0]),
+        effect=_clean_str(args.get("effect"), mandate["resources"]["allowed_effects"][0]).lower(),
+        tenant=_clean_str(args.get("tenant"), getattr(env, "tenant", None), "default", default="default"),
+        contract_id=cid,
+        contract_digest=digest,
+        scope_uri=mandate["scope_uri"],
+        consume=False,
+    )
+    if not ver.valid or ver.receipt is None:
+        raise PermissionError(ver.reason)
+    if ver.receipt.approved_by and ver.receipt.approved_by == ctx.principal and ctx.principal in mandate["grantees"]:
+        raise PermissionError("self-ratification forbidden")
+    return ver.receipt
+
+
+def _handle_contract_ratify(
+    facade: Any,
+    ctx_resolver: Callable[[Any], Any],
+    args: dict[str, Any],
+    env: Any,
+) -> dict[str, Any]:
+    ctx = ctx_resolver(env)
+    cid = _clean_str(args.get("contract_id"))
+    if not cid:
+        raise ValueError("contract_id is required")
+    state = get_contract_state(facade.store.conn, cid)
+    if state is None or not isinstance(state.get("mandate"), dict):
+        raise ValueError(f"proposed contract {cid!r} not found")
+    mandate = normalize_contract_mandate(state["mandate"])
+    digest = compute_mandate_digest(mandate)
+    receipt = _verify_ratify_receipt(facade, ctx, cid, mandate, digest, args, env)
+    now_val = _now_us()
+    eff_s = mandate["time_window"]["effective"]
+    exp_s = mandate["time_window"]["expires"]
+    contract_meta: dict[str, Any] = {
+        "id": cid,
+        "digest": digest,
+        "parties": [mandate["grantor"]["principal"], *mandate["grantees"]],
+        "terms": state["terms"],
+        "effective": eff_s,
+        "expires": exp_s,
+    }
+    if state.get("supersedes"):
+        contract_meta["supersedes"] = state["supersedes"]
+    rec = UrtEventRecord(
+        event_id=f"contract-ratify-{hashlib.sha256(f'{cid}|{now_val}'.encode()).hexdigest()[:16]}",
+        kind="contract",
+        source="contracts",
+        urt=UrtTime(at_us=now_val, start_us=parse_utc_us(eff_s), end_us=parse_utc_us(exp_s)),
+        uri=OperationUri.parse("proc://uribus/contracts/ratify"),
+        inputs=(DataRef(urn=f"urn:uritime:mandate:{cid}", digest=digest),),
+        outputs=(DataRef(urn=f"urn:tellmesh:receipt:{receipt.receipt_id}"),),
+        status="active",
+        stage="ratified",
+        log_type="contract",
+        actor=ctx.principal,
+        owner_principal=mandate["grantor"]["principal"],
+        summary=f"Ratified contract {cid} via {receipt.receipt_id}",
+        metadata={
+            "contract": contract_meta,
+            "mandate": mandate,
+            "grantor": mandate["grantor"]["principal"],
+            "receipt_id": receipt.receipt_id,
+        },
+        custody=Custody(
+            commissioned_by=mandate["grantor"]["principal"],
+            delegation_chain=(mandate["grantor"]["principal"], ctx.principal),
+            executed_by=ctx.principal,
+        ),
+    )
+    facade.store.append(rec)
+    return {
+        "ok": True,
+        "contract_id": cid,
+        "digest": digest,
+        "status": "active",
+        "receipt_id": receipt.receipt_id,
+        "event_id": rec.event_id,
+    }
+
+
+def _handle_contract_resolve(facade: Any, args: dict[str, Any]) -> dict[str, Any]:
+    cid = _clean_str(args.get("contract_id"))
+    state = get_contract_state(facade.store.conn, cid)
+    usage = get_contract_usage(facade.store.conn, cid) if state is not None else None
+    return {"ok": state is not None, "found": state is not None, "contract": state, "usage": usage}
+
+
+def _handle_contract_verify(
+    facade: Any,
+    ctx_resolver: Callable[[Any], Any],
+    args: dict[str, Any],
+    env: Any,
+) -> dict[str, Any]:
+    ctx = ctx_resolver(env)
+    allow_actor_override = not {"admin", "system"}.isdisjoint(ctx.roles)
+    eff_actor = str(args["actor"]).strip() if (allow_actor_override and args.get("actor")) else ctx.principal
+    res = evaluate_contract_step(
+        facade.store.conn,
+        contract_id=_clean_str(args.get("contract_id")),
+        actor=eff_actor,
+        uri=_clean_str(args.get("uri")),
+        effect=_clean_str(args.get("effect"), "read", default="read"),
+        placement=_clean_str(args.get("placement"), "local", default="local"),
+        risk_class=_clean_str(args.get("risk_class"), "reversible", default="reversible"),
+        credential_refs=args.get("credential_refs") or (),
+        approval_receipt=args.get("approval_receipt"),
+        receipt_verifier=getattr(facade, "receipt_verifier", None),
+        delegation_chain=args.get("delegation_chain") or (),
+        tenant=_clean_str(args.get("tenant"), getattr(env, "tenant", None), "default", default="default"),
+        consume=bool(args.get("consume", False)),
+    )
+    return res.to_dict()
+
+
+def _handle_contract_revoke(
+    facade: Any,
+    ctx_resolver: Callable[[Any], Any],
+    args: dict[str, Any],
+    env: Any,
+) -> dict[str, Any]:
+    ctx = ctx_resolver(env)
+    cid = _clean_str(args.get("contract_id"))
+    reason = _clean_str(args.get("reason"), "revoked", default="revoked")[:200]
+    state = get_contract_state(facade.store.conn, cid)
+    if state is None:
+        raise ValueError(f"contract {cid!r} not found")
+    if ctx.principal != state["grantor"] and {"admin", "ops", "system"}.isdisjoint(ctx.roles):
+        raise PermissionError("only grantor or ops/admin may revoke contract")
+    now_val = _now_us()
+    contract_meta: dict[str, Any] = {
+        "id": cid,
+        "digest": state["digest"],
+        "parties": state["parties"],
+        "terms": state["terms"],
+    }
+    if state["effective_us"]:
+        contract_meta["effective"] = format_utc_us(state["effective_us"])
+    if state["expires_us"]:
+        contract_meta["expires"] = format_utc_us(state["expires_us"])
+    owner = _clean_str(state["grantor"], ctx.principal)
+    rec = UrtEventRecord(
+        event_id=f"contract-revoke-{hashlib.sha256(f'{cid}|{now_val}'.encode()).hexdigest()[:16]}",
+        kind="contract",
+        source="contracts",
+        urt=UrtTime(at_us=now_val),
+        uri=OperationUri.parse("proc://uribus/contracts/revoke"),
+        inputs=(DataRef(urn=f"urn:uritime:mandate:{cid}", digest=state["digest"]),),
+        status="revoked",
+        stage="completed",
+        log_type="contract",
+        actor=ctx.principal,
+        owner_principal=owner,
+        summary=f"Revoked contract {cid}: {reason}",
+        metadata={"contract": contract_meta, "reason": reason},
+        custody=Custody(commissioned_by=owner, executed_by=ctx.principal),
+    )
+    facade.store.append(rec)
+    verifier: ApprovalReceiptRegistry | None = getattr(facade, "receipt_verifier", None)
+    if verifier is not None and state.get("receipt_id"):
+        verifier.revoke(state["receipt_id"], revoked_by=ctx.principal, reason=reason)
+    return {"ok": True, "contract_id": cid, "status": "revoked", "event_id": rec.event_id}
+
+
+def _handle_contract_list(facade: Any, args: dict[str, Any]) -> dict[str, Any]:
+    items = list_contracts(
+        facade.store.conn,
+        status=args.get("status"),
+        grantor=args.get("grantor"),
+        grantee=args.get("grantee"),
+        scope_uri=args.get("scope_uri"),
+        limit=int(args.get("limit", 100)),
+    )
+    return {"ok": True, "count": len(items), "contracts": items}
+
+
+def _handle_contract_usage(facade: Any, args: dict[str, Any]) -> dict[str, Any]:
+    cid = _clean_str(args.get("contract_id"))
+    state = get_contract_state(facade.store.conn, cid)
+    usage = get_contract_usage(facade.store.conn, cid)
+    if state is None or usage is None:
+        return {"ok": False, "found": False, "contract_id": cid}
+    rules = (state.get("mandate") or {}).get("rules", {})
+    return {
+        "ok": True,
+        "found": True,
+        "contract_id": cid,
+        "status": state["status"],
+        "usage": usage,
+        "remaining_calls": max(0, int(rules.get("max_calls", 0)) - usage["calls_used"]) if rules else None,
+        "remaining_mutations": max(0, int(rules.get("max_mutations", 0)) - usage["mutations_used"]) if rules else None,
+    }
+
+
 def register_contract_handlers(facade: Any, ctx_resolver: Callable[[Any], Any]) -> None:
     """Register `proc://uribus/contracts/{propose,ratify,resolve,verify,revoke,list,usage}` on UriBus."""
     bus = facade.uribus
@@ -713,220 +974,25 @@ def register_contract_handlers(facade: Any, ctx_resolver: Callable[[Any], Any]) 
     write_roles = ("ops", "admin", "system")
 
     def _propose(args: dict[str, Any], env: Any) -> dict[str, Any]:
-        ctx = ctx_resolver(env)
-        mandate = normalize_contract_mandate(args.get("mandate") or {})
-        cid = mandate["contract_id"]
-        digest = compute_mandate_digest(mandate)
-        supersedes = str(args.get("supersedes") or "").strip() or None
-        existing = get_contract_state(facade.store.conn, cid)
-        if existing is not None:
-            raise ValueError(f"contract {cid!r} already exists; use a new id with supersedes")
-        now_val = _now_us()
-        eff_s = mandate["time_window"]["effective"]
-        exp_s = mandate["time_window"]["expires"]
-        parties = [mandate["grantor"]["principal"], *mandate["grantees"]]
-        terms = [f"urn:uritime:mandate:{cid}", mandate["scope_uri"], *mandate["credentials"]["allowed_credential_refs"]]
-        contract_meta: dict[str, Any] = {
-            "id": cid, "digest": digest, "parties": parties, "terms": terms, "effective": eff_s, "expires": exp_s,
-        }
-        if supersedes:
-            contract_meta["supersedes"] = supersedes
-        rec = UrtEventRecord(
-            event_id=f"contract-propose-{hashlib.sha256(f'{cid}|{now_val}'.encode()).hexdigest()[:16]}",
-            kind="contract",
-            source="contracts",
-            urt=UrtTime(at_us=now_val, start_us=parse_utc_us(eff_s), end_us=parse_utc_us(exp_s)),
-            uri=OperationUri.parse("proc://uribus/contracts/propose"),
-            inputs=(DataRef(urn=f"urn:uritime:mandate:{cid}", digest=digest),),
-            status="proposed",
-            stage="defined",
-            log_type="contract",
-            actor=ctx.principal,
-            owner_principal=mandate["grantor"]["principal"],
-            summary=f"Proposed contract {cid} ({mandate['scope_uri']})",
-            metadata={"contract": contract_meta, "mandate": mandate, "grantor": mandate["grantor"]["principal"]},
-            custody=Custody(commissioned_by=mandate["grantor"]["principal"], executed_by=ctx.principal),
-        )
-        facade.store.append(rec)
-        return {"ok": True, "contract_id": cid, "digest": digest, "status": "proposed", "event_id": rec.event_id}
+        return _handle_contract_propose(facade, ctx_resolver, args, env)
 
     def _ratify(args: dict[str, Any], env: Any) -> dict[str, Any]:
-        ctx = ctx_resolver(env)
-        cid = str(args.get("contract_id") or "").strip()
-        if not cid:
-            raise ValueError("contract_id is required")
-        verifier: ApprovalReceiptRegistry | None = getattr(facade, "receipt_verifier", None)
-        if verifier is None:
-            raise PermissionError("receipt_verifier is required to ratify a contract")
-        raw_receipt = args.get("approval_receipt")
-        state = get_contract_state(facade.store.conn, cid)
-        if state is None or not isinstance(state.get("mandate"), dict):
-            raise ValueError(f"proposed contract {cid!r} not found")
-        mandate = normalize_contract_mandate(state["mandate"])
-        digest = compute_mandate_digest(mandate)
-        target_principal = str(args.get("principal") or mandate["grantees"][0]).strip()
-        target_uri = str(args.get("uri") or mandate["resources"]["allowed_uri_patterns"][0]).strip()
-        target_effect = str(args.get("effect") or mandate["resources"]["allowed_effects"][0]).strip().lower()
-        ver = verifier.verify_for_request(
-            raw_receipt,
-            principal=target_principal,
-            uri=target_uri,
-            effect=target_effect,
-            tenant=str(args.get("tenant") or getattr(env, "tenant", "default") or "default"),
-            contract_id=cid,
-            contract_digest=digest,
-            scope_uri=mandate["scope_uri"],
-            consume=False,
-        )
-        if not ver.valid or ver.receipt is None:
-            raise PermissionError(ver.reason)
-        if ver.receipt.approved_by and ver.receipt.approved_by == ctx.principal and ctx.principal in mandate["grantees"]:
-            raise PermissionError("self-ratification forbidden")
-        now_val = _now_us()
-        eff_s = mandate["time_window"]["effective"]
-        exp_s = mandate["time_window"]["expires"]
-        contract_meta: dict[str, Any] = {
-            "id": cid,
-            "digest": digest,
-            "parties": [mandate["grantor"]["principal"], *mandate["grantees"]],
-            "terms": state["terms"],
-            "effective": eff_s,
-            "expires": exp_s,
-        }
-        if state.get("supersedes"):
-            contract_meta["supersedes"] = state["supersedes"]
-        rec = UrtEventRecord(
-            event_id=f"contract-ratify-{hashlib.sha256(f'{cid}|{now_val}'.encode()).hexdigest()[:16]}",
-            kind="contract",
-            source="contracts",
-            urt=UrtTime(at_us=now_val, start_us=parse_utc_us(eff_s), end_us=parse_utc_us(exp_s)),
-            uri=OperationUri.parse("proc://uribus/contracts/ratify"),
-            inputs=(DataRef(urn=f"urn:uritime:mandate:{cid}", digest=digest),),
-            outputs=(DataRef(urn=f"urn:tellmesh:receipt:{ver.receipt.receipt_id}"),),
-            status="active",
-            stage="ratified",
-            log_type="contract",
-            actor=ctx.principal,
-            owner_principal=mandate["grantor"]["principal"],
-            summary=f"Ratified contract {cid} via {ver.receipt.receipt_id}",
-            metadata={
-                "contract": contract_meta,
-                "mandate": mandate,
-                "grantor": mandate["grantor"]["principal"],
-                "receipt_id": ver.receipt.receipt_id,
-            },
-            custody=Custody(
-                commissioned_by=mandate["grantor"]["principal"],
-                delegation_chain=(mandate["grantor"]["principal"], ctx.principal),
-                executed_by=ctx.principal,
-            ),
-        )
-        facade.store.append(rec)
-        return {
-            "ok": True,
-            "contract_id": cid,
-            "digest": digest,
-            "status": "active",
-            "receipt_id": ver.receipt.receipt_id,
-            "event_id": rec.event_id,
-        }
+        return _handle_contract_ratify(facade, ctx_resolver, args, env)
 
     def _resolve(args: dict[str, Any], _env: Any) -> dict[str, Any]:
-        cid = str(args.get("contract_id") or "").strip()
-        state = get_contract_state(facade.store.conn, cid)
-        usage = get_contract_usage(facade.store.conn, cid) if state is not None else None
-        return {"ok": state is not None, "found": state is not None, "contract": state, "usage": usage}
+        return _handle_contract_resolve(facade, args)
 
     def _verify(args: dict[str, Any], env: Any) -> dict[str, Any]:
-        ctx = ctx_resolver(env)
-        allow_actor_override = not {"admin", "system"}.isdisjoint(ctx.roles)
-        eff_actor = str(args["actor"]).strip() if (allow_actor_override and args.get("actor")) else ctx.principal
-        res = evaluate_contract_step(
-            facade.store.conn,
-            contract_id=str(args.get("contract_id") or ""),
-            actor=eff_actor,
-            uri=str(args.get("uri") or ""),
-            effect=str(args.get("effect") or "read"),
-            placement=str(args.get("placement") or "local"),
-            risk_class=str(args.get("risk_class") or "reversible"),
-            credential_refs=args.get("credential_refs") or (),
-            approval_receipt=args.get("approval_receipt"),
-            receipt_verifier=getattr(facade, "receipt_verifier", None),
-            delegation_chain=args.get("delegation_chain") or (),
-            tenant=str(args.get("tenant") or getattr(env, "tenant", "default") or "default"),
-            consume=bool(args.get("consume", False)),
-        )
-        return res.to_dict()
+        return _handle_contract_verify(facade, ctx_resolver, args, env)
 
     def _revoke(args: dict[str, Any], env: Any) -> dict[str, Any]:
-        ctx = ctx_resolver(env)
-        cid = str(args.get("contract_id") or "").strip()
-        reason = str(args.get("reason") or "revoked").strip()[:200] or "revoked"
-        state = get_contract_state(facade.store.conn, cid)
-        if state is None:
-            raise ValueError(f"contract {cid!r} not found")
-        if ctx.principal != state["grantor"] and {"admin", "ops", "system"}.isdisjoint(ctx.roles):
-            raise PermissionError("only grantor or ops/admin may revoke contract")
-        now_val = _now_us()
-        contract_meta: dict[str, Any] = {
-            "id": cid,
-            "digest": state["digest"],
-            "parties": state["parties"],
-            "terms": state["terms"],
-        }
-        if state["effective_us"]:
-            contract_meta["effective"] = format_utc_us(state["effective_us"])
-        if state["expires_us"]:
-            contract_meta["expires"] = format_utc_us(state["expires_us"])
-        rec = UrtEventRecord(
-            event_id=f"contract-revoke-{hashlib.sha256(f'{cid}|{now_val}'.encode()).hexdigest()[:16]}",
-            kind="contract",
-            source="contracts",
-            urt=UrtTime(at_us=now_val),
-            uri=OperationUri.parse("proc://uribus/contracts/revoke"),
-            inputs=(DataRef(urn=f"urn:uritime:mandate:{cid}", digest=state["digest"]),),
-            status="revoked",
-            stage="completed",
-            log_type="contract",
-            actor=ctx.principal,
-            owner_principal=state["grantor"] or ctx.principal,
-            summary=f"Revoked contract {cid}: {reason}",
-            metadata={"contract": contract_meta, "reason": reason},
-            custody=Custody(commissioned_by=state["grantor"] or ctx.principal, executed_by=ctx.principal),
-        )
-        facade.store.append(rec)
-        verifier: ApprovalReceiptRegistry | None = getattr(facade, "receipt_verifier", None)
-        if verifier is not None and state.get("receipt_id"):
-            verifier.revoke(state["receipt_id"], revoked_by=ctx.principal, reason=reason)
-        return {"ok": True, "contract_id": cid, "status": "revoked", "event_id": rec.event_id}
+        return _handle_contract_revoke(facade, ctx_resolver, args, env)
 
     def _list(args: dict[str, Any], _env: Any) -> dict[str, Any]:
-        items = list_contracts(
-            facade.store.conn,
-            status=args.get("status"),
-            grantor=args.get("grantor"),
-            grantee=args.get("grantee"),
-            scope_uri=args.get("scope_uri"),
-            limit=int(args.get("limit", 100)),
-        )
-        return {"ok": True, "count": len(items), "contracts": items}
+        return _handle_contract_list(facade, args)
 
     def _usage(args: dict[str, Any], _env: Any) -> dict[str, Any]:
-        cid = str(args.get("contract_id") or "").strip()
-        state = get_contract_state(facade.store.conn, cid)
-        usage = get_contract_usage(facade.store.conn, cid)
-        if state is None or usage is None:
-            return {"ok": False, "found": False, "contract_id": cid}
-        rules = (state.get("mandate") or {}).get("rules", {})
-        return {
-            "ok": True,
-            "found": True,
-            "contract_id": cid,
-            "status": state["status"],
-            "usage": usage,
-            "remaining_calls": max(0, int(rules.get("max_calls", 0)) - usage["calls_used"]) if rules else None,
-            "remaining_mutations": max(0, int(rules.get("max_mutations", 0)) - usage["mutations_used"]) if rules else None,
-        }
+        return _handle_contract_usage(facade, args)
 
     specs: tuple[tuple[str, tuple[str, ...], Any], ...] = (
         ("proc://uribus/contracts/propose", write_roles, _propose),

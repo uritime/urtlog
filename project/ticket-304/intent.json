@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-304",
+  "summary": "Decompose adapt_fixplesk_uribus_jsonl into envelope and log record adapters",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-304/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/ops_ingest.py",
+    "tests/test_ops_ingest_fixplesk_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "5cb9bae95d562b9d542720023cbf658054261b64",
+    "outcome": "Decompose adapt_fixplesk_uribus_jsonl in src/urtlog/ops_ingest.py into envelope and log record normalization helpers (adapt_fixplesk_uribus_jsonl AST CC <= 5, every new helper AST CC <= 10) with helper unit tests in tests/test_ops_ingest_fixplesk_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to FixPlesk envelope or log record normalization, IPv6/URN metadata, or status mappings.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _normalize_fixplesk_sensor_item, _adapt_fixplesk_envelope_record, _resolve_fixplesk_log_uri, _resolve_fixplesk_log_status, _resolve_fixplesk_log_summary, _build_fixplesk_log_metadata, _adapt_fixplesk_log_record, and _adapt_fixplesk_line above adapt_fixplesk_uribus_jsonl.",
+      "components": [
+        {
+          "name": "urtlog-ops-ingest-fixplesk",
+          "paths": [
+            "src/urtlog/ops_ingest.py",
+            "tests/test_ops_ingest_fixplesk_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-304 commit; changes are confined to src/urtlog/ops_ingest.py and tests/test_ops_ingest_fixplesk_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_ops_ingest_fixplesk_helpers.py tests/test_ops_ingest_and_chain_anchor.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of adapt_fixplesk_uribus_jsonl <= 5 and all helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 5cb9bae95d562b9d542720023cbf658054261b64",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

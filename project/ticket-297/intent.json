@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-297",
+  "summary": "Decompose compute_plan_to_log_metrics into log-indexing and aggregation helpers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-297/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/uribus_pilot.py",
+    "tests/test_uribus_pilot_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "5ccf2d3c127d7d732ee130535efc869acc5a6d6d",
+    "outcome": "Decompose compute_plan_to_log_metrics in src/urtlog/uribus_pilot.py into focused log-indexing, filtering, aggregation, and percentile summary helpers (compute_plan_to_log_metrics AST CC <= 8, every helper AST CC <= 10) with unit tests in tests/test_uribus_pilot_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to uritime.uribus.plan-to-log-metrics/v1 output, redaction, or stale thresholds.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _empty_plan_to_log_metrics, _build_terminal_log_entry, _index_terminal_pilot_logs, _plan_matches_filters, _record_settled_plan, _record_pending_plan, _aggregate_plan_rows, and _summarize_plan_to_log_metrics above compute_plan_to_log_metrics.",
+      "components": [
+        {
+          "name": "urtlog-uribus-pilot-metrics",
+          "paths": [
+            "src/urtlog/uribus_pilot.py",
+            "tests/test_uribus_pilot_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-297 commit; changes are confined to src/urtlog/uribus_pilot.py and tests/test_uribus_pilot_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_uribus_pilot_helpers.py tests/test_uribus_pilot.py tests/test_shs_twinpilot.py tests/test_shs_twinpilot_split.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of compute_plan_to_log_metrics <= 8 and all helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 5ccf2d3c127d7d732ee130535efc869acc5a6d6d",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

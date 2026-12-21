@@ -215,6 +215,197 @@ def _query_visible_pilot_rows(
     return visible
 
 
+def _empty_plan_to_log_metrics(
+    window_seconds: int,
+    tenant: str | None,
+    source: str | None,
+    stale_after: int,
+) -> dict[str, Any]:
+    return {
+        "schema": "uritime.uribus.plan-to-log-metrics/v1",
+        "window_seconds": int(window_seconds),
+        "tenant": tenant,
+        "source": source or None,
+        "plans_total": 0,
+        "settled_total": 0,
+        "settled_succeeded": 0,
+        "settled_failed": 0,
+        "settled_canceled": 0,
+        "unsettled_pending": 0,
+        "unsettled_stale": 0,
+        "stale_after_seconds": stale_after,
+        "conversion_rate": 0.0,
+        "success_rate": 0.0,
+        "median_plan_to_log_ms": None,
+        "p95_plan_to_log_ms": None,
+        "blocker_counts": {},
+        "unsettled_plan_ids": [],
+    }
+
+
+def _build_terminal_log_entry(
+    log_row: Any,
+    status_lower: str,
+    uri_allowed: bool,
+) -> tuple[str, int, Any, str]:
+    summary_val = "[redacted]" if not uri_allowed else str(log_row["summary"] or "")
+    err_code = None if not uri_allowed else log_row["err_code"]
+    return (status_lower, int(log_row["at_us"] or 0), err_code, summary_val)
+
+
+def _index_terminal_pilot_logs(
+    store: UrtLogStore,
+    ctx: AccessContext,
+    *,
+    source: str | None,
+    log_since_us: int,
+    bounded: int,
+) -> dict[str, tuple[str, int, Any, str]]:
+    log_cols = (
+        "e.causation_id, e.status, e.at_us, e.summary, "
+        "CASE WHEN LOWER(e.status) = 'failed' "
+        "THEN json_extract(e.record_json, '$.metadata.receipt.error.code') ELSE NULL END AS err_code"
+    )
+    logs_by_causation: dict[str, tuple[str, int, Any, str]] = {}
+    for log_row, uri_allowed, _, _ in _query_visible_pilot_rows(
+        store,
+        ctx,
+        columns_sql=log_cols,
+        kind="log",
+        source=source or None,
+        since_us=log_since_us,
+        limit=bounded,
+        use_at_us=(source == "uribus"),
+    ):
+        cid = str(log_row["causation_id"] or "")
+        status_lower = str(log_row["status"] or "").lower()
+        if cid and cid not in logs_by_causation and status_lower in _TERMINAL_STATUSES:
+            logs_by_causation[cid] = _build_terminal_log_entry(log_row, status_lower, uri_allowed)
+    return logs_by_causation
+
+
+def _plan_matches_filters(
+    row: Any,
+    uri_allowed: bool,
+    *,
+    exclude_plan_id: str | None,
+    tenant: str | None,
+) -> bool:
+    pid = str(row["event_id"])
+    if exclude_plan_id and pid == exclude_plan_id:
+        return False
+    if tenant:
+        row_tenant = str(row["tenant_val"] or "default") if uri_allowed else "default"
+        if row_tenant != tenant:
+            return False
+    return True
+
+
+def _record_settled_plan(
+    status: str,
+    row: Any,
+    log_entry: tuple[str, int, Any, str] | None,
+    counts: Counter[str],
+    blocker_counts: Counter[str],
+    latencies_ms: list[float],
+) -> None:
+    counts[status] += 1
+    plan_us = int(row["at_us"] or 0)
+    log_us = log_entry[1] if log_entry is not None else 0
+    if plan_us > 0 and log_us >= plan_us:
+        latencies_ms.append((log_us - plan_us) / 1000.0)
+    if status == "failed" and log_entry is not None:
+        code = str(log_entry[2] or log_entry[3] or "failed")
+        blocker_counts[code] += 1
+
+
+def _record_pending_plan(
+    pid: str,
+    row: Any,
+    now_us: int,
+    stale_after: int,
+    counts: Counter[str],
+    unsettled_plan_ids: list[str],
+) -> None:
+    counts["pending"] += 1
+    plan_us = int(row["at_us"] or 0)
+    if plan_us <= 0 or now_us - plan_us > stale_after * 1_000_000:
+        counts["stale"] += 1
+    if len(unsettled_plan_ids) < 50:
+        unsettled_plan_ids.append(pid)
+
+
+def _aggregate_plan_rows(
+    plans: list[tuple[Any, bool, Any, Any]],
+    settled: dict[str, str],
+    logs_by_causation: dict[str, tuple[str, int, Any, str]],
+    *,
+    exclude_plan_id: str | None,
+    tenant: str | None,
+    now_us: int,
+    stale_after: int,
+) -> tuple[int, Counter[str], Counter[str], list[float], list[str]]:
+    counts: Counter[str] = Counter()
+    blocker_counts: Counter[str] = Counter()
+    latencies_ms: list[float] = []
+    unsettled_plan_ids: list[str] = []
+    plans_total = 0
+
+    for row, uri_allowed, _, _ in plans:
+        if not _plan_matches_filters(row, uri_allowed, exclude_plan_id=exclude_plan_id, tenant=tenant):
+            continue
+        plans_total += 1
+        pid = str(row["event_id"])
+        log_entry = logs_by_causation.get(pid)
+        status = settled.get(pid)
+        if status is None and log_entry is not None:
+            status = log_entry[0]
+        if status in _TERMINAL_STATUSES:
+            _record_settled_plan(status, row, log_entry, counts, blocker_counts, latencies_ms)
+        else:
+            _record_pending_plan(pid, row, now_us, stale_after, counts, unsettled_plan_ids)
+    return plans_total, counts, blocker_counts, latencies_ms, unsettled_plan_ids
+
+
+def _summarize_plan_to_log_metrics(
+    *,
+    window_seconds: int,
+    tenant: str | None,
+    source: str | None,
+    stale_after: int,
+    plans_total: int,
+    counts: Counter[str],
+    blocker_counts: Counter[str],
+    latencies_ms: list[float],
+    unsettled_plan_ids: list[str],
+) -> dict[str, Any]:
+    settled_total = counts["succeeded"] + counts["failed"] + counts["canceled"]
+    latencies_ms.sort()
+    median_ms = round(latencies_ms[len(latencies_ms) // 2], 3) if latencies_ms else None
+    p95_idx = max(0, ceil(0.95 * len(latencies_ms)) - 1) if latencies_ms else 0
+    p95_ms = round(latencies_ms[p95_idx], 3) if latencies_ms else None
+    return {
+        "schema": "uritime.uribus.plan-to-log-metrics/v1",
+        "window_seconds": int(window_seconds),
+        "tenant": tenant,
+        "source": source or None,
+        "plans_total": plans_total,
+        "settled_total": settled_total,
+        "settled_succeeded": counts["succeeded"],
+        "settled_failed": counts["failed"],
+        "settled_canceled": counts["canceled"],
+        "unsettled_pending": counts["pending"],
+        "unsettled_stale": counts["stale"],
+        "stale_after_seconds": stale_after,
+        "conversion_rate": round(settled_total / plans_total, 4) if plans_total else 0.0,
+        "success_rate": round(counts["succeeded"] / plans_total, 4) if plans_total else 0.0,
+        "median_plan_to_log_ms": median_ms,
+        "p95_plan_to_log_ms": p95_ms,
+        "blocker_counts": dict(blocker_counts),
+        "unsettled_plan_ids": unsettled_plan_ids,
+    }
+
+
 def compute_plan_to_log_metrics(
     store: UrtLogStore,
     ctx: AccessContext,
@@ -252,113 +443,37 @@ def compute_plan_to_log_metrics(
         use_at_us=(source == "uribus"),
     )
     if not plans:
-        return {
-            "schema": "uritime.uribus.plan-to-log-metrics/v1",
-            "window_seconds": int(window_seconds),
-            "tenant": tenant,
-            "source": source or None,
-            "plans_total": 0,
-            "settled_total": 0,
-            "settled_succeeded": 0,
-            "settled_failed": 0,
-            "settled_canceled": 0,
-            "unsettled_pending": 0,
-            "unsettled_stale": 0,
-            "stale_after_seconds": stale_after,
-            "conversion_rate": 0.0,
-            "success_rate": 0.0,
-            "median_plan_to_log_ms": None,
-            "p95_plan_to_log_ms": None,
-            "blocker_counts": {},
-            "unsettled_plan_ids": [],
-        }
+        return _empty_plan_to_log_metrics(window_seconds, tenant, source, stale_after)
+
     settled = store.settled_plan_statuses(str(r["event_id"]) for r, _, _, _ in plans)
     min_plan_us = min((int(r["at_us"] or 0) for r, _, _, _ in plans), default=since_us)
-    log_since_us = max(since_us, min_plan_us)
-    log_cols = (
-        "e.causation_id, e.status, e.at_us, e.summary, "
-        "CASE WHEN LOWER(e.status) = 'failed' "
-        "THEN json_extract(e.record_json, '$.metadata.receipt.error.code') ELSE NULL END AS err_code"
-    )
-    logs_by_causation: dict[str, tuple[str, int, Any, str]] = {}
-    for log_row, uri_allowed, _, _ in _query_visible_pilot_rows(
+    logs_by_causation = _index_terminal_pilot_logs(
         store,
         ctx,
-        columns_sql=log_cols,
-        kind="log",
-        source=source or None,
-        since_us=log_since_us,
-        limit=bounded,
-        use_at_us=(source == "uribus"),
-    ):
-        cid = str(log_row["causation_id"] or "")
-        status_lower = str(log_row["status"] or "").lower()
-        if cid and cid not in logs_by_causation and status_lower in _TERMINAL_STATUSES:
-            summary_val = "[redacted]" if not uri_allowed else str(log_row["summary"] or "")
-            err_code = None if not uri_allowed else log_row["err_code"]
-            logs_by_causation[cid] = (status_lower, int(log_row["at_us"] or 0), err_code, summary_val)
-
-    counts: Counter[str] = Counter()
-    blocker_counts: Counter[str] = Counter()
-    latencies_ms: list[float] = []
-    unsettled_plan_ids: list[str] = []
-    plans_total = 0
-
-    for row, uri_allowed, _, _ in plans:
-        pid = str(row["event_id"])
-        if exclude_plan_id and pid == exclude_plan_id:
-            continue
-        if tenant:
-            row_tenant = (str(row["tenant_val"] or "default") if uri_allowed else "default")
-            if row_tenant != tenant:
-                continue
-        plans_total += 1
-        status = settled.get(pid)
-        log_entry = logs_by_causation.get(pid)
-        if status is None and log_entry is not None:
-            status = log_entry[0]
-        if status in _TERMINAL_STATUSES:
-            counts[status] += 1
-            plan_us = int(row["at_us"] or 0)
-            log_us = log_entry[1] if log_entry is not None else 0
-            if plan_us > 0 and log_us >= plan_us:
-                latencies_ms.append((log_us - plan_us) / 1000.0)
-            if status == "failed" and log_entry is not None:
-                code = str(log_entry[2] or log_entry[3] or "failed")
-                blocker_counts[code] += 1
-        else:
-            counts["pending"] += 1
-            plan_us = int(row["at_us"] or 0)
-            if plan_us <= 0 or now_us - plan_us > stale_after * 1_000_000:
-                counts["stale"] += 1
-            if len(unsettled_plan_ids) < 50:
-                unsettled_plan_ids.append(pid)
-
-    settled_total = counts["succeeded"] + counts["failed"] + counts["canceled"]
-    latencies_ms.sort()
-    median_ms = round(latencies_ms[len(latencies_ms) // 2], 3) if latencies_ms else None
-    p95_idx = max(0, ceil(0.95 * len(latencies_ms)) - 1) if latencies_ms else 0
-    p95_ms = round(latencies_ms[p95_idx], 3) if latencies_ms else None
-    return {
-        "schema": "uritime.uribus.plan-to-log-metrics/v1",
-        "window_seconds": int(window_seconds),
-        "tenant": tenant,
-        "source": source or None,
-        "plans_total": plans_total,
-        "settled_total": settled_total,
-        "settled_succeeded": counts["succeeded"],
-        "settled_failed": counts["failed"],
-        "settled_canceled": counts["canceled"],
-        "unsettled_pending": counts["pending"],
-        "unsettled_stale": counts["stale"],
-        "stale_after_seconds": stale_after,
-        "conversion_rate": round(settled_total / plans_total, 4) if plans_total else 0.0,
-        "success_rate": round(counts["succeeded"] / plans_total, 4) if plans_total else 0.0,
-        "median_plan_to_log_ms": median_ms,
-        "p95_plan_to_log_ms": p95_ms,
-        "blocker_counts": dict(blocker_counts),
-        "unsettled_plan_ids": unsettled_plan_ids,
-    }
+        source=source,
+        log_since_us=max(since_us, min_plan_us),
+        bounded=bounded,
+    )
+    plans_total, counts, blocker_counts, latencies_ms, unsettled_plan_ids = _aggregate_plan_rows(
+        plans,
+        settled,
+        logs_by_causation,
+        exclude_plan_id=exclude_plan_id,
+        tenant=tenant,
+        now_us=now_us,
+        stale_after=stale_after,
+    )
+    return _summarize_plan_to_log_metrics(
+        window_seconds=window_seconds,
+        tenant=tenant,
+        source=source,
+        stale_after=stale_after,
+        plans_total=plans_total,
+        counts=counts,
+        blocker_counts=blocker_counts,
+        latencies_ms=latencies_ms,
+        unsettled_plan_ids=unsettled_plan_ids,
+    )
 
 
 def store_uribus_result_in_vault(

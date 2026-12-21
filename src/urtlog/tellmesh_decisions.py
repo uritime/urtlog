@@ -427,6 +427,143 @@ def _allows_ambient_grant(receipt: str, decision: Mapping[str, Any], route: Mapp
         return False
 
 
+def _first_text(*values: Any, default: str = "") -> str:
+    for value in values:
+        if value:
+            text = str(value).strip()
+            if text:
+                return text
+    return default
+
+
+def _effective_grant_expiry(item: Mapping[str, Any], route: Mapping[str, Any]) -> float | None:
+    exp = _parse_epoch(item.get("grant_expires_at"))
+    route_exp = _parse_epoch(route.get("expires_at"))
+    candidates = [x for x in (exp, route_exp) if x is not None]
+    return min(candidates) if candidates else None
+
+
+def _parse_valid_route(
+    item: Mapping[str, Any],
+    receipt: str,
+    now: float,
+) -> tuple[Mapping[str, Any], str, str] | None:
+    route = item.get("route_grant")
+    # A reusable route grant cannot enforce a plan digest.
+    if not isinstance(route, Mapping) or not _allows_ambient_grant(receipt, item, route):
+        return None
+    eff_exp = _effective_grant_expiry(item, route)
+    if eff_exp is None or eff_exp <= now:
+        return None
+    uri_pattern = _first_text(route.get("uri_pattern"), route.get("uri"))
+    if not uri_pattern:
+        return None
+    return route, uri_pattern, _first_text(route.get("approval"))
+
+
+def _parse_approved_candidate(
+    item: Any,
+    now: float,
+) -> tuple[str, str, Mapping[str, Any], str, str] | None:
+    if not isinstance(item, Mapping) or _first_text(item.get("status")).lower() != "approved":
+        return None
+    req_id = _first_text(item.get("request_id"))
+    receipt = _first_text(item.get("approval_receipt"))
+    if not req_id or not receipt or not _is_supported_receipt_token(receipt):
+        return None
+    parsed_route = _parse_valid_route(item, receipt, now)
+    if parsed_route is None:
+        return None
+    route, uri_pattern, route_approval = parsed_route
+    return req_id, receipt, route, uri_pattern, route_approval
+
+
+def _resolve_grant_principal(item: Mapping[str, Any], route: Mapping[str, Any], receipt: str) -> str:
+    raw_principals = route.get("allowed_principals")
+    if isinstance(raw_principals, (list, tuple)) and raw_principals:
+        principal = _first_text(raw_principals[0])
+        if principal:
+            return principal
+    return _first_text(item.get("principal"), item.get("requested_by")) or _extract_receipt_principal_fallback(receipt)
+
+
+def _resolve_grant_effect(item: Mapping[str, Any], route: Mapping[str, Any]) -> str:
+    item_effect = _first_text(item.get("effect")).lower()
+    if item_effect in VALID_EFFECT_CLASSES:
+        return item_effect
+    for raw in route.get("allowed_effects") or ():
+        eff = _first_text(raw).lower()
+        if eff in MUTATING_EFFECTS:
+            return eff
+    return "mutating"
+
+
+def _verify_decision_receipt(
+    item: Mapping[str, Any],
+    route: Mapping[str, Any],
+    receipt: str,
+    uri_pattern: str,
+    *,
+    default_tenant: str,
+    now_us: int,
+    receipt_verifier: ApprovalReceiptRegistry,
+    register_receipts: bool,
+) -> bool:
+    if receipt.startswith("rcpt_tm_"):
+        return False
+    principal = _resolve_grant_principal(item, route, receipt)
+    if not principal:
+        return False
+    ver = receipt_verifier.verify_for_request(
+        receipt,
+        principal=principal,
+        uri=uri_pattern,
+        effect=_resolve_grant_effect(item, route),
+        tenant=_first_text(route.get("tenant"), item.get("tenant"), default_tenant, default=default_tenant),
+        subject_kind=_first_text(route.get("subject_kind"), item.get("subject_kind")) or None,
+        grant_id=_first_text(route.get("grant_id")) or None,
+        now_us=now_us,
+    )
+    if not ver.valid:
+        return False
+    if register_receipts:
+        try:
+            receipt_verifier.register_receipt(receipt, actor="tellmesh:permissions-hub", now_us=now_us)
+        except PermissionError:
+            return False
+    return True
+
+
+def _extract_approved_route(
+    item: Any,
+    *,
+    now: float,
+    now_us: int,
+    default_tenant: str,
+    receipt_verifier: ApprovalReceiptRegistry | None,
+    register_receipts: bool,
+) -> tuple[str, str, Mapping[str, Any]] | None:
+    parsed = _parse_approved_candidate(item, now)
+    if parsed is None:
+        return None
+    req_id, receipt, route, uri_pattern, route_approval = parsed
+    if route_approval == "verified_signed_grant" and receipt_verifier is None:
+        return None
+    if receipt_verifier is not None and not _verify_decision_receipt(
+        item,
+        route,
+        receipt,
+        uri_pattern,
+        default_tenant=default_tenant,
+        now_us=now_us,
+        receipt_verifier=receipt_verifier,
+        register_receipts=register_receipts,
+    ):
+        return None
+    normalized_route = {**route, "approval": "optional"} if route_approval == "verified_signed_grant" else route
+    return req_id, receipt, normalized_route
+
+
 def grants_from_approved_decisions(
     items: Iterable[Mapping[str, Any]],
     *,
@@ -441,73 +578,17 @@ def grants_from_approved_decisions(
     routes: list[Mapping[str, Any]] = []
     receipts: dict[str, str] = {}
     for item in items:
-        if not isinstance(item, Mapping):
+        extracted = _extract_approved_route(
+            item,
+            now=now,
+            now_us=now_us,
+            default_tenant=default_tenant,
+            receipt_verifier=receipt_verifier,
+            register_receipts=register_receipts,
+        )
+        if extracted is None:
             continue
-        if str(item.get("status") or "").strip().lower() != "approved":
-            continue
-        req_id = str(item.get("request_id") or "").strip()
-        receipt = str(item.get("approval_receipt") or "").strip()
-        if not req_id or not receipt or not _is_supported_receipt_token(receipt):
-            continue
-        exp = _parse_epoch(item.get("grant_expires_at"))
-        route = item.get("route_grant")
-        # A reusable route grant cannot enforce a plan digest.
-        if not isinstance(route, Mapping) or not _allows_ambient_grant(receipt, item, route):
-            continue
-        route_exp = _parse_epoch(route.get("expires_at"))
-        eff_exp = min(x for x in (exp, route_exp) if x is not None) if (exp is not None or route_exp is not None) else None
-        if eff_exp is None or eff_exp <= now:
-            continue
-        uri_pattern = str(route.get("uri_pattern") or route.get("uri") or "").strip()
-        if not uri_pattern:
-            continue
-        route_approval = str(route.get("approval") or "").strip()
-        if route_approval == "verified_signed_grant" and receipt_verifier is None:
-            continue
-        if receipt_verifier is not None:
-            if receipt.startswith("rcpt_tm_"):
-                continue
-            raw_principals = route.get("allowed_principals")
-            principal = ""
-            if isinstance(raw_principals, (list, tuple)) and raw_principals:
-                principal = str(raw_principals[0] or "").strip()
-            if not principal:
-                principal = str(item.get("principal") or item.get("requested_by") or "").strip()
-            if not principal:
-                principal = _extract_receipt_principal_fallback(receipt)
-            if not principal:
-                continue
-            item_effect = str(item.get("effect") or "").strip().lower()
-            route_effects = [
-                str(e).strip().lower() for e in (route.get("allowed_effects") or ()) if str(e).strip()
-            ]
-            mut_effects = [e for e in route_effects if e in MUTATING_EFFECTS]
-            eff_effect = (
-                item_effect
-                if item_effect in VALID_EFFECT_CLASSES
-                else (mut_effects[0] if mut_effects else "mutating")
-            )
-            tenant = str(route.get("tenant") or item.get("tenant") or default_tenant).strip() or default_tenant
-            subject_kind = str(route.get("subject_kind") or item.get("subject_kind") or "").strip() or None
-            grant_id = str(route.get("grant_id") or "").strip() or None
-            ver = receipt_verifier.verify_for_request(
-                receipt,
-                principal=principal,
-                uri=uri_pattern,
-                effect=eff_effect,
-                tenant=tenant,
-                subject_kind=subject_kind,
-                grant_id=grant_id,
-                now_us=now_us,
-            )
-            if not ver.valid:
-                continue
-            if register_receipts:
-                try:
-                    receipt_verifier.register_receipt(receipt, actor="tellmesh:permissions-hub", now_us=now_us)
-                except PermissionError:
-                    continue
-        normalized_route = {**route, "approval": "optional"} if route_approval == "verified_signed_grant" else route
+        req_id, receipt, normalized_route = extracted
         routes.append(normalized_route)
         receipts[req_id] = receipt
     grants = grants_from_tellmesh_routes(routes, default_tenant=default_tenant) if routes else ()

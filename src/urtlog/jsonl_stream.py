@@ -87,6 +87,232 @@ def _validate_int(value: Any, label: str, *, minimum: int = 0) -> int:
     return value
 
 
+def _validate_sha256_hex(expected_sha256: Any) -> None:
+    if expected_sha256 is None:
+        return
+    if (
+        not isinstance(expected_sha256, str)
+        or len(expected_sha256) != 64
+        or any(ch not in "0123456789abcdef" for ch in expected_sha256)
+    ):
+        raise JsonlStreamError("expected_sha256 must be 64 lowercase hex characters")
+
+
+def _validate_import_args(
+    source: str | Path,
+    sink: Callable[[dict[str, Any]], Any] | None,
+    validate: Callable[[dict[str, Any]], None] | None,
+    max_line_bytes: int,
+    checkpoint_interval: int,
+    expected_sha256: str | None,
+) -> tuple[Path, int, int]:
+    source_path = Path(source)
+    if not source_path.is_file():
+        raise JsonlStreamError(f"Source JSONL does not exist: {source_path}")
+    if sink is not None and not callable(sink):
+        raise JsonlStreamError("sink must be callable or None")
+    if validate is not None and not callable(validate):
+        raise JsonlStreamError("validate must be callable or None")
+    max_bytes = _validate_int(max_line_bytes, "max_line_bytes", minimum=1)
+    interval = _validate_int(checkpoint_interval, "checkpoint_interval", minimum=1)
+    _validate_sha256_hex(expected_sha256)
+    return source_path, max_bytes, interval
+
+
+def _checksum_mismatch_report(
+    source_path: Path,
+    source_sha256: str,
+    expected_sha256: str,
+) -> dict[str, Any]:
+    return {
+        "schema": REPORT_SCHEMA,
+        "status": "checksum_mismatch",
+        "source": str(source_path),
+        "source_sha256": source_sha256,
+        "expected_sha256": expected_sha256,
+        "imported": 0,
+        "quarantined": 0,
+        "lines_read": 0,
+        "resumed_from_offset": 0,
+        "offset": 0,
+    }
+
+
+def _load_import_checkpoint(
+    checkpoint_file: Path | None,
+    resume: bool,
+    source_sha256: str,
+) -> tuple[int, int, int, int, int]:
+    if checkpoint_file is None or not resume:
+        return 0, 0, 0, 0, 0
+    checkpoint = _load_json(checkpoint_file)
+    if checkpoint is None:
+        return 0, 0, 0, 0, 0
+    if checkpoint.get("schema") != IMPORT_CHECKPOINT_SCHEMA:
+        raise JsonlStreamError("Unsupported import checkpoint schema")
+    if checkpoint.get("source_sha256") != source_sha256:
+        raise JsonlStreamError("Import checkpoint source checksum does not match current source")
+    offset = _validate_int(checkpoint.get("offset"), "checkpoint.offset")
+    line_number = _validate_int(checkpoint.get("line_number"), "checkpoint.line_number")
+    imported = _validate_int(checkpoint.get("imported"), "checkpoint.imported")
+    quarantined = _validate_int(checkpoint.get("quarantined"), "checkpoint.quarantined")
+    return offset, line_number, imported, quarantined, offset
+
+
+def _write_import_checkpoint(
+    checkpoint_file: Path | None,
+    source_sha256: str,
+    offset: int,
+    line_number: int,
+    imported: int,
+    quarantined: int,
+) -> bool:
+    if checkpoint_file is None:
+        return False
+    _atomic_write_json(
+        checkpoint_file,
+        {
+            "schema": IMPORT_CHECKPOINT_SCHEMA,
+            "source_sha256": source_sha256,
+            "offset": offset,
+            "line_number": line_number,
+            "imported": imported,
+            "quarantined": quarantined,
+        },
+    )
+    return True
+
+
+def _drain_oversized_line(stream: Any, raw: bytes) -> int:
+    remainder = raw
+    while remainder and not remainder.endswith(b"\n"):
+        remainder = stream.readline(1 << 20)
+    return stream.tell()
+
+
+def _decode_and_validate_jsonl_line(
+    stripped: bytes,
+    validate: Callable[[dict[str, Any]], None] | None,
+) -> tuple[dict[str, Any] | None, str]:
+    try:
+        text = stripped.decode("utf-8")
+        record = json.loads(text)
+    except UnicodeDecodeError as exc:
+        return None, f"invalid UTF-8: {exc.reason}"
+    except ValueError as exc:
+        return None, f"invalid JSON: {exc}"
+    if not isinstance(record, dict):
+        return None, "record must be a JSON object"
+    if validate is not None:
+        try:
+            validate(record)
+        except Exception as exc:  # noqa: BLE001 - quarantine validation failure
+            return None, f"validation failed: {str(exc)[:256]}"
+    return record, ""
+
+
+def _record_import_quarantine(
+    quarantine: Path | None,
+    line_number: int,
+    line_offset: int,
+    error: str,
+    raw: bytes,
+) -> None:
+    if quarantine is not None:
+        _quarantine_file(quarantine, _quarantine_entry(line_number, line_offset, error, raw))
+
+
+def _apply_parsed_jsonl_line(
+    record: dict[str, Any] | None,
+    error: str,
+    sink: Callable[[dict[str, Any]], Any] | None,
+    quarantine: Path | None,
+    line_number: int,
+    line_offset: int,
+    raw: bytes,
+) -> tuple[int, int]:
+    if record is None:
+        _record_import_quarantine(
+            quarantine, line_number, line_offset, error or "invalid record", raw
+        )
+        return 0, 1
+    if sink is not None:
+        sink(record)
+    return 1, 0
+
+
+def _process_import_line(
+    stream: Any,
+    raw: bytes,
+    line_offset: int,
+    line_number: int,
+    max_line_bytes: int,
+    quarantine: Path | None,
+    sink: Callable[[dict[str, Any]], Any] | None,
+    validate: Callable[[dict[str, Any]], None] | None,
+) -> tuple[int, int, int]:
+    too_long = len(raw) > max_line_bytes and not raw.endswith(b"\n")
+    if too_long:
+        current_offset = _drain_oversized_line(stream, raw)
+        _record_import_quarantine(
+            quarantine,
+            line_number,
+            line_offset,
+            f"line exceeds max_line_bytes={max_line_bytes}",
+            raw,
+        )
+        return current_offset, 0, 1
+    current_offset = stream.tell()
+    stripped = raw.strip()
+    if not stripped:
+        return current_offset, 0, 0
+    record, error = _decode_and_validate_jsonl_line(stripped, validate)
+    imp_delta, quar_delta = _apply_parsed_jsonl_line(
+        record, error, sink, quarantine, line_number, line_offset, raw
+    )
+    if stream.tell() != current_offset:
+        stream.seek(current_offset)
+    return current_offset, imp_delta, quar_delta
+
+
+def _run_import_stream_loop(
+    source_path: Path,
+    offset: int,
+    line_number: int,
+    imported: int,
+    quarantined: int,
+    max_line_bytes: int,
+    checkpoint_interval: int,
+    checkpoint_file: Path | None,
+    source_sha256: str,
+    quarantine: Path | None,
+    sink: Callable[[dict[str, Any]], Any] | None,
+    validate: Callable[[dict[str, Any]], None] | None,
+) -> tuple[int, int, int, int, int]:
+    lines_read = 0
+    current_offset = offset
+    with source_path.open("rb") as stream:
+        if offset:
+            stream.seek(offset)
+        while True:
+            line_offset = stream.tell()
+            raw = stream.readline(max_line_bytes + 1)
+            if not raw:
+                break
+            lines_read += 1
+            line_number += 1
+            current_offset, imp_delta, quar_delta = _process_import_line(
+                stream, raw, line_offset, line_number, max_line_bytes, quarantine, sink, validate
+            )
+            imported += imp_delta
+            quarantined += quar_delta
+            if lines_read % checkpoint_interval == 0:
+                _write_import_checkpoint(
+                    checkpoint_file, source_sha256, current_offset, line_number, imported, quarantined
+                )
+    return current_offset, lines_read, line_number, imported, quarantined
+
+
 def stream_import_jsonl(
     source: str | Path,
     sink: Callable[[dict[str, Any]], Any] | None = None,
@@ -100,140 +326,41 @@ def stream_import_jsonl(
     checkpoint_interval: int = _DEFAULT_CHECKPOINT_INTERVAL,
 ) -> dict[str, Any]:
     """Validate/import JSONL one line at a time with quarantine and resume."""
-    source_path = Path(source)
-    if not source_path.is_file():
-        raise JsonlStreamError(f"Source JSONL does not exist: {source_path}")
-    if sink is not None and not callable(sink):
-        raise JsonlStreamError("sink must be callable or None")
-    if validate is not None and not callable(validate):
-        raise JsonlStreamError("validate must be callable or None")
-    max_line_bytes = _validate_int(max_line_bytes, "max_line_bytes", minimum=1)
-    checkpoint_interval = _validate_int(checkpoint_interval, "checkpoint_interval", minimum=1)
-    if expected_sha256 is not None:
-        if not isinstance(expected_sha256, str) or len(expected_sha256) != 64 or any(ch not in "0123456789abcdef" for ch in expected_sha256):
-            raise JsonlStreamError("expected_sha256 must be 64 lowercase hex characters")
+    source_path, max_line_bytes, checkpoint_interval = _validate_import_args(
+        source, sink, validate, max_line_bytes, checkpoint_interval, expected_sha256
+    )
     source_sha256 = _sha256_file(source_path)
     if expected_sha256 is not None and source_sha256 != expected_sha256:
-        return {
-            "schema": REPORT_SCHEMA,
-            "status": "checksum_mismatch",
-            "source": str(source_path),
-            "source_sha256": source_sha256,
-            "expected_sha256": expected_sha256,
-            "imported": 0,
-            "quarantined": 0,
-            "lines_read": 0,
-            "resumed_from_offset": 0,
-            "offset": 0,
-        }
+        return _checksum_mismatch_report(source_path, source_sha256, expected_sha256)
     checkpoint_file = Path(checkpoint_path) if checkpoint_path is not None else None
-    offset = 0
-    line_number = 0
-    imported = 0
-    quarantined = 0
-    lines_read = 0
-    resumed_from = 0
-    if checkpoint_file is not None and resume:
-        checkpoint = _load_json(checkpoint_file)
-        if checkpoint is not None:
-            if checkpoint.get("schema") != IMPORT_CHECKPOINT_SCHEMA:
-                raise JsonlStreamError("Unsupported import checkpoint schema")
-            if checkpoint.get("source_sha256") != source_sha256:
-                raise JsonlStreamError("Import checkpoint source checksum does not match current source")
-            offset = _validate_int(checkpoint.get("offset"), "checkpoint.offset")
-            line_number = _validate_int(checkpoint.get("line_number"), "checkpoint.line_number")
-            imported = _validate_int(checkpoint.get("imported"), "checkpoint.imported")
-            quarantined = _validate_int(checkpoint.get("quarantined"), "checkpoint.quarantined")
-            resumed_from = offset
+    offset, line_number, imported, quarantined, resumed_from = _load_import_checkpoint(
+        checkpoint_file, resume, source_sha256
+    )
     quarantine = Path(quarantine_path) if quarantine_path is not None else None
-    checkpoint_written = False
-
-    def save_checkpoint(current_offset: int, current_line_number: int) -> None:
-        nonlocal checkpoint_written
-        if checkpoint_file is None:
-            return
-        _atomic_write_json(checkpoint_file, {
-            "schema": IMPORT_CHECKPOINT_SCHEMA,
-            "source_sha256": source_sha256,
-            "offset": current_offset,
-            "line_number": current_line_number,
-            "imported": imported,
-            "quarantined": quarantined,
-        })
-        checkpoint_written = True
-
-    with source_path.open("rb") as stream:
-        if offset:
-            stream.seek(offset)
-        while True:
-            line_offset = stream.tell()
-            raw = stream.readline(max_line_bytes + 1)
-            if not raw:
-                break
-            lines_read += 1
-            line_number += 1
-            too_long = len(raw) > max_line_bytes and not raw.endswith(b"\n")
-            if too_long:
-                remainder = raw
-                while remainder and not remainder.endswith(b"\n"):
-                    remainder = stream.readline(1 << 20)
-                current_offset = stream.tell()
-                error = f"line exceeds max_line_bytes={max_line_bytes}"
-                quarantined += 1
-                if quarantine is not None:
-                    _quarantine_file(quarantine, _quarantine_entry(line_number, line_offset, error, raw))
-                if lines_read % checkpoint_interval == 0:
-                    save_checkpoint(current_offset, line_number)
-                continue
-            current_offset = stream.tell()
-            stripped = raw.strip()
-            if not stripped:
-                if lines_read % checkpoint_interval == 0:
-                    save_checkpoint(current_offset, line_number)
-                continue
-            try:
-                text = stripped.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                error = f"invalid UTF-8: {exc.reason}"
-                record = None
-            else:
-                try:
-                    record = json.loads(text)
-                except ValueError as exc:
-                    error = f"invalid JSON: {exc}"
-                    record = None
-                else:
-                    if not isinstance(record, dict):
-                        error = "record must be a JSON object"
-                        record = None
-                    else:
-                        error = ""
-            if record is not None and validate is not None:
-                try:
-                    validate(record)
-                except Exception as exc:  # noqa: BLE001 - quarantine validation failure
-                    record = None
-                    error = f"validation failed: {str(exc)[:256]}"
-            if record is None:
-                quarantined += 1
-                if quarantine is not None:
-                    _quarantine_file(quarantine, _quarantine_entry(line_number, line_offset, error or "invalid record", raw))
-            else:
-                if sink is not None:
-                    sink(record)
-                imported += 1
-            if lines_read % checkpoint_interval == 0:
-                save_checkpoint(current_offset, line_number)
-            if stream.tell() != current_offset:
-                stream.seek(current_offset)
-    save_checkpoint(offset if lines_read == 0 else current_offset, line_number)
+    current_offset, lines_read, line_number, imported, quarantined = _run_import_stream_loop(
+        source_path,
+        offset,
+        line_number,
+        imported,
+        quarantined,
+        max_line_bytes,
+        checkpoint_interval,
+        checkpoint_file,
+        source_sha256,
+        quarantine,
+        sink,
+        validate,
+    )
+    checkpoint_written = _write_import_checkpoint(
+        checkpoint_file, source_sha256, current_offset, line_number, imported, quarantined
+    )
     return {
         "schema": REPORT_SCHEMA,
         "status": "ok",
         "source": str(source_path),
         "source_sha256": source_sha256,
         "resumed_from_offset": resumed_from,
-        "offset": current_offset if lines_read else offset,
+        "offset": current_offset,
         "lines_read": lines_read,
         "line_number": line_number,
         "imported": imported,

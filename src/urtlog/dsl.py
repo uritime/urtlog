@@ -937,116 +937,131 @@ def _parse_urn_list(body: str, *, planned: bool, sensitivity: str) -> tuple[Data
     return tuple(refs)
 
 
-def parse_dsl_line(
-    line: str,
-    *,
-    source: str = "dsl",
-    actor: str = "user",
-    owner_principal: str | None = None,
-    commissioned_by: str | None = None,
-    recipients: tuple[str, ...] = (),
-) -> UrtEventRecord:
-    """Parse one `LOG`, `PLAN`, `TEMPLATE`/`FLOW`, `TRIGGER`, `SENSOR`, or `CONTRACT` DSL line."""
+_PROACTIVE_AT_TOKENS = frozenset({"none", "template", "now", "reactive", "sensor"})
+_DSL_RESERVED_META_KEYS = frozenset({"id", "source", "repo", "actor", "sensitivity", "owner", "cause", "summary"})
+
+
+def _parse_dsl_header_and_blocks(line: str) -> tuple[str, str, bool, dict[str, str]]:
+    """Validate statement header, resolve record kind/proactivity, and extract clause blocks."""
     text = line.strip()
     if not text:
         raise ValueError("empty DSL line")
-    head, _, _rest = text.partition(" ")
-    if not _rest.strip():
+    head, _, rest = text.partition(" ")
+    if not rest.strip():
         raise ValueError("DSL statement must start with LOG, PLAN, TEMPLATE, FLOW, TRIGGER, SENSOR, or CONTRACT")
     head_upper = head.upper()
     if head_upper not in KIND_ALIASES or head_upper == "INTENT":
         raise ValueError("DSL statement must start with LOG, PLAN, TEMPLATE, FLOW, TRIGGER, SENSOR, or CONTRACT")
     kind = KIND_ALIASES[head_upper]
-    default_status = {
-        "intent": "planned",
-        "log": "succeeded",
-        "template": "active",
-        "trigger": "armed",
-        "sensor": "ok",
-        "contract": "proposed",
-    }[kind]
-    proactive = kind in {"template", "trigger", "sensor"}
-
+    default_status = _DEFAULT_STATUS_BY_KIND[kind]
+    proactive = kind in _DEFAULT_ANCHOR_BY_KIND
     blocks = {m.group(1): m.group(2).strip() for m in _BLOCK_RE.finditer(text)}
     required_clauses = ("URI",) if proactive else ("URT", "URI", "URN_IN", "URN_OUT")
     for required in required_clauses:
         if required not in blocks:
             raise ValueError(f"missing required DSL clause: {required}(...)")
+    return kind, default_status, proactive, blocks
 
-    if "URT" in blocks:
-        urt_kv = _parse_kv_pairs(blocks["URT"])
-        at_token = urt_kv.get("at")
-        if at_token is None:
-            if not proactive:
-                raise ValueError("URT(...) requires at=<RFC3339>")
-            at_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
-            anchor = urt_kv.get("anchor") or {"template": "template", "trigger": "reactive", "sensor": "sensor"}[kind]
-        elif proactive and at_token.strip().lower() in {"none", "template", "now", "reactive", "sensor"}:
-            at_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
-            anchor = urt_kv.get("anchor") or at_token.strip().lower()
-        else:
-            at_us = parse_utc_us(at_token)
-            anchor = urt_kv.get("anchor")
-        start_us = end_us = None
-        if "range" in urt_kv and urt_kv["range"].lower() != "none":
-            if "/" not in urt_kv["range"]:
-                raise ValueError("URT range must be start/end")
-            s_raw, e_raw = urt_kv["range"].split("/", 1)
-            start_us = parse_utc_us(s_raw)
-            end_us = parse_utc_us(e_raw)
-            if start_us >= end_us:
-                raise ValueError("URT interval requires start < end")
-        step_seconds = parse_duration_seconds(urt_kv.get("step", "PT0S"))
-        tzid = urt_kv.get("tz", "UTC")
-        urt = UrtTime(at_us=at_us, start_us=start_us, end_us=end_us, step_seconds=step_seconds, anchor=anchor, tzid=tzid)
-    else:
-        urt = UrtTime(
+
+def _parse_dsl_urt_range(urt_kv: dict[str, str]) -> tuple[int | None, int | None]:
+    """Parse optional `range=start/end` URT clause into microsecond bounds."""
+    if "range" not in urt_kv or urt_kv["range"].lower() == "none":
+        return None, None
+    if "/" not in urt_kv["range"]:
+        raise ValueError("URT range must be start/end")
+    s_raw, e_raw = urt_kv["range"].split("/", 1)
+    start_us = parse_utc_us(s_raw)
+    end_us = parse_utc_us(e_raw)
+    if start_us >= end_us:
+        raise ValueError("URT interval requires start < end")
+    return start_us, end_us
+
+
+def _parse_dsl_urt_block(blocks: dict[str, str], *, kind: str, proactive: bool) -> UrtTime:
+    """Resolve `UrtTime` from optional `URT(...)` clause or proactive kind default."""
+    if "URT" not in blocks:
+        return UrtTime(
             at_us=int(datetime.now(timezone.utc).timestamp() * 1_000_000),
-            anchor={"template": "template", "trigger": "reactive", "sensor": "sensor"}[kind],
+            anchor=_DEFAULT_ANCHOR_BY_KIND[kind],
         )
+    urt_kv = _parse_kv_pairs(blocks["URT"])
+    at_token = urt_kv.get("at")
+    if at_token is None:
+        if not proactive:
+            raise ValueError("URT(...) requires at=<RFC3339>")
+        at_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+        anchor = urt_kv.get("anchor") or _DEFAULT_ANCHOR_BY_KIND[kind]
+    elif proactive and at_token.strip().lower() in _PROACTIVE_AT_TOKENS:
+        at_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+        anchor = urt_kv.get("anchor") or at_token.strip().lower()
+    else:
+        at_us = parse_utc_us(at_token)
+        anchor = urt_kv.get("anchor")
+    start_us, end_us = _parse_dsl_urt_range(urt_kv)
+    step_seconds = parse_duration_seconds(urt_kv.get("step", "PT0S"))
+    tzid = urt_kv.get("tz", "UTC")
+    return UrtTime(at_us=at_us, start_us=start_us, end_us=end_us, step_seconds=step_seconds, anchor=anchor, tzid=tzid)
 
-    op_uri = OperationUri.parse(blocks["URI"])
-    meta_kv = _parse_kv_pairs(blocks["META"]) if "META" in blocks else {}
-    stage_kv = _parse_kv_pairs(blocks["STAGE"]) if "STAGE" in blocks else {}
-    custody_kv = _parse_kv_pairs(blocks["CUSTODY"]) if "CUSTODY" in blocks else {}
 
-    sensitivity = meta_kv.get("sensitivity", "internal")
-    repository = meta_kv.get("repo") or op_uri.params.get("repo") or op_uri.params.get("repository")
-    status = blocks.get("STATUS", default_status).strip().lower()
-    planned = kind in {"intent", "template"}
+def _parse_optional_dsl_kv(blocks: dict[str, str], name: str) -> dict[str, str]:
+    """Parse an optional key=value clause block when present."""
+    return _parse_kv_pairs(blocks[name]) if name in blocks else {}
+
+
+def _parse_dsl_contract_metadata(kind: str, blocks: dict[str, str]) -> dict[str, Any] | None:
+    """Validate and normalize `CONTRACT(...)` metadata according to record kind."""
     contract_block = blocks.get("CONTRACT")
     if kind == "contract":
         if contract_block is None:
             raise ValueError("CONTRACT records require a CONTRACT(...) block")
-        contract_metadata = normalize_contract_metadata(_parse_kv_pairs(contract_block))
-    elif contract_block is not None:
+        return normalize_contract_metadata(_parse_kv_pairs(contract_block))
+    if contract_block is not None:
         raise ValueError("CONTRACT(...) is only valid on CONTRACT records")
+    return None
 
-    inputs = _parse_urn_list(blocks.get("URN_IN", "none"), planned=planned, sensitivity=sensitivity)
-    outputs = _parse_urn_list(blocks.get("URN_OUT", "none"), planned=planned, sensitivity=sensitivity)
 
-    parsed_recipients = tuple(
-        r.strip()
-        for r in (custody_kv.get("recipients", "").split("|") if custody_kv.get("recipients") else recipients)
-        if r.strip()
-    )
-    parsed_delegation = tuple(
-        d.strip() for d in custody_kv.get("delegation", "").split(">") if d.strip()
-    )
-    eff_actor = meta_kv.get("actor", actor)
-    eff_owner = meta_kv.get("owner", owner_principal)
+def _build_dsl_custody(
+    custody_kv: dict[str, str],
+    *,
+    eff_actor: str,
+    eff_owner: str | None,
+    commissioned_by: str | None,
+    recipients: tuple[str, ...],
+) -> Custody:
+    """Build `Custody` from `CUSTODY(...)` pairs and caller defaults."""
+    raw_recipients = custody_kv.get("recipients")
+    recipient_items = raw_recipients.split("|") if raw_recipients else recipients
+    parsed_recipients = tuple(r.strip() for r in recipient_items if r.strip())
+    parsed_delegation = tuple(d.strip() for d in custody_kv.get("delegation", "").split(">") if d.strip())
     eff_commissioned = custody_kv.get("commissioned_by") or commissioned_by or eff_owner or eff_actor
-    custody = Custody(
+    return Custody(
         commissioned_by=eff_commissioned,
         delegation_chain=parsed_delegation,
         executed_by=custody_kv.get("executed_by", eff_actor),
         recipients=parsed_recipients,
     )
 
+
+def _derive_dsl_event_id(
+    meta_kv: dict[str, str],
+    *,
+    kind: str,
+    eff_source: str,
+    urt: UrtTime,
+    op_uri: OperationUri,
+    inputs: tuple[DataRef, ...],
+    outputs: tuple[DataRef, ...],
+    status: str,
+    stage_kv: dict[str, str],
+) -> str:
+    """Return explicit `META(id=...)` or deterministic content-addressed SHA-256 event ID."""
+    explicit_id = meta_kv.get("id")
+    if explicit_id:
+        return explicit_id
     canonical_basis = json.dumps(
         {
             "kind": kind,
-            "source": meta_kv.get("source", source),
+            "source": eff_source,
             "urt": urt.to_dict(),
             "uri": op_uri.raw,
             "in": [r.urn for r in inputs],
@@ -1058,14 +1073,84 @@ def parse_dsl_line(
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
-    event_id = meta_kv.get("id") or f"evt-{hashlib.sha256(canonical_basis).hexdigest()[:16]}"
+    return f"evt-{hashlib.sha256(canonical_basis).hexdigest()[:16]}"
 
-    if kind == "contract" and not meta_kv.get("summary"):
-        meta_kv["summary"] = f"CONTRACT {contract_metadata['id']}"
+
+def _resolve_dsl_repository(meta_kv: dict[str, str], op_uri: OperationUri) -> str | None:
+    """Resolve optional repository slug from `META(repo=...)` or operation URI parameters."""
+    return meta_kv.get("repo") or op_uri.params.get("repo") or op_uri.params.get("repository")
+
+
+def _resolve_dsl_summary(meta_kv: dict[str, str], contract_metadata: dict[str, Any] | None) -> str:
+    """Resolve record summary, defaulting `CONTRACT` statements to `CONTRACT <id>`."""
+    summary = meta_kv.get("summary")
+    if summary:
+        return summary
+    if contract_metadata is not None:
+        return f"CONTRACT {contract_metadata['id']}"
+    return ""
+
+
+def _build_dsl_metadata(meta_kv: dict[str, str], contract_metadata: dict[str, Any] | None) -> dict[str, Any]:
+    """Build extension metadata excluding reserved scalar keys and attaching contract data."""
+    metadata: dict[str, Any] = {k: v for k, v in meta_kv.items() if k not in _DSL_RESERVED_META_KEYS}
+    if contract_metadata is not None:
+        metadata["contract"] = contract_metadata
+    return metadata
+
+
+def parse_dsl_line(
+    line: str,
+    *,
+    source: str = "dsl",
+    actor: str = "user",
+    owner_principal: str | None = None,
+    commissioned_by: str | None = None,
+    recipients: tuple[str, ...] = (),
+) -> UrtEventRecord:
+    """Parse one `LOG`, `PLAN`, `TEMPLATE`/`FLOW`, `TRIGGER`, `SENSOR`, or `CONTRACT` DSL line."""
+    kind, default_status, proactive, blocks = _parse_dsl_header_and_blocks(line)
+    urt = _parse_dsl_urt_block(blocks, kind=kind, proactive=proactive)
+    op_uri = OperationUri.parse(blocks["URI"])
+    meta_kv = _parse_optional_dsl_kv(blocks, "META")
+    stage_kv = _parse_optional_dsl_kv(blocks, "STAGE")
+    custody_kv = _parse_optional_dsl_kv(blocks, "CUSTODY")
+
+    sensitivity = meta_kv.get("sensitivity", "internal")
+    repository = _resolve_dsl_repository(meta_kv, op_uri)
+    status = blocks.get("STATUS", default_status).strip().lower()
+    planned = kind in {"intent", "template"}
+    contract_metadata = _parse_dsl_contract_metadata(kind, blocks)
+
+    inputs = _parse_urn_list(blocks.get("URN_IN", "none"), planned=planned, sensitivity=sensitivity)
+    outputs = _parse_urn_list(blocks.get("URN_OUT", "none"), planned=planned, sensitivity=sensitivity)
+
+    eff_actor = meta_kv.get("actor", actor)
+    eff_owner = meta_kv.get("owner", owner_principal)
+    eff_source = meta_kv.get("source", source)
+    custody = _build_dsl_custody(
+        custody_kv,
+        eff_actor=eff_actor,
+        eff_owner=eff_owner,
+        commissioned_by=commissioned_by,
+        recipients=recipients,
+    )
+    event_id = _derive_dsl_event_id(
+        meta_kv,
+        kind=kind,
+        eff_source=eff_source,
+        urt=urt,
+        op_uri=op_uri,
+        inputs=inputs,
+        outputs=outputs,
+        status=status,
+        stage_kv=stage_kv,
+    )
+
     return UrtEventRecord(
         event_id=event_id,
         kind=kind,
-        source=meta_kv.get("source", source),
+        source=eff_source,
         urt=urt,
         uri=op_uri,
         inputs=inputs,
@@ -1076,11 +1161,8 @@ def parse_dsl_line(
         sensitivity=sensitivity,
         owner_principal=eff_owner,
         causation_id=meta_kv.get("cause"),
-        summary=meta_kv.get("summary", ""),
-        metadata={
-            **{k: v for k, v in meta_kv.items() if k not in {"id", "source", "repo", "actor", "sensitivity", "owner", "cause", "summary"}},
-            **({"contract": contract_metadata} if kind == "contract" else {}),
-        },
+        summary=_resolve_dsl_summary(meta_kv, contract_metadata),
+        metadata=_build_dsl_metadata(meta_kv, contract_metadata),
         run_id=stage_kv.get("run_id"),
         parent_run_id=stage_kv.get("parent_run_id"),
         call_path=stage_kv.get("call_path"),

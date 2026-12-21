@@ -222,6 +222,153 @@ def adapt_koru_events_jsonl(
     return out
 
 
+def _normalize_fixplesk_sensor_item(item: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(item)
+    if normalized.get("kind") == "sensor":
+        raw_status = str(normalized.get("status") or "").strip().lower()
+        mapped = _FIXPLESK_SENSOR_STATUS_MAP.get(raw_status)
+        if mapped is not None:
+            normalized["status"] = mapped
+            normalized["metadata"] = {
+                **dict(normalized.get("metadata") or {}),
+                "raw_status": raw_status,
+            }
+    return normalized
+
+
+def _adapt_fixplesk_envelope_record(item: dict[str, Any], loc: dict[str, Any]) -> UrtEventRecord:
+    normalized = _normalize_fixplesk_sensor_item(item)
+    rec = _record_from_json(json.dumps(normalized))
+    src = rec.source if str(rec.source).startswith("fixplesk") else "fixplesk"
+    meta = {
+        **dict(rec.metadata),
+        "location_ip6": loc["ip6"],
+        "location_urn": loc["location_urn"],
+        "host_urn": loc["host_urn"],
+    }
+    outs = (
+        rec.outputs
+        if any(r.urn == loc["location_urn"] for r in rec.outputs)
+        else (*rec.outputs, DataRef(urn=loc["location_urn"]))
+    )
+    return UrtEventRecord(
+        event_id=rec.event_id, kind=rec.kind, source=src, urt=rec.urt, uri=rec.uri,
+        inputs=rec.inputs, outputs=outs, status=rec.status, repository=rec.repository,
+        actor=rec.actor, sensitivity=rec.sensitivity, owner_principal=rec.owner_principal,
+        causation_id=rec.causation_id, summary=rec.summary, metadata=meta,
+        run_id=rec.run_id, parent_run_id=rec.parent_run_id, call_path=rec.call_path,
+        stage=rec.stage, log_type=rec.log_type, log_urn=rec.log_urn, custody=rec.custody,
+    )
+
+
+def _resolve_fixplesk_log_uri(item: dict[str, Any], event_type: str) -> str:
+    uri_raw = str(item.get("uri") or "").strip()
+    if uri_raw:
+        return uri_raw
+    if event_type:
+        event_slug = re.sub(r"[^a-z0-9._-]+", "-", event_type.lower()).strip("-") or "probe"
+        return f"proc://fixplesk/pentest/{event_slug}"
+    return "proc://fixplesk/security/probe"
+
+
+def _resolve_fixplesk_log_status(item: dict[str, Any]) -> tuple[str, str]:
+    raw_status = str(item.get("status") or "succeeded").strip() or "succeeded"
+    lower_status = raw_status.lower()
+    mapped_status = _FIXPLESK_LOG_STATUS_MAP.get(lower_status, lower_status)
+    status = mapped_status if mapped_status in VALID_STATUSES else "unknown"
+    return raw_status, status
+
+
+def _resolve_fixplesk_log_summary(
+    item: dict[str, Any],
+    *,
+    event_type: str,
+    control: str,
+    target_id: str,
+    uri_raw: str,
+) -> str:
+    summary_raw = str(item.get("summary") or "").strip()
+    if summary_raw:
+        return summary_raw
+    return " ".join(p for p in (event_type, control, target_id) if p) or uri_raw
+
+
+def _build_fixplesk_log_metadata(
+    item: dict[str, Any],
+    loc: dict[str, Any],
+    *,
+    status: str,
+    raw_status: str,
+    event_type: str,
+    control: str,
+    target_id: str,
+) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "location_ip6": loc["ip6"],
+        "location_urn": loc["location_urn"],
+        "host_urn": loc["host_urn"],
+    }
+    optional = (
+        ("raw_status", raw_status if status != raw_status else None),
+        ("event_type", event_type or None),
+        ("control", control or None),
+        ("target_id", target_id or None),
+        ("schema", item.get("schema") or None),
+    )
+    for key, val in optional:
+        if val:
+            meta[key] = val
+    return meta
+
+
+def _adapt_fixplesk_log_record(
+    item: dict[str, Any],
+    idx: int,
+    *,
+    principal: str,
+    loc: dict[str, Any],
+) -> UrtEventRecord:
+    at_raw = str(item.get("at") or item.get("timestamp") or "").strip()
+    at_us = parse_utc_us(at_raw) if at_raw else int(datetime.now(UTC).timestamp() * 1_000_000)
+    event_type = str(item.get("event_type") or "").strip()
+    uri_raw = _resolve_fixplesk_log_uri(item, event_type)
+    raw_status, status = _resolve_fixplesk_log_status(item)
+    control = str(item.get("control") or "").strip()
+    target_id = str(item.get("target_id") or "").strip()
+    summary_raw = _resolve_fixplesk_log_summary(
+        item, event_type=event_type, control=control, target_id=target_id, uri_raw=uri_raw
+    )
+    digest = hashlib.sha256(f"{uri_raw}|{raw_status}|{at_raw}|{idx}".encode()).hexdigest()[:16]
+    meta = _build_fixplesk_log_metadata(
+        item, loc, status=status, raw_status=raw_status, event_type=event_type, control=control, target_id=target_id
+    )
+    return UrtEventRecord(
+        event_id=f"fixplesk-{digest}", kind="log", source="fixplesk",
+        urt=UrtTime(at_us=at_us), uri=OperationUri.parse(uri_raw),
+        outputs=(DataRef(urn=loc["location_urn"]),), status=status, actor=principal,
+        owner_principal=principal, summary=summary_raw[:240],
+        metadata=meta,
+        custody=Custody(commissioned_by=principal, executed_by="fixplesk"),
+    )
+
+
+def _adapt_fixplesk_line(
+    raw_line: str,
+    idx: int,
+    *,
+    principal: str,
+    loc: dict[str, Any],
+) -> UrtEventRecord | None:
+    if not raw_line.strip():
+        return None
+    item = json.loads(raw_line)
+    if not isinstance(item, dict):
+        return None
+    if "event_id" in item and "urt" in item and "uri" in item:
+        return _adapt_fixplesk_envelope_record(item, loc)
+    return _adapt_fixplesk_log_record(item, idx, principal=principal, loc=loc)
+
+
 def adapt_fixplesk_uribus_jsonl(
     path: Path, *, principal: str = "fixplesk", location_ip6: str | None = None, limit: int = 5000,
 ) -> list[UrtEventRecord]:
@@ -230,78 +377,9 @@ def adapt_fixplesk_uribus_jsonl(
     out: list[UrtEventRecord] = []
     for jsonl_file in _iter_jsonl_files(path, _FIXPLESK_JSONL_PATTERNS):
         for idx, raw_line in enumerate(jsonl_file.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-            if not raw_line.strip():
+            rec = _adapt_fixplesk_line(raw_line, idx, principal=principal, loc=loc)
+            if rec is None:
                 continue
-            item = json.loads(raw_line)
-            if not isinstance(item, dict):
-                continue
-            if "event_id" in item and "urt" in item and "uri" in item:
-                normalized = dict(item)
-                if normalized.get("kind") == "sensor":
-                    raw_status = str(normalized.get("status") or "").strip().lower()
-                    mapped = _FIXPLESK_SENSOR_STATUS_MAP.get(raw_status)
-                    if mapped is not None:
-                        normalized["status"] = mapped
-                        normalized["metadata"] = {
-                            **dict(normalized.get("metadata") or {}),
-                            "raw_status": raw_status,
-                        }
-                rec = _record_from_json(json.dumps(normalized))
-                src = rec.source if str(rec.source).startswith("fixplesk") else "fixplesk"
-                meta = {**dict(rec.metadata), "location_ip6": loc["ip6"], "location_urn": loc["location_urn"], "host_urn": loc["host_urn"]}
-                outs = rec.outputs if any(r.urn == loc["location_urn"] for r in rec.outputs) else (*rec.outputs, DataRef(urn=loc["location_urn"]))
-                rec = UrtEventRecord(
-                    event_id=rec.event_id, kind=rec.kind, source=src, urt=rec.urt, uri=rec.uri,
-                    inputs=rec.inputs, outputs=outs, status=rec.status, repository=rec.repository,
-                    actor=rec.actor, sensitivity=rec.sensitivity, owner_principal=rec.owner_principal,
-                    causation_id=rec.causation_id, summary=rec.summary, metadata=meta,
-                    run_id=rec.run_id, parent_run_id=rec.parent_run_id, call_path=rec.call_path,
-                    stage=rec.stage, log_type=rec.log_type, log_urn=rec.log_urn, custody=rec.custody,
-                )
-            else:
-                at_raw = str(item.get("at") or item.get("timestamp") or "").strip()
-                at_us = parse_utc_us(at_raw) if at_raw else int(datetime.now(UTC).timestamp() * 1_000_000)
-                event_type = str(item.get("event_type") or "").strip()
-                uri_raw = str(item.get("uri") or "").strip()
-                if not uri_raw:
-                    if event_type:
-                        event_slug = re.sub(r"[^a-z0-9._-]+", "-", event_type.lower()).strip("-") or "probe"
-                        uri_raw = f"proc://fixplesk/pentest/{event_slug}"
-                    else:
-                        uri_raw = "proc://fixplesk/security/probe"
-                raw_status = str(item.get("status") or "succeeded").strip() or "succeeded"
-                lower_status = raw_status.lower()
-                mapped_status = _FIXPLESK_LOG_STATUS_MAP.get(lower_status, lower_status)
-                status = mapped_status if mapped_status in VALID_STATUSES else "unknown"
-                control = str(item.get("control") or "").strip()
-                target_id = str(item.get("target_id") or "").strip()
-                summary_raw = str(item.get("summary") or "").strip()
-                if not summary_raw:
-                    summary_raw = " ".join(p for p in (event_type, control, target_id) if p) or uri_raw
-                digest = hashlib.sha256(f"{uri_raw}|{raw_status}|{at_raw}|{idx}".encode()).hexdigest()[:16]
-                meta: dict[str, Any] = {
-                    "location_ip6": loc["ip6"],
-                    "location_urn": loc["location_urn"],
-                    "host_urn": loc["host_urn"],
-                }
-                if status != raw_status:
-                    meta["raw_status"] = raw_status
-                if event_type:
-                    meta["event_type"] = event_type
-                if control:
-                    meta["control"] = control
-                if target_id:
-                    meta["target_id"] = target_id
-                if item.get("schema"):
-                    meta["schema"] = item.get("schema")
-                rec = UrtEventRecord(
-                    event_id=f"fixplesk-{digest}", kind="log", source="fixplesk",
-                    urt=UrtTime(at_us=at_us), uri=OperationUri.parse(uri_raw),
-                    outputs=(DataRef(urn=loc["location_urn"]),), status=status, actor=principal,
-                    owner_principal=principal, summary=summary_raw[:240],
-                    metadata=meta,
-                    custody=Custody(commissioned_by=principal, executed_by="fixplesk"),
-                )
             out.append(rec)
             if len(out) >= limit:
                 return out

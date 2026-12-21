@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-301",
+  "summary": "Decompose classify_mesh_subject into alarm and lane classifiers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-301/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/mesh_comm.py",
+    "tests/test_mesh_comm_classify_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "f5fc18d6847aa40b69509a2ca036691cbf58129e",
+    "outcome": "Decompose classify_mesh_subject in src/urtlog/mesh_comm.py into payload extraction, alarm signal detection, and head/lane classifiers (classify_mesh_subject AST CC <= 6, every new helper AST CC <= 10) and remove unused defaultdict with helper unit tests in tests/test_mesh_comm_classify_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to 9-lane mesh subject classification, priority preemption, or ValueError contracts.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _URT_MODE_LANES, _extract_mesh_payload_parts, _extract_mesh_alarm_signals, _is_mesh_alarm, _classify_simple_mesh_head, _classify_mesh_control_lane, and _classify_urt_lane above classify_mesh_subject.",
+      "components": [
+        {
+          "name": "urtlog-mesh-subject-classifier",
+          "paths": [
+            "src/urtlog/mesh_comm.py",
+            "tests/test_mesh_comm_classify_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-301 commit; changes are confined to src/urtlog/mesh_comm.py and tests/test_mesh_comm_classify_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_mesh_comm_classify_helpers.py tests/test_mesh_comm.py tests/test_mesh_comm_evops_helpers.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of classify_mesh_subject <= 6 and all helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base f5fc18d6847aa40b69509a2ca036691cbf58129e",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

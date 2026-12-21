@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-316",
+  "summary": "refactor(vault): decompose UrnVault.get ACL and audit helpers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-316/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/vault.py",
+    "tests/test_vault_get_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "0f66fcda3b68f2e3deabc13294adf2a9683e5de7",
+    "outcome": "Decompose UrnVault.get in src/urtlog/vault.py into focused ACL, explicit-deny, blob-integrity, and audit helpers (UrnVault.get AST CC <= 6, every helper AST CC <= 10) with helper unit tests in tests/test_vault_get_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to vault ACL evaluation, explicit policy DENY precedence, digest verification, or audit events.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _extract_vault_acl, _matches_prefixed_member, _matches_vault_recipient, _has_explicit_vault_grant, _find_explicit_urn_deny, _resolve_vault_allow_rule, _is_vault_access_allowed, _load_verified_blob, and _emit_vault_read_audit above UrnVault.",
+      "components": [
+        {
+          "name": "urtlog-vault-get",
+          "paths": [
+            "src/urtlog/vault.py",
+            "tests/test_vault_get_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-316 commit; changes are confined to src/urtlog/vault.py and tests/test_vault_get_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_vault_get_helpers.py tests/test_security_vault_split.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of UrnVault.get <= 6 and all helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 0f66fcda3b68f2e3deabc13294adf2a9683e5de7",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

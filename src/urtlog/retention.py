@@ -128,6 +128,168 @@ def _now_utc_us() -> int:
     return int(datetime.now(timezone.utc).timestamp() * 1_000_000)
 
 
+def _resolve_reference_us(policy: RetentionPolicy) -> int:
+    """Resolve effective UTC microsecond reference timestamp from policy or wall clock."""
+    return policy.now_us if policy.now_us is not None else _now_utc_us()
+
+
+def _partition_rows_by_sources(rows: list[Any], preserved_set: set[str]) -> tuple[list[Any], list[Any]]:
+    """Split event rows into preserved-source rows and remaining rows in original order."""
+    preserved = [row for row in rows if row["source"] in preserved_set]
+    others = [row for row in rows if row["source"] not in preserved_set]
+    return preserved, others
+
+
+def _select_kept_rows_by_max_events(
+    kept: list[Any],
+    max_events: int,
+    preserve_sources: tuple[str, ...],
+) -> list[Any]:
+    """Bound kept rows to `max_events` while honoring `preserve_sources` priority."""
+    if max_events <= 0:
+        return []
+    if not preserve_sources:
+        return kept[-max_events:]
+    preserved_set = set(preserve_sources)
+    preserved, others = _partition_rows_by_sources(kept, preserved_set)
+    if len(preserved) >= max_events:
+        return preserved[-max_events:]
+    remaining = max_events - len(preserved)
+    kept_other_ids = {row["event_id"] for row in others[-remaining:]}
+    return [
+        row
+        for row in kept
+        if row["source"] in preserved_set or row["event_id"] in kept_other_ids
+    ]
+
+
+def _compute_compaction_removals(
+    rows: list[Any],
+    policy: RetentionPolicy,
+    *,
+    reference_us: int,
+    pinned_ids: set[str],
+) -> tuple[int, list[str]]:
+    """Return `(events_after, removed_ids)` applying age, count, and pinned contract exclusions."""
+    kept = rows
+    if policy.keep_days is not None:
+        cutoff_us = reference_us - int(policy.keep_days * _US_PER_DAY)
+        kept = [row for row in kept if row["at_us"] >= cutoff_us]
+    if policy.max_events is not None:
+        kept = _select_kept_rows_by_max_events(kept, policy.max_events, policy.preserve_sources)
+    kept_ids = {row["event_id"] for row in kept} | (pinned_ids & {row["event_id"] for row in rows})
+    removed_ids = [row["event_id"] for row in rows if row["event_id"] not in kept_ids]
+    return len(kept_ids), removed_ids
+
+
+def _archive_and_delete_removed_events(
+    conn: Any,
+    state_dir: Path,
+    removed_ids: list[str],
+    *,
+    now_us: int,
+) -> dict[str, Any]:
+    """Archive removed events with chain links, delete SQLite/FTS rows, and stage journal rebuild."""
+    # History is never dropped silently: archive removed events with their chain links first.
+    archived = chain.archive_removed(conn, state_dir, removed_ids, now_us)
+    for offset in range(0, len(removed_ids), _BATCH_SIZE):
+        batch = removed_ids[offset : offset + _BATCH_SIZE]
+        placeholders = ",".join("?" for _ in batch)
+        conn.execute(f"DELETE FROM events WHERE event_id IN ({placeholders})", batch)
+        conn.execute(f"DELETE FROM events_fts WHERE event_id IN ({placeholders})", batch)
+    event_journal.stage_rebuild(conn)
+    return archived
+
+
+def _expire_store_archives(conn: Any, state_dir: Path, policy: RetentionPolicy) -> dict[str, Any]:
+    """Compute or apply archive expiry under `policy.archive_keep_days`."""
+    if policy.archive_keep_days is None:
+        return {"archives_expired": 0, "archive_bytes_freed": 0, "problems": []}
+    reference_us = _resolve_reference_us(policy)
+    cutoff_us = reference_us - int(policy.archive_keep_days * _US_PER_DAY)
+    return chain.expire_archives(conn, state_dir / "archive", cutoff_us, reference_us, dry_run=policy.dry_run)
+
+
+def _run_compaction_transaction(
+    store: "UrtLogStore",
+    policy: RetentionPolicy,
+) -> tuple[int, int, list[str], dict[str, Any] | None, dict[str, Any]]:
+    """Compute compaction plan and, unless dry-run, execute archival/deletion transactionally."""
+    transaction = nullcontext(store.conn) if policy.dry_run else store._event_transaction()
+    with transaction as conn:
+        rows = conn.execute("SELECT event_id, at_us, source FROM events ORDER BY at_us, seq").fetchall()
+        events_before = len(rows)
+        reference_us = _resolve_reference_us(policy)
+        pinned_ids = contracts.pinned_contract_event_ids(conn, now_us=reference_us)
+        events_after, removed_ids = _compute_compaction_removals(
+            rows, policy, reference_us=reference_us, pinned_ids=pinned_ids,
+        )
+        archived = None
+        if removed_ids and not policy.dry_run:
+            archived = _archive_and_delete_removed_events(
+                conn, store.state_dir, removed_ids, now_us=_resolve_reference_us(policy),
+            )
+        expiry = _expire_store_archives(conn, store.state_dir, policy)
+    return events_before, events_after, removed_ids, archived, expiry
+
+
+def _finalize_store_compaction(
+    store: "UrtLogStore",
+    policy: RetentionPolicy,
+    *,
+    removed_ids: list[str],
+    archives_expired: int,
+) -> bool:
+    """Apply post-commit cleanup, event-journal recovery, VACUUM, and sibling WAL checkpoint."""
+    if policy.archive_keep_days is not None:
+        chain.delete_expired_files(store.conn, store.state_dir / "archive")
+    if removed_ids:
+        store._recover_event_journal()
+    vacuumed = False
+    if policy.vacuum and (removed_ids or archives_expired or _file_size(Path(f"{store.db_path}-wal")) > 0):
+        store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        store.conn.execute("VACUUM")
+        store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        vacuumed = True
+    if policy.vacuum:
+        _checkpoint_sibling_sqlite(store.state_dir / "registry.sqlite3")
+    return vacuumed
+
+
+def _build_retention_report(
+    *,
+    dry_run: bool,
+    events_before: int,
+    events_after: int,
+    removed_count: int,
+    jsonl_before: int,
+    jsonl_after: int,
+    sqlite_before: int,
+    sqlite_after: int,
+    vacuumed: bool,
+    archived: dict[str, Any] | None,
+    expiry: dict[str, Any],
+) -> RetentionReport:
+    """Construct the immutable `RetentionReport` summary from pre/post metrics and archive info."""
+    return RetentionReport(
+        schema="uritime.urtlog.retention-report/v1",
+        dry_run=dry_run,
+        events_before=events_before,
+        events_after=events_after,
+        removed_events=removed_count,
+        jsonl_bytes_before=jsonl_before,
+        jsonl_bytes_after=jsonl_after,
+        sqlite_bytes_before=sqlite_before,
+        sqlite_bytes_after=sqlite_after,
+        vacuumed=vacuumed,
+        archive_path=archived["archive_path"] if archived else None,
+        archive_sha256=archived["archive_sha256"] if archived else None,
+        archives_expired=expiry["archives_expired"],
+        archive_bytes_freed=expiry["archive_bytes_freed"],
+        archive_problems=tuple(expiry["problems"]),
+    )
+
+
 def compact_store(
     store: "UrtLogStore",
     *,
@@ -154,111 +316,41 @@ def compact_store(
 
     jsonl_before = _file_size(store.jsonl_path)
     sqlite_before = _sqlite_total_size(store.db_path)
-
-    transaction = nullcontext(store.conn) if policy.dry_run else store._event_transaction()
-    with transaction as conn:
-        rows = conn.execute("SELECT event_id, at_us, source FROM events ORDER BY at_us, seq").fetchall()
-        events_before = len(rows)
-        reference_us = policy.now_us if policy.now_us is not None else _now_utc_us()
-        pinned_ids = contracts.pinned_contract_event_ids(conn, now_us=reference_us)
-        kept = rows
-        if policy.keep_days is not None:
-            cutoff_us = reference_us - int(policy.keep_days * _US_PER_DAY)
-            kept = [row for row in kept if row["at_us"] >= cutoff_us]
-        if policy.max_events is not None:
-            if policy.max_events <= 0:
-                kept = []
-            elif policy.preserve_sources:
-                preserved_set = set(policy.preserve_sources)
-                preserved = [row for row in kept if row["source"] in preserved_set]
-                if len(preserved) >= policy.max_events:
-                    kept = preserved[-policy.max_events :]
-                else:
-                    remaining = policy.max_events - len(preserved)
-                    others = [row for row in kept if row["source"] not in preserved_set]
-                    kept_other_ids = {row["event_id"] for row in others[-remaining:]}
-                    kept = [
-                        row
-                        for row in kept
-                        if row["source"] in preserved_set or row["event_id"] in kept_other_ids
-                    ]
-            else:
-                kept = kept[-policy.max_events :]
-        kept_ids = {row["event_id"] for row in kept} | (pinned_ids & {row["event_id"] for row in rows})
-        removed_ids = [row["event_id"] for row in rows if row["event_id"] not in kept_ids]
-        events_after = len(kept_ids)
-        removed_count = len(removed_ids)
-
-        archived = None
-        if removed_ids and not policy.dry_run:
-            # History is never dropped silently: archive removed events with their chain links first.
-            archived = chain.archive_removed(
-                conn, store.state_dir, removed_ids,
-                policy.now_us if policy.now_us is not None else _now_utc_us(),
-            )
-            for offset in range(0, len(removed_ids), _BATCH_SIZE):
-                batch = removed_ids[offset : offset + _BATCH_SIZE]
-                placeholders = ",".join("?" for _ in batch)
-                conn.execute(f"DELETE FROM events WHERE event_id IN ({placeholders})", batch)
-                conn.execute(f"DELETE FROM events_fts WHERE event_id IN ({placeholders})", batch)
-            event_journal.stage_rebuild(conn)
-
-        expiry = {"archives_expired": 0, "archive_bytes_freed": 0, "problems": []}
-        if policy.archive_keep_days is not None:
-            reference_us = policy.now_us if policy.now_us is not None else _now_utc_us()
-            expiry = chain.expire_archives(
-                conn, store.state_dir / "archive", reference_us - int(policy.archive_keep_days * _US_PER_DAY),
-                reference_us, dry_run=policy.dry_run,
-            )
+    events_before, events_after, removed_ids, archived, expiry = _run_compaction_transaction(store, policy)
 
     if policy.dry_run:
-        return RetentionReport(
-            schema="uritime.urtlog.retention-report/v1",
+        return _build_retention_report(
             dry_run=True,
             events_before=events_before,
             events_after=events_after,
-            removed_events=removed_count,
-            jsonl_bytes_before=jsonl_before,
-            jsonl_bytes_after=jsonl_before,
-            sqlite_bytes_before=sqlite_before,
-            sqlite_bytes_after=sqlite_before,
+            removed_count=len(removed_ids),
+            jsonl_before=jsonl_before,
+            jsonl_after=jsonl_before,
+            sqlite_before=sqlite_before,
+            sqlite_after=sqlite_before,
             vacuumed=False,
-            archives_expired=expiry["archives_expired"],
-            archive_bytes_freed=expiry["archive_bytes_freed"],
-            archive_problems=tuple(expiry["problems"]),
+            archived=None,
+            expiry=expiry,
         )
 
-    if policy.archive_keep_days is not None:
-        chain.delete_expired_files(store.conn, store.state_dir / "archive")
-
-    if removed_ids:
-        store._recover_event_journal()
-
-    vacuumed = False
-    if policy.vacuum and (removed_ids or expiry["archives_expired"] or _file_size(Path(f"{store.db_path}-wal")) > 0):
-        store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        store.conn.execute("VACUUM")
-        store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        vacuumed = True
-    if policy.vacuum:
-        _checkpoint_sibling_sqlite(store.state_dir / "registry.sqlite3")
-
-    return RetentionReport(
-        schema="uritime.urtlog.retention-report/v1",
+    vacuumed = _finalize_store_compaction(
+        store,
+        policy,
+        removed_ids=removed_ids,
+        archives_expired=expiry["archives_expired"],
+    )
+    return _build_retention_report(
         dry_run=False,
         events_before=events_before,
         events_after=events_after,
-        removed_events=removed_count,
-        jsonl_bytes_before=jsonl_before,
-        jsonl_bytes_after=_file_size(store.jsonl_path),
-        sqlite_bytes_before=sqlite_before,
-        sqlite_bytes_after=_sqlite_total_size(store.db_path),
+        removed_count=len(removed_ids),
+        jsonl_before=jsonl_before,
+        jsonl_after=_file_size(store.jsonl_path),
+        sqlite_before=sqlite_before,
+        sqlite_after=_sqlite_total_size(store.db_path),
         vacuumed=vacuumed,
-        archive_path=archived["archive_path"] if archived else None,
-        archive_sha256=archived["archive_sha256"] if archived else None,
-        archives_expired=expiry["archives_expired"],
-        archive_bytes_freed=expiry["archive_bytes_freed"],
-        archive_problems=tuple(expiry["problems"]),
+        archived=archived,
+        expiry=expiry,
     )
 
 

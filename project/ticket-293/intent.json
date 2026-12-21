@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-293",
+  "summary": "Decompose register_contract_handlers into module-level helpers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-293/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/contracts.py",
+    "tests/test_contract_handler_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "522a6be782a2def40d7798648958aad8855f3b9d",
+    "outcome": "Decompose register_contract_handlers in src/urtlog/contracts.py into cohesive module-level handlers and receipt verification helpers (register_contract_handlers AST CC <= 3, every new helper AST CC <= 10) with helper unit coverage in tests/test_contract_handler_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to proc://uribus/contracts/* operations, validation rules, error types, or role gates.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _clean_str, _handle_contract_propose, _verify_ratify_receipt, _handle_contract_ratify, _handle_contract_resolve, _handle_contract_verify, _handle_contract_revoke, _handle_contract_list, and _handle_contract_usage above register_contract_handlers.",
+      "components": [
+        {
+          "name": "urtlog-contract-handlers",
+          "paths": [
+            "src/urtlog/contracts.py",
+            "tests/test_contract_handler_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-293 commit; changes are confined to src/urtlog/contracts.py and tests/test_contract_handler_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_contract_handler_helpers.py tests/test_contracts.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of register_contract_handlers <= 3 and all new helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 522a6be782a2def40d7798648958aad8855f3b9d",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

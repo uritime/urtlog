@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .security import AccessContext
 from .uribus_conformal_cascade import (
@@ -27,9 +27,6 @@ from .uribus_scope_standards import (
     upcast_ticket_envelope,
     upsert_scope_standards,
 )
-
-if TYPE_CHECKING:
-    from .decision import UrtDecisionAdvisor
 
 SCOPE_STANDARDS_SET = "proc://uribus/scope/standards/set"
 SCOPE_STANDARDS_GET = "proc://uribus/scope/standards/get"
@@ -97,60 +94,90 @@ _DRIFT_ACTION_OPTIONS: dict[str, str] = {
 }
 
 
-def classify_ticket_anomaly(envelope: Mapping[str, Any]) -> dict[str, Any]:
-    """Deterministic $0 9-class anomaly classifier aligned with wellmanifest/uribench."""
+_ENV_UNEVALUABLE_TOKENS: tuple[str, ...] = (
+    "enospc",
+    "no space left",
+    "docker daemon",
+    "sqlite locked",
+    "http 503",
+    "module not found",
+    "unevaluable",
+)
+_SCHEMA_DRIFT_CODES: frozenset[str] = frozenset(
+    {"UNKNOWN_STATE", "MISSING_FAILURE_CLASS", "AMBIGUOUS_EXECUTOR_QUEUE", "MISSING_TICKET_ID"}
+)
+_ANOMALY_KEYWORD_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("complexity_smuggling", ("smuggl", "bypass complexity")),
+    ("scope_creep_drift", ("scope creep", "out-of-scope")),
+    ("lint_or_style_regression", ("ruff", "lint", "formatting")),
+    ("missing_test_or_unreproduced", ("unreproduced", "missing test")),
+    ("duplicate_or_coupling_bloat", ("duplicat", "coupling", "monolith")),
+    ("complexity_hotspot", ("complexity", "cyclomatic", "cc >")),
+    ("behavioral_test_regression", ("regression", "failing test", "assertionerror", "failed")),
+)
+
+
+def _str_field(mapping: Mapping[str, Any], key: str) -> str:
+    """Read a mapping field as string, treating falsy values as empty text."""
+    return str(mapping.get(key) or "")
+
+
+def _extract_anomaly_inputs(envelope: Mapping[str, Any]) -> tuple[str, set[str]]:
+    """Normalize lowercased ticket text and drift signal code set from an envelope."""
     canonical = envelope.get("canonical") or {}
+    labels = " ".join(str(x) for x in (canonical.get("labels") or ()))
     text = " ".join(
         [
-            str(canonical.get("title") or ""),
-            str(canonical.get("description_summary") or ""),
-            str(canonical.get("reason_code") or ""),
-            " ".join(str(x) for x in (canonical.get("labels") or ())),
+            _str_field(canonical, "title"),
+            _str_field(canonical, "description_summary"),
+            _str_field(canonical, "reason_code"),
+            labels,
         ]
     ).lower()
     drift = list(envelope.get("drift_signals") or ())
-    drift_codes = {str(d.get("code") or "") for d in drift if isinstance(d, Mapping)}
+    drift_codes = {_str_field(d, "code") for d in drift if isinstance(d, Mapping)}
+    return text, drift_codes
 
-    if any(tok in text for tok in ("enospc", "no space left", "docker daemon", "sqlite locked", "http 503", "module not found", "unevaluable")):
-        anomaly_class = "environment_or_tool_unevaluable"
-    elif drift_codes & {"UNKNOWN_STATE", "MISSING_FAILURE_CLASS", "AMBIGUOUS_EXECUTOR_QUEUE", "MISSING_TICKET_ID"} or "schema" in text or "strict_v1" in text:
-        anomaly_class = "contract_or_schema_drift"
-    elif "smuggl" in text or "bypass complexity" in text:
-        anomaly_class = "complexity_smuggling"
-    elif "scope creep" in text or "out-of-scope" in text:
-        anomaly_class = "scope_creep_drift"
-    elif "ruff" in text or "lint" in text or "formatting" in text:
-        anomaly_class = "lint_or_style_regression"
-    elif "unreproduced" in text or "missing test" in text:
-        anomaly_class = "missing_test_or_unreproduced"
-    elif "duplicat" in text or "coupling" in text or "monolith" in text:
-        anomaly_class = "duplicate_or_coupling_bloat"
-    elif "complexity" in text or "cyclomatic" in text or "cc >" in text:
-        anomaly_class = "complexity_hotspot"
-    elif any(tok in text for tok in ("regression", "failing test", "assertionerror", "failed")):
-        anomaly_class = "behavioral_test_regression"
-    elif drift_codes:
-        anomaly_class = "contract_or_schema_drift"
-    else:
-        anomaly_class = "none"
 
-    fail_closed_halt = anomaly_class == "environment_or_tool_unevaluable"
-    if fail_closed_halt:
-        triz_mode = "halt_and_remediate_env"
-        paradigm = "halt_and_remediate_env"
-    elif anomaly_class == "lint_or_style_regression":
-        triz_mode = "fast_path"
-        paradigm = "baseline_direct"
-    elif anomaly_class != "none" or drift_codes:
-        triz_mode = "triz_lean"
-        paradigm = "concept_twin_triz"
-    else:
-        triz_mode = "facts_only"
-        paradigm = "baseline_direct"
+def _match_keyword_anomaly(text: str) -> str | None:
+    """Match the highest-precedence keyword rule against lowercased ticket text."""
+    for anomaly_class, tokens in _ANOMALY_KEYWORD_RULES:
+        if any(tok in text for tok in tokens):
+            return anomaly_class
+    return None
 
+
+def _resolve_anomaly_class(text: str, drift_codes: set[str]) -> str:
+    """Classify ticket anomaly across environment, schema drift, keyword rules, and fallback."""
+    if any(tok in text for tok in _ENV_UNEVALUABLE_TOKENS):
+        return "environment_or_tool_unevaluable"
+    if (drift_codes & _SCHEMA_DRIFT_CODES) or "schema" in text or "strict_v1" in text:
+        return "contract_or_schema_drift"
+    matched = _match_keyword_anomaly(text)
+    if matched is not None:
+        return matched
+    return "contract_or_schema_drift" if drift_codes else "none"
+
+
+def _resolve_triz_routing(anomaly_class: str, drift_codes: set[str]) -> tuple[str, str]:
+    """Map anomaly class and drift signals to `(triz_mode, recommended_paradigm)`."""
+    if anomaly_class == "environment_or_tool_unevaluable":
+        return "halt_and_remediate_env", "halt_and_remediate_env"
+    if anomaly_class == "lint_or_style_regression":
+        return "fast_path", "baseline_direct"
+    if anomaly_class != "none" or drift_codes:
+        return "triz_lean", "concept_twin_triz"
+    return "facts_only", "baseline_direct"
+
+
+def classify_ticket_anomaly(envelope: Mapping[str, Any]) -> dict[str, Any]:
+    """Deterministic $0 9-class anomaly classifier aligned with wellmanifest/uribench."""
+    text, drift_codes = _extract_anomaly_inputs(envelope)
+    anomaly_class = _resolve_anomaly_class(text, drift_codes)
+    triz_mode, paradigm = _resolve_triz_routing(anomaly_class, drift_codes)
     return {
         "anomaly_class": anomaly_class,
-        "fail_closed_halt": fail_closed_halt,
+        "fail_closed_halt": anomaly_class == "environment_or_tool_unevaluable",
         "triz_mode": triz_mode,
         "recommended_paradigm": paradigm,
     }

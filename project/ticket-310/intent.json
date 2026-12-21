@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-310",
+  "summary": "Decompose classify_ticket_anomaly into rule and routing helpers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-310/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/uribus_ticket_preprocess.py",
+    "tests/test_uribus_ticket_anomaly_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "3fbe9ea890bb9cdb44cbf6de497a5d34ff3adbe3",
+    "outcome": "Decompose classify_ticket_anomaly in src/urtlog/uribus_ticket_preprocess.py into rule tables and focused extraction/classification/routing helpers (classify_ticket_anomaly AST CC <= 6, every new helper AST CC <= 10) with helper unit tests in tests/test_uribus_ticket_anomaly_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to 9-class anomaly precedence or TRIZ routing outputs.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Remove unused TYPE_CHECKING import and extract _ENV_UNEVALUABLE_TOKENS, _SCHEMA_DRIFT_CODES, _ANOMALY_KEYWORD_RULES, _str_field, _extract_anomaly_inputs, _match_keyword_anomaly, _resolve_anomaly_class, and _resolve_triz_routing above classify_ticket_anomaly.",
+      "components": [
+        {
+          "name": "urtlog-uribus-ticket-anomaly",
+          "paths": [
+            "src/urtlog/uribus_ticket_preprocess.py",
+            "tests/test_uribus_ticket_anomaly_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-310 commit; changes are confined to src/urtlog/uribus_ticket_preprocess.py and tests/test_uribus_ticket_anomaly_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_uribus_ticket_anomaly_helpers.py tests/test_uribus_scope_preprocessing.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of classify_ticket_anomaly <= 6 and all helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 3fbe9ea890bb9cdb44cbf6de497a5d34ff3adbe3",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

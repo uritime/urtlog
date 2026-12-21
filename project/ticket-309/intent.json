@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-309",
+  "summary": "Decompose compact_store into retention selection and finalize helpers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-309/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/retention.py",
+    "tests/test_retention_compact_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "93505b0227e9ae11c433d4f93912d30cf55e3e3d",
+    "outcome": "Decompose compact_store in src/urtlog/retention.py into retention row selection, archival/deletion transaction, post-commit finalization, and report builder helpers (compact_store AST CC <= 5, every new helper AST CC <= 10) with helper unit tests in tests/test_retention_compact_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to retention pruning, chain archival, archive expiry, VACUUM triggers, or dry-run reporting.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _resolve_reference_us, _partition_rows_by_sources, _select_kept_rows_by_max_events, _compute_compaction_removals, _archive_and_delete_removed_events, _expire_store_archives, _run_compaction_transaction, _finalize_store_compaction, and _build_retention_report above compact_store in src/urtlog/retention.py.",
+      "components": [
+        {
+          "name": "urtlog-retention-compact",
+          "paths": [
+            "src/urtlog/retention.py",
+            "tests/test_retention_compact_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-309 commit; changes are confined to src/urtlog/retention.py and tests/test_retention_compact_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_retention_compact_helpers.py tests/test_retention.py tests/test_retention_archive_expiry.py tests/test_retention_integrity.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of compact_store <= 5 and all helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 93505b0227e9ae11c433d4f93912d30cf55e3e3d",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

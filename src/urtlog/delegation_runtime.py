@@ -527,50 +527,83 @@ def validate_mcp_registry_document(
     return reg
 
 
-def _validate_schema_value(name: str, val: Any, prop_schema: Mapping[str, Any]) -> None:
-    expected_type = prop_schema.get("type")
-    if expected_type == "string":
-        if not isinstance(val, str):
-            raise ArgumentConstraintError(f"{name} must be a string")
-        min_len = prop_schema.get("minLength")
-        max_len = prop_schema.get("maxLength")
-        if isinstance(min_len, int) and len(val) < min_len:
-            raise ArgumentConstraintError(f"{name} length < {min_len}")
-        if isinstance(max_len, int) and len(val) > max_len:
-            raise ArgumentConstraintError(f"{name} length > {max_len}")
-    elif expected_type == "integer":
+_SCHEMA_SIMPLE_TYPES: dict[str, tuple[type | tuple[type, ...], str]] = {
+    "boolean": (bool, "a boolean"),
+    "array": (list, "an array"),
+    "object": (Mapping, "an object"),
+}
+
+
+def _validate_schema_string(name: str, val: Any, prop_schema: Mapping[str, Any]) -> None:
+    """Validate string type and `minLength`/`maxLength` schema constraints."""
+    if not isinstance(val, str):
+        raise ArgumentConstraintError(f"{name} must be a string")
+    min_len = prop_schema.get("minLength")
+    max_len = prop_schema.get("maxLength")
+    if isinstance(min_len, int) and len(val) < min_len:
+        raise ArgumentConstraintError(f"{name} length < {min_len}")
+    if isinstance(max_len, int) and len(val) > max_len:
+        raise ArgumentConstraintError(f"{name} length > {max_len}")
+
+
+def _validate_schema_numeric_type(name: str, val: Any, expected_type: str) -> None:
+    """Validate `integer` and `number` JSON-schema types while rejecting booleans."""
+    if expected_type == "integer":
         if isinstance(val, bool) or not isinstance(val, int):
             raise ArgumentConstraintError(f"{name} must be an integer")
     elif expected_type == "number":
         if isinstance(val, bool) or not isinstance(val, (int, float)):
             raise ArgumentConstraintError(f"{name} must be a number")
-    elif expected_type == "boolean":
-        if not isinstance(val, bool):
-            raise ArgumentConstraintError(f"{name} must be a boolean")
-    elif expected_type == "array":
-        if not isinstance(val, list):
-            raise ArgumentConstraintError(f"{name} must be an array")
-    elif expected_type == "object":
-        if not isinstance(val, Mapping):
-            raise ArgumentConstraintError(f"{name} must be an object")
 
+
+def _validate_schema_type(name: str, val: Any, prop_schema: Mapping[str, Any]) -> None:
+    """Validate `val` against the expected JSON-schema `type`, if declared."""
+    expected_type = prop_schema.get("type")
+    if expected_type == "string":
+        _validate_schema_string(name, val, prop_schema)
+    elif expected_type in ("integer", "number"):
+        _validate_schema_numeric_type(name, val, expected_type)
+    elif expected_type in _SCHEMA_SIMPLE_TYPES:
+        expected_cls, label = _SCHEMA_SIMPLE_TYPES[expected_type]
+        if not isinstance(val, expected_cls):
+            raise ArgumentConstraintError(f"{name} must be {label}")
+
+
+def _validate_schema_const_enum(name: str, val: Any, prop_schema: Mapping[str, Any]) -> None:
+    """Validate `const` and `enum` schema value restrictions."""
     if "const" in prop_schema and val != prop_schema["const"]:
         raise ArgumentConstraintError(f"{name}={val!r} != const={prop_schema['const']!r}")
     if "enum" in prop_schema and val not in prop_schema["enum"]:
         raise ArgumentConstraintError(f"{name}={val!r} not in allowed enum {prop_schema['enum']!r}")
-    if not isinstance(val, bool) and isinstance(val, (int, float)):
-        if "minimum" in prop_schema and val < prop_schema["minimum"]:
-            raise ArgumentConstraintError(f"{name}={val} < minimum={prop_schema['minimum']}")
-        if "maximum" in prop_schema and val > prop_schema["maximum"]:
-            raise ArgumentConstraintError(f"{name}={val} > maximum={prop_schema['maximum']}")
 
-    if any(name == key or name.endswith(key) for key in _CREDENTIAL_PROP_KEYS):
-        if not isinstance(val, str):
-            raise ArgumentConstraintError(f"{name} must be an opaque URN/ni reference string")
-        try:
-            DataRef(urn=val.strip(), sensitivity="secret")
-        except ValueError as exc:
-            raise ArgumentConstraintError(f"{name} rejected: only URN/ni credential references are allowed") from exc
+
+def _validate_schema_numeric_bounds(name: str, val: Any, prop_schema: Mapping[str, Any]) -> None:
+    """Validate `minimum` and `maximum` bounds for non-boolean numeric values."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return
+    if "minimum" in prop_schema and val < prop_schema["minimum"]:
+        raise ArgumentConstraintError(f"{name}={val} < minimum={prop_schema['minimum']}")
+    if "maximum" in prop_schema and val > prop_schema["maximum"]:
+        raise ArgumentConstraintError(f"{name}={val} > maximum={prop_schema['maximum']}")
+
+
+def _validate_credential_prop(name: str, val: Any) -> None:
+    """Enforce opaque URN/`ni://` reference values on credential-named arguments."""
+    if not any(name == key or name.endswith(key) for key in _CREDENTIAL_PROP_KEYS):
+        return
+    if not isinstance(val, str):
+        raise ArgumentConstraintError(f"{name} must be an opaque URN/ni reference string")
+    try:
+        DataRef(urn=val.strip(), sensitivity="secret")
+    except ValueError as exc:
+        raise ArgumentConstraintError(f"{name} rejected: only URN/ni credential references are allowed") from exc
+
+
+def _validate_schema_value(name: str, val: Any, prop_schema: Mapping[str, Any]) -> None:
+    _validate_schema_type(name, val, prop_schema)
+    _validate_schema_const_enum(name, val, prop_schema)
+    _validate_schema_numeric_bounds(name, val, prop_schema)
+    _validate_credential_prop(name, val)
 
 
 def _validate_arguments(input_schema: Mapping[str, Any], arguments: Mapping[str, Any]) -> dict[str, Any]:

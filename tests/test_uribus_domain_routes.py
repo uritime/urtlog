@@ -131,7 +131,7 @@ _PROACTIVE_PILOT_HANDLERS: tuple[str, ...] = (
 )
 
 
-def test_uribus_autonomy_profile_conformance_all_12_families_and_25_handlers(
+def test_uribus_autonomy_profile_conformance_all_12_families_and_declared_handlers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -157,7 +157,7 @@ def test_uribus_autonomy_profile_conformance_all_12_families_and_25_handlers(
         assert report["compliant"] is True
         assert (
             report["handler_count"]
-            == 25
+            == 26
             + len(DEVICE_QUEUE_HANDLERS)
             + len(OBSERVABILITY_URIBUS_HANDLERS)
             + len(AUTONOMY_STATUS_HANDLERS)

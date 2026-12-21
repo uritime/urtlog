@@ -1,6 +1,7 @@
 """Fail-closed dual-mode executor with 6-stage lifecycle, in-flight typed logs, custody propagation, and audit."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
 import json
 import subprocess
@@ -55,6 +56,7 @@ class UrtExecutor:
         summary: str = "",
         metadata: dict[str, Any] | None = None,
         seq_hint: int = 0,
+        claim_once: bool = False,
     ) -> UrtEventRecord:
         urt = (
             UrtTime(at_us=start_us, start_us=start_us, end_us=end_us, tzid=plan.urt.tzid)
@@ -76,11 +78,12 @@ class UrtExecutor:
             recipients=plan_custody.recipients,
         )
         call_path = f"/{plan.event_id}/{run_id}/{stage}" + (f"/{seq_hint:03d}_{log_type}" if stage == "in_flight" else "")
+        event_identity = {"plan": plan.event_id, "scope": "approved-task-execution"} if claim_once else {
+            "plan": plan.event_id, "run": run_id, "stage": stage, "seq": seq_hint, "status": status,
+            "at": start_us, "summary": summary,
+        }
         rec = UrtEventRecord(
-            event_id=_derived_event_id(
-                "exec",
-                {"plan": plan.event_id, "run": run_id, "stage": stage, "seq": seq_hint, "status": status, "at": start_us, "summary": summary},
-            ),
+            event_id=_derived_event_id("exec", event_identity),
             kind="log",
             source=plan.source,
             urt=urt,
@@ -109,7 +112,9 @@ class UrtExecutor:
             log_urn=log_urn,
             custody=custody,
         )
-        self.store.append(rec)
+        inserted = self.store.append(rec)
+        if claim_once and not inserted:
+            raise PermissionError("approval_plan_execution_already_claimed")
         return rec
 
     def _invoke_capability(
@@ -284,10 +289,14 @@ class UrtExecutor:
         now_us: int,
         repository: str | None = None,
         max_steps: int = 50,
+        plan_event_id: str | None = None,
+        before_execute: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        """Run all due, authorized, dependency-satisfied `PLAN` records once with full 6-stage lifecycle & audit."""
+        """Run due plans, optionally selecting one event and checking authorization before effects."""
+        if before_execute is not None and not plan_event_id:
+            raise ValueError("execution authorization requires an exact plan selector")
         dag = self.store.plan_dag(ctx, repository=repository, include_settled=False)
-        if not dag["ok"]:
+        if not dag["ok"] and (plan_event_id is None or plan_event_id in dag["cycle_event_ids"]):
             return {
                 "ok": False,
                 "error": "plan_cycle_detected",
@@ -313,10 +322,10 @@ class UrtExecutor:
             if steps_run >= max_steps:
                 break
             plan_id = step["event_id"]
-            if plan_id in settled:
+            if (plan_event_id is not None and plan_id != plan_event_id) or plan_id in settled:
                 continue
             plan = self.store.get_record(plan_id)
-            if plan is None:
+            if plan is None or plan.metadata.get("requires_explicit_execution") is True:
                 continue
             run_id = _derived_event_id("run", {"plan": plan_id, "at": now_us, "actor": ctx.principal})
 
@@ -482,6 +491,14 @@ class UrtExecutor:
             if missing_urns:
                 waiting_inputs.append({"plan_id": plan_id, "missing_urns": missing_urns})
                 continue
+
+            if before_execute is not None:
+                self._emit_log(
+                    plan, ctx, run_id=run_id, stage="started", status="started", start_us=now_us,
+                    log_type="security", inputs=(), outputs=(), claim_once=True,
+                    summary="reserved exact approval execution",
+                )
+                before_execute()
 
             in_refs_tuple = tuple(resolved_in_refs)
             if in_refs_tuple:

@@ -30,6 +30,7 @@ FACADE_URIBUS_HANDLERS: tuple[str, ...] = (
     "proc://uribus/registry/poa",
     "proc://uribus/task/plan",
     "proc://uribus/task/execute",
+    "proc://uribus/task/execute-exact",
     "proc://uribus/task/status",
     "proc://uribus/decision/d1",
     "proc://uribus/eval/record",
@@ -83,6 +84,15 @@ def _dispatch_poa_registry(facade: Any, args: dict[str, Any], envelope: Any) -> 
     return facade.poa_registry(_resolve_caller_ctx(envelope), limit=int(args.get("limit", 64)), view=view)
 
 
+def _execute_exact_task(facade: Any, arguments: dict[str, Any], envelope: Any) -> dict[str, Any]:
+    permitted = {"plan_event_id", "plan_hash", "uri"}
+    if set(arguments) - permitted:
+        raise ValueError("invalid exact task execution arguments")
+    return facade.task_execute(
+        _resolve_caller_ctx(envelope), {**arguments, "tenant": envelope.tenant}, require_approval=True,
+    )
+
+
 def register_facade_uribus_handlers(facade: Any) -> None:
     """Expose unified service/device/app/code operations on UriBus with PLAN->LOG auditing."""
     bus = facade.uribus
@@ -105,6 +115,7 @@ def register_facade_uribus_handlers(facade: Any) -> None:
         ("proc://uribus/registry/poa", discover_roles, lambda a, e: _dispatch_poa_registry(facade, a, e)),
         ("proc://uribus/task/plan", read_roles, lambda a, e: facade.task_plan(_resolve_caller_ctx(e), dict(a))),
         ("proc://uribus/task/execute", ops_roles, lambda a, e: facade.task_execute(_resolve_caller_ctx(e), dict(a))),
+        ("proc://uribus/task/execute-exact", ops_roles, lambda a, e: _execute_exact_task(facade, a, e)),
         ("proc://uribus/task/status", read_roles, lambda a, e: facade.task_status(_resolve_caller_ctx(e), dict(a))),
         ("proc://uribus/decision/d1", read_roles, lambda a, e: _dispatch_uribus_decide_d1(facade, _resolve_caller_ctx(e), dict(a))),
         ("proc://uribus/eval/record", ("ops", "admin", "system", "node"), lambda a, e: facade.eval_record(_resolve_caller_ctx(e), dict(a))),

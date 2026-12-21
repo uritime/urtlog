@@ -311,25 +311,84 @@ def observe_check(store, event, *, principal, post_json=_post_loopback_json, def
     return result
 
 
-def _record_check(store, event, principal, post_json):
-    """Return the fact receipt and whether its native Reflex record was inserted."""
+def _valid_repo_slug(repo: object) -> bool:
+    if not isinstance(repo, str):
+        return False
+    parts = repo.split("/")
+    return len(parts) == 2 and all(TOKEN.fullmatch(p) for p in parts)
+
+
+def _validate_check_identity(event: dict) -> tuple[str, str, str, str]:
     check, code = event.get("operation"), event.get("failure_code")
     repo, target = event.get("repository"), event.get("task_id") or "repository"
+    if (
+        not all(isinstance(v, str) and TOKEN.fullmatch(v) for v in (code, target, check))
+        or not check.startswith(("dev.", "ops."))
+        or not _valid_repo_slug(repo)
+    ):
+        raise ValueError("incomplete check.fact evidence, check identity or outcome")
+    return check, code, repo, target
+
+
+def _validate_check_evidence(event: dict) -> tuple[str, str, str, int]:
     source_id, digest = event.get("source_event_id"), event.get("evidence_digest")
     outcome, at = event.get("outcome"), event.get("occurred_at")
-    if (not all(isinstance(v, str) and TOKEN.fullmatch(v) for v in (code, target, check))
-        or not check.startswith(("dev.", "ops.")) or not isinstance(repo, str)
-        or len(repo.split("/")) != 2 or not all(TOKEN.fullmatch(p) for p in repo.split("/"))
-        or not isinstance(source_id, str) or not 0 < len(source_id) <= 256
-        or not isinstance(digest, str) or not re.fullmatch("[0-9a-fA-F]{64}", digest)
-        or outcome not in ("failure", "success") or not isinstance(at, str) or not at):
+    if (
+        not isinstance(source_id, str)
+        or not 0 < len(source_id) <= 256
+        or not isinstance(digest, str)
+        or not re.fullmatch("[0-9a-fA-F]{64}", digest)
+        or outcome not in ("failure", "success")
+        or not isinstance(at, str)
+        or not at
+    ):
         raise ValueError("incomplete check.fact evidence, check identity or outcome")
-    at_us = parse_utc_us(at)
-    scope = _id(principal, repo, check, target, code)
-    eid = "fact-" + _id(scope, source_id)
     status = "failed" if outcome == "failure" else "succeeded"
-    proof = _producer_digest(event)
-    reflex = adapt_reflex_analysis({"events": [event]})[0]
+    return source_id, digest, status, parse_utc_us(at)
+
+
+def _compute_check_transition_and_episode(
+    latest, status: str, at_us: int, eid: str
+) -> tuple[str, str | None, bool]:
+    if latest and latest.urt.at_us == at_us and latest.status != status:
+        raise ValueError("conflicting check outcomes at the same timestamp")
+    late = latest is not None and at_us < latest.urt.at_us
+    active = latest is not None and latest.status == "failed"
+    transition = _transition(status, active, late)
+    episode = latest.metadata["episode"] if active and not late else None
+    if transition == "opened":
+        episode = eid
+    return transition, episode, late
+
+
+def _build_check_observation(
+    eid, scope, repo, check, code, target, status, at_us,
+    principal, digest, source_id, proof, reflex, transition, episode, event,
+) -> UrtEventRecord:
+    metadata = {
+        "transition": transition, "check": check, "code": code, "target": target,
+        "episode": episode, "source_event_id": source_id, "reflex_event_id": reflex.event_id,
+        "producer_digest": proof,
+    }
+    category = event.get("failure_category")
+    if transition == "opened" and isinstance(category, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,63}", category):
+        metadata["failure_category"] = category
+    return UrtEventRecord(
+        event_id=eid, kind="log", source=SOURCE, urt=UrtTime(at_us=at_us),
+        uri=OperationUri.parse(f"check://reflex/{check}/{code}"), repository=repo,
+        actor="subactor/reflex", owner_principal=principal, run_id=scope, status=status,
+        causation_id=episode if episode != eid else None, summary=transition,
+        inputs=(DataRef(urn=f"urn:uritime:evidence:{_id(source_id)}", role="evidence",
+                        digest="ni:///sha-256;" + digest.lower()), *reflex.outputs),
+        outputs=(DataRef(urn=f"urn:uritime:check:{eid}", role="observation"),),
+        metadata=metadata,
+    )
+
+
+def _persist_check_observation(
+    store, scope, eid, repo, check, code, target, status,
+    at_us, principal, digest, source_id, proof, reflex, event,
+) -> tuple[dict, bool, bool]:
     inserted = False
     with _locked(store, scope):
         latest = _latest(store, scope)
@@ -338,46 +397,50 @@ def _record_check(store, event, principal, post_json):
             _verify_replay(store, existing, status, at_us, digest, proof)
             observation = existing
         else:
-            if latest and latest.urt.at_us == at_us and latest.status != status:
-                raise ValueError("conflicting check outcomes at the same timestamp")
-            late = latest is not None and at_us < latest.urt.at_us
-            active = latest is not None and latest.status == "failed"
-            transition = _transition(status, active, late)
-            episode = latest.metadata["episode"] if active and not late else None
-            if transition == "opened":
-                episode = eid
+            transition, episode, late = _compute_check_transition_and_episode(latest, status, at_us, eid)
             inserted = store.append(reflex)
-            metadata = {"transition": transition, "check": check, "code": code, "target": target,
-                        "episode": episode, "source_event_id": source_id, "reflex_event_id": reflex.event_id,
-                        "producer_digest": proof}
-            category = event.get("failure_category")
-            if transition == "opened" and isinstance(category, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,63}", category):
-                metadata["failure_category"] = category
-            observation = UrtEventRecord(
-                event_id=eid, kind="log", source=SOURCE, urt=UrtTime(at_us=at_us),
-                uri=OperationUri.parse(f"check://reflex/{check}/{code}"), repository=repo,
-                actor="subactor/reflex", owner_principal=principal, run_id=scope, status=status,
-                causation_id=episode if episode != eid else None, summary=transition,
-                inputs=(DataRef(urn=f"urn:uritime:evidence:{_id(source_id)}", role="evidence",
-                                digest="ni:///sha-256;" + digest.lower()), *reflex.outputs),
-                outputs=(DataRef(urn=f"urn:uritime:check:{eid}", role="observation"),),
-                metadata=metadata,
+            observation = _build_check_observation(
+                eid, scope, repo, check, code, target, status, at_us,
+                principal, digest, source_id, proof, reflex, transition, episode, event,
             )
             store.append(observation)
             if not late:
                 latest = observation
-        result = {"event_id": eid, "transition": observation.metadata["transition"],
-                  "episode": observation.metadata["episode"], "replay": bool(existing)}
-        active = latest and latest.status == "failed" and result["episode"] == latest.metadata["episode"]
-    if active:
-        if post_json is None:
-            advice = store.get_record("fact-advice-" + result["episode"])
-            if advice is None:
-                result["advice"] = "queued"
-            else:
-                result.update(advice="recorded", receipt=advice.event_id, choice=advice.metadata["choice"])
+        result = {
+            "event_id": eid,
+            "transition": observation.metadata["transition"],
+            "episode": observation.metadata["episode"],
+            "replay": bool(existing),
+        }
+        active = bool(latest and latest.status == "failed" and result["episode"] == latest.metadata["episode"])
+    return result, inserted, active
+
+
+def _attach_active_check_advice(store, scope, result, post_json) -> None:
+    if post_json is None:
+        advice = store.get_record("fact-advice-" + result["episode"])
+        if advice is None:
+            result["advice"] = "queued"
         else:
-            result.update(_advise_active(store, scope, result["episode"], post_json))
+            result.update(advice="recorded", receipt=advice.event_id, choice=advice.metadata["choice"])
+        return
+    result.update(_advise_active(store, scope, result["episode"], post_json))
+
+
+def _record_check(store, event, principal, post_json):
+    """Return the fact receipt and whether its native Reflex record was inserted."""
+    check, code, repo, target = _validate_check_identity(event)
+    source_id, digest, status, at_us = _validate_check_evidence(event)
+    scope = _id(principal, repo, check, target, code)
+    eid = "fact-" + _id(scope, source_id)
+    proof = _producer_digest(event)
+    reflex = adapt_reflex_analysis({"events": [event]})[0]
+    result, inserted, active = _persist_check_observation(
+        store, scope, eid, repo, check, code, target, status,
+        at_us, principal, digest, source_id, proof, reflex, event,
+    )
+    if active:
+        _attach_active_check_advice(store, scope, result, post_json)
     return result, inserted
 
 

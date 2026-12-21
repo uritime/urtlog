@@ -1,6 +1,7 @@
 """Stage 2+3 runtime collectors (`new-project` leases + TellMesh routes/services/devices) and MCP registry enforcer."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
@@ -287,6 +288,104 @@ def grants_from_tellmesh_routes(
     return tuple(grants)
 
 
+def _nonempty_text(value: Any, default: str) -> str:
+    """Coerce `value` to trimmed text or fall back to `default` when blank."""
+    return str(value or default).strip() or default
+
+
+def _optional_str(mapping: Mapping[str, Any], key: str) -> str | None:
+    """Return `str(mapping[key])` when present and truthy, else `None`."""
+    return str(mapping[key]) if mapping.get(key) else None
+
+
+def _entry_available(mapping: Mapping[str, Any]) -> bool:
+    """Resolve availability boolean from `available` with `online` fallback."""
+    return bool(mapping.get("available", mapping.get("online", True)))
+
+
+def _build_tellmesh_service_entry(svc: Mapping[str, Any]) -> RegistryEntry:
+    """Validate and construct a Pillar-2 URL `RegistryEntry` from TellMesh metadata."""
+    url = str(svc.get("url") or svc.get("address") or "").strip()
+    if not url:
+        raise ValueError("service entry requires non-empty url")
+    system = _nonempty_text(svc.get("system"), "tellmesh")
+    return RegistryEntry(
+        entry_id=str(svc.get("entry_id") or url_prefix_path(url).replace("/", ":")),
+        kind="url",
+        address=url,
+        owner=_nonempty_text(svc.get("owner"), system),
+        system=system,
+        description=str(svc.get("description") or f"Service {url}").strip(),
+        effects=tuple(_clean_str_tuple(svc.get("effects") or ("read",))),
+        available=_entry_available(svc),
+        canonical=True,
+        revision=str(svc.get("revision") or "tellmesh"),
+        expires_at=_optional_str(svc, "expires_at"),
+        metadata=dict(svc.get("metadata") or {}),
+    )
+
+
+def _build_tellmesh_device_entry(dev: Mapping[str, Any]) -> RegistryEntry:
+    """Validate and construct a Pillar-3 device URN `RegistryEntry`."""
+    urn = str(dev.get("urn") or "").strip()
+    DataRef(urn=urn)
+    system = _nonempty_text(dev.get("system"), "tellmesh")
+    meta = dict(dev.get("metadata") or {})
+    if dev.get("device_id"):
+        meta.setdefault("device_id", str(dev["device_id"]).strip())
+    return RegistryEntry(
+        entry_id=str(dev.get("entry_id") or res_prefix_path(urn).replace("/", ":")),
+        kind="urn",
+        address=urn,
+        owner=_nonempty_text(dev.get("owner"), system),
+        system=system,
+        description=str(dev.get("description") or f"Device {urn}").strip(),
+        effects=("read",),
+        available=_entry_available(dev),
+        canonical=True,
+        sensitivity=_normalize_sens(dev.get("sensitivity"), "internal"),
+        revision=str(dev.get("revision") or "tellmesh"),
+        expires_at=_optional_str(dev, "expires_at"),
+        metadata=meta,
+    )
+
+
+def _build_tellmesh_credential_entry(cred: Mapping[str, Any]) -> RegistryEntry:
+    """Validate an opaque credential reference URN and construct its `RegistryEntry`."""
+    urn = str(cred.get("urn") or "").strip()
+    # Reject raw secret tokens fail-closed: only opaque `urn:` / `ni://` refs are accepted.
+    DataRef(urn=urn, sensitivity="secret")
+    system = _nonempty_text(cred.get("system"), "vault")
+    return RegistryEntry(
+        entry_id=str(cred.get("entry_id") or res_prefix_path(urn).replace("/", ":")),
+        kind="urn",
+        address=urn,
+        owner=_nonempty_text(cred.get("owner"), system),
+        system=system,
+        description=str(cred.get("description") or f"Credential ref {urn}").strip(),
+        effects=("read",),
+        available=_entry_available(cred),
+        canonical=True,
+        sensitivity=_normalize_sens(cred.get("sensitivity"), "secret"),
+        revision=str(cred.get("revision") or "vault"),
+        expires_at=_optional_str(cred, "expires_at"),
+        metadata=dict(cred.get("metadata") or {}),
+    )
+
+
+def _upsert_entries(
+    registry: UnifiedRegistry,
+    items: Iterable[Mapping[str, Any]],
+    builder: Callable[[Mapping[str, Any]], RegistryEntry],
+) -> int:
+    """Build and upsert each entry from `items`, returning the processed count."""
+    count = 0
+    for item in items:
+        registry.upsert(builder(item))
+        count += 1
+    return count
+
+
 def sync_tellmesh_services_and_devices(
     registry: UnifiedRegistry,
     *,
@@ -295,80 +394,11 @@ def sync_tellmesh_services_and_devices(
     credentials: Iterable[Mapping[str, Any]] = (),
 ) -> dict[str, int]:
     """Upsert Pillar-2 URL services and Pillar-3 device/credential URNs into `UnifiedRegistry`."""
-    svc_count = 0
-    for svc in services:
-        url = str(svc.get("url") or svc.get("address") or "").strip()
-        if not url:
-            raise ValueError("service entry requires non-empty url")
-        system = str(svc.get("system") or "tellmesh").strip() or "tellmesh"
-        entry = RegistryEntry(
-            entry_id=str(svc.get("entry_id") or url_prefix_path(url).replace("/", ":")),
-            kind="url",
-            address=url,
-            owner=str(svc.get("owner") or system).strip() or system,
-            system=system,
-            description=str(svc.get("description") or f"Service {url}").strip(),
-            effects=tuple(_clean_str_tuple(svc.get("effects") or ("read",))),
-            available=bool(svc.get("available", svc.get("online", True))),
-            canonical=True,
-            revision=str(svc.get("revision") or "tellmesh"),
-            expires_at=str(svc["expires_at"]) if svc.get("expires_at") else None,
-            metadata=dict(svc.get("metadata") or {}),
-        )
-        registry.upsert(entry)
-        svc_count += 1
-
-    dev_count = 0
-    for dev in devices:
-        urn = str(dev.get("urn") or "").strip()
-        DataRef(urn=urn)
-        system = str(dev.get("system") or "tellmesh").strip() or "tellmesh"
-        meta = dict(dev.get("metadata") or {})
-        if dev.get("device_id"):
-            meta.setdefault("device_id", str(dev["device_id"]).strip())
-        entry = RegistryEntry(
-            entry_id=str(dev.get("entry_id") or res_prefix_path(urn).replace("/", ":")),
-            kind="urn",
-            address=urn,
-            owner=str(dev.get("owner") or system).strip() or system,
-            system=system,
-            description=str(dev.get("description") or f"Device {urn}").strip(),
-            effects=("read",),
-            available=bool(dev.get("available", dev.get("online", True))),
-            canonical=True,
-            sensitivity=_normalize_sens(dev.get("sensitivity"), "internal"),
-            revision=str(dev.get("revision") or "tellmesh"),
-            expires_at=str(dev["expires_at"]) if dev.get("expires_at") else None,
-            metadata=meta,
-        )
-        registry.upsert(entry)
-        dev_count += 1
-
-    cred_count = 0
-    for cred in credentials:
-        urn = str(cred.get("urn") or "").strip()
-        # Reject raw secret tokens fail-closed: only opaque `urn:` / `ni://` refs are accepted.
-        DataRef(urn=urn, sensitivity="secret")
-        system = str(cred.get("system") or "vault").strip() or "vault"
-        entry = RegistryEntry(
-            entry_id=str(cred.get("entry_id") or res_prefix_path(urn).replace("/", ":")),
-            kind="urn",
-            address=urn,
-            owner=str(cred.get("owner") or system).strip() or system,
-            system=system,
-            description=str(cred.get("description") or f"Credential ref {urn}").strip(),
-            effects=("read",),
-            available=bool(cred.get("available", cred.get("online", True))),
-            canonical=True,
-            sensitivity=_normalize_sens(cred.get("sensitivity"), "secret"),
-            revision=str(cred.get("revision") or "vault"),
-            expires_at=str(cred["expires_at"]) if cred.get("expires_at") else None,
-            metadata=dict(cred.get("metadata") or {}),
-        )
-        registry.upsert(entry)
-        cred_count += 1
-
-    return {"services": svc_count, "devices": dev_count, "credentials": cred_count}
+    return {
+        "services": _upsert_entries(registry, services, _build_tellmesh_service_entry),
+        "devices": _upsert_entries(registry, devices, _build_tellmesh_device_entry),
+        "credentials": _upsert_entries(registry, credentials, _build_tellmesh_credential_entry),
+    }
 
 
 def _unwrap_mcp_registry_document(

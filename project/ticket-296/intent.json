@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-296",
+  "summary": "Decompose validate_mcp_registry_document into cohesive validation helpers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-296/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/delegation_runtime.py",
+    "tests/test_delegation_registry_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "a40904c99a66bc47be8305b28eac407b9e6ace77",
+    "outcome": "Decompose validate_mcp_registry_document in src/urtlog/delegation_runtime.py into cohesive unwrapping, header, operation identity/availability/field/schema, and digest verification helpers (validate_mcp_registry_document AST CC <= 4, every helper AST CC <= 10) with helper unit tests in tests/test_delegation_registry_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to wellmanifest.mcp/registry/v1 or uritime.urtlog.delegation-surface/v1 validation semantics.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _unwrap_mcp_registry_document, _validate_mcp_registry_header, _validate_mcp_operation_identity, _validate_mcp_operation_availability, _validate_mcp_operation_fields, _validate_mcp_operation_schemas, and _verify_mcp_registry_digests above validate_mcp_registry_document.",
+      "components": [
+        {
+          "name": "urtlog-delegation-registry",
+          "paths": [
+            "src/urtlog/delegation_runtime.py",
+            "tests/test_delegation_registry_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-296 commit; changes are confined to src/urtlog/delegation_runtime.py and tests/test_delegation_registry_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_delegation_registry_helpers.py tests/test_delegation_runtime.py tests/test_delegation.py tests/test_delegation_end_to_end.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of validate_mcp_registry_document <= 4 and all helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base a40904c99a66bc47be8305b28eac407b9e6ace77",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

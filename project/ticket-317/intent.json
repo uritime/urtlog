@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-317",
+  "summary": "refactor(delegation): decompose sync_tellmesh_services_and_devices builders",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-317/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/delegation_runtime.py",
+    "tests/test_delegation_runtime_sync_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "595b40849bbfb8ccf894cd91c5e2613295c5f24a",
+    "outcome": "Decompose sync_tellmesh_services_and_devices in src/urtlog/delegation_runtime.py into field normalization, entry builder, and upsert helpers (sync_tellmesh_services_and_devices AST CC == 1, every new helper AST CC <= 9) with helper unit tests in tests/test_delegation_runtime_sync_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to service, device, or credential entry normalization or fail-closed URN validation.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _nonempty_text, _optional_str, _entry_available, _build_tellmesh_service_entry, _build_tellmesh_device_entry, _build_tellmesh_credential_entry, and _upsert_entries above sync_tellmesh_services_and_devices.",
+      "components": [
+        {
+          "name": "urtlog-tellmesh-sync",
+          "paths": [
+            "src/urtlog/delegation_runtime.py",
+            "tests/test_delegation_runtime_sync_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-317 commit; changes are confined to src/urtlog/delegation_runtime.py and tests/test_delegation_runtime_sync_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_delegation_runtime_sync_helpers.py tests/test_delegation_runtime.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of sync_tellmesh_services_and_devices == 1 and all helpers <= 9; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 595b40849bbfb8ccf894cd91c5e2613295c5f24a",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-294",
+  "summary": "Decompose export_resource_access_catalog helpers in resource_access.py",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-294/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/resource_access.py",
+    "tests/test_resource_access_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "c7e4734192914644420a2978f8a548fb14360e50",
+    "outcome": "Decompose export_resource_access_catalog in src/urtlog/resource_access.py into cohesive POA, UriBus, expiry, classification, and registry-entry helpers (export_resource_access_catalog AST CC <= 6, every new helper AST CC <= 10) with helper unit coverage in tests/test_resource_access_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to wellmanifest.resource-access-catalog/v1 output, skipped counters, fail-closed invocable rules, or vault credential refs.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _CORE_URIBUS_PRIORITY, _add_catalog_resource, _export_poa_operations, _export_uribus_handlers, _parse_entry_expiry, _classify_registry_entry, _build_non_secret_registry_resource, _export_registry_entry, and _export_registry_rows above export_resource_access_catalog.",
+      "components": [
+        {
+          "name": "urtlog-resource-access-export",
+          "paths": [
+            "src/urtlog/resource_access.py",
+            "tests/test_resource_access_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-294 commit; changes are confined to src/urtlog/resource_access.py and tests/test_resource_access_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_resource_access_helpers.py tests/test_resource_access_export.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of export_resource_access_catalog <= 6 and all new helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base c7e4734192914644420a2978f8a548fb14360e50",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

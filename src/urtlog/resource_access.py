@@ -93,6 +93,12 @@ _URIBUS_HANDLER_EFFECTS: dict[str, str] = {
 _LOCATOR = re.compile(r"\A[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9._~:/@%+-]{1,287}\Z")
 _IDENT_BAD = re.compile(r"[^a-z0-9._-]+")
 _REPO_BAD = re.compile(r"[^a-z0-9._/-]+")
+_CORE_URIBUS_PRIORITY = {
+    "proc://uribus/system/ping": 0,
+    "proc://uribus/profile/conformance": 1,
+    "proc://uribus/decision/d1": 2,
+    "proc://uribus/device/discover": 3,
+}
 
 
 def _iso(us: int) -> str:
@@ -210,6 +216,269 @@ def _collect_registry_rows(registry: UnifiedRegistry, ctx: AccessContext, search
     return [*priority_rows, *observed_rows]
 
 
+def _add_catalog_resource(
+    resources: dict[tuple[str, str], dict[str, Any]],
+    skipped: dict[str, int],
+    item: dict[str, Any],
+    limit: int,
+) -> None:
+    key = (item["kind"], item["address"])
+    if key in resources:
+        return
+    if len(resources) >= limit:
+        skipped["limit"] += 1
+        return
+    resources[key] = item
+
+
+def _export_poa_candidate(
+    row: Mapping[str, Any],
+    *,
+    observed: int,
+    now: int,
+    limit: int,
+    resources: dict[tuple[str, str], dict[str, Any]],
+    skipped: dict[str, int],
+) -> None:
+    effects = _effects(row.get("effects"))
+    address = str(row.get("address", ""))
+    if not effects:
+        skipped["mutating"] += 1
+        return
+    if not _safe_locator(address):
+        skipped["unsafe_address"] += 1
+        return
+    raw_exp = row.get("expires_at")
+    expires = parse_utc_us(raw_exp) if raw_exp else None
+    if expires is not None and expires <= observed:
+        skipped["expired"] += 1
+        return
+    _add_catalog_resource(
+        resources,
+        skipped,
+        _resource(
+            kind="operation",
+            cls=_identifier(row.get("metadata", {}).get("kind", "proc"), "proc"),
+            address=address,
+            owner=str(row.get("system") or "oqllm"),
+            source="generated",
+            source_ref=SOURCE_POA,
+            observed_us=observed,
+            expires_us=expires,
+            effects=effects,
+            invocable=(expires is None or expires > now),
+            detail=[DETAIL_REF],
+            revision_basis=row,
+        ),
+        limit,
+    )
+
+
+def _export_poa_operations(
+    registry: UnifiedRegistry,
+    ctx: AccessContext,
+    catalog: PolyglotUriCatalog | None,
+    *,
+    allowed_effects: frozenset[str],
+    now: int,
+    limit: int,
+    resources: dict[tuple[str, str], dict[str, Any]],
+    skipped: dict[str, int],
+) -> None:
+    snapshot = registry.conn.execute(
+        "SELECT issued_us FROM poa_current WHERE issued_us <= ? AND expires_us > ?", (now, now),
+    ).fetchone()
+    observed = min(int(snapshot["issued_us"]) if snapshot else now, now)
+    for row in registry.decision_candidates(ctx, catalog, allowed_effects=allowed_effects, limit=64):
+        _export_poa_candidate(row, observed=observed, now=now, limit=limit, resources=resources, skipped=skipped)
+
+
+def _export_uribus_handlers(
+    uribus: Any | None,
+    *,
+    now: int,
+    limit: int,
+    resources: dict[tuple[str, str], dict[str, Any]],
+    skipped: dict[str, int],
+) -> None:
+    if uribus is None:
+        return
+    raw_handlers = list((uribus.status() or {}).get("handlers") or ())
+    # Export core UriBus routes ahead of extended observability probes when a tight catalog limit applies.
+    handlers = sorted(raw_handlers, key=lambda item: (_CORE_URIBUS_PRIORITY.get(str(item), 10), str(item)))
+    for pattern in handlers:
+        address = str(pattern or "").strip()
+        if "*" in address or not _safe_locator(address):
+            if address:
+                skipped["unsafe_address"] += 1
+            continue
+        handler_effect = _URIBUS_HANDLER_EFFECTS.get(address)
+        if handler_effect is None:
+            skipped["mutating"] += 1
+            continue
+        _add_catalog_resource(
+            resources,
+            skipped,
+            _resource(
+                kind="operation",
+                cls="proc",
+                address=address,
+                owner="uritime/urtlog",
+                source="declared",
+                source_ref=SOURCE_URIBUS,
+                observed_us=now,
+                expires_us=None,
+                effects=[handler_effect],
+                invocable=True,
+                detail=[DETAIL_REF],
+                revision_basis={"handler": address, "effect": handler_effect},
+            ),
+            limit,
+        )
+
+
+def _parse_entry_expiry(item: Mapping[str, Any], observed: int) -> tuple[int | None, bool]:
+    raw_exp = item.get("expires_at")
+    if not raw_exp:
+        return None, False
+    try:
+        expires = parse_utc_us(raw_exp)
+    except (ValueError, TypeError, AttributeError):
+        return None, True
+    if expires <= observed:
+        return expires, True
+    return expires, False
+
+
+def _classify_registry_entry(
+    item: Mapping[str, Any],
+    address: str,
+    effects: list[str],
+) -> tuple[str, str, bool]:
+    reg_kind = item.get("kind")
+    meta = item.get("metadata") or {}
+    if reg_kind == "uri":
+        return "operation", _identifier(meta.get("kind", "proc"), "proc"), False  # fail-closed parity with search()
+    if reg_kind == "url":
+        return "service", _identifier(address.partition(":")[0] + "-endpoint", "endpoint"), bool(item.get("available")) and bool(effects)
+    is_device = bool(meta.get("device_id")) or str(item.get("description", "")).startswith("Device ")
+    kind = "device" if is_device else "data-source"
+    cls = "tellmesh-device" if is_device else _identifier(str(item.get("system") or "") + "-urn", "urn")
+    return kind, cls, bool(item.get("available")) and bool(effects)
+
+
+def _build_non_secret_registry_resource(
+    item: Mapping[str, Any],
+    address: str,
+    observed: int,
+    expires: int | None,
+    effects: list[str],
+    now: int,
+) -> dict[str, Any]:
+    meta = item.get("metadata") or {}
+    kind, cls, invocable = _classify_registry_entry(item, address, effects)
+    source = "generated"
+    if item.get("revision") == "observed" or str(item.get("entry_id", "")).startswith("observed:"):
+        source = "discovered"
+        invocable = False
+        if expires is None:
+            expires = observed + int(DISCOVERED_TTL.total_seconds() * 1_000_000)
+    if expires is not None and expires <= now:
+        invocable = False
+    detail = [DETAIL_REF] + ([MCP_DETAIL_REF] if "inputSchema" in meta else [])
+    return _resource(
+        kind=kind,
+        cls=cls,
+        address=address,
+        owner=item.get("owner", ""),
+        source=source,
+        observed_us=observed,
+        expires_us=expires,
+        effects=effects,
+        invocable=invocable,
+        detail=detail,
+        revision_basis=item,
+    )
+
+
+def _export_registry_entry(
+    item: Mapping[str, Any],
+    *,
+    updated: Mapping[str, int],
+    now: int,
+    limit: int,
+    resources: dict[tuple[str, str], dict[str, Any]],
+    skipped: dict[str, int],
+) -> None:
+    address = str(item.get("address") or "")
+    if not _safe_locator(address):
+        skipped["unsafe_address"] += 1
+        return
+    observed = min(updated.get(address, now), now)
+    observed -= observed % 1_000_000
+    expires, is_expired = _parse_entry_expiry(item, observed)
+    if is_expired:
+        skipped["expired"] += 1
+        return
+    sensitivity = str(item.get("sensitivity") or "internal")
+    if item.get("kind") == "urn" and sensitivity == "secret":
+        _add_catalog_resource(
+            resources,
+            skipped,
+            _resource(
+                kind="credential-ref",
+                cls="vault-ref",
+                address=f"vault://uritime.urtlog/{address}",
+                owner=item.get("owner") or "unknown",
+                source="generated",
+                observed_us=observed,
+                expires_us=expires,
+                effects=[],
+                invocable=False,
+                detail=[],
+                revision_basis=item,
+            ),
+            limit,
+        )
+        return
+    effects = _effects(item.get("effects"))
+    if effects is None:
+        skipped["mutating"] += 1
+        return
+    _add_catalog_resource(
+        resources,
+        skipped,
+        _build_non_secret_registry_resource(item, address, observed, expires, effects, now),
+        limit,
+    )
+
+
+def _export_registry_rows(
+    registry: UnifiedRegistry,
+    ctx: AccessContext,
+    *,
+    now: int,
+    limit: int,
+    resources: dict[tuple[str, str], dict[str, Any]],
+    skipped: dict[str, int],
+) -> None:
+    search_limit = max(1, min(1023, limit))
+    rows = _collect_registry_rows(registry, ctx, search_limit)
+    updated = {
+        r["address"]: int(r["updated_at_us"])
+        for r in registry.conn.execute("SELECT address, updated_at_us FROM registry_entries").fetchall()
+    }
+    for item in rows:
+        _export_registry_entry(
+            item,
+            updated=updated,
+            now=now,
+            limit=limit,
+            resources=resources,
+            skipped=skipped,
+        )
+
+
 def export_resource_access_catalog(
     registry: UnifiedRegistry,
     ctx: AccessContext,
@@ -232,127 +501,18 @@ def export_resource_access_catalog(
     resources: dict[tuple[str, str], dict[str, Any]] = {}
     skipped = {"mutating": 0, "unsafe_address": 0, "expired": 0, "limit": 0}
 
-    def add(item: dict[str, Any]) -> None:
-        key = (item["kind"], item["address"])
-        if key in resources:
-            return
-        if len(resources) >= limit:
-            skipped["limit"] += 1
-            return
-        resources[key] = item
-
-    snapshot = registry.conn.execute(
-        "SELECT issued_us FROM poa_current WHERE issued_us <= ? AND expires_us > ?", (now, now),
-    ).fetchone()
-    for row in registry.decision_candidates(ctx, catalog, allowed_effects=allowed_effects, limit=64):
-        effects = _effects(row.get("effects"))
-        address = str(row.get("address") or "")
-        if effects is None or not effects:
-            skipped["mutating"] += 1
-            continue
-        if not _safe_locator(address):
-            skipped["unsafe_address"] += 1
-            continue
-        observed = min(int(snapshot["issued_us"]) if snapshot else now, now)
-        expires = parse_utc_us(row["expires_at"]) if row.get("expires_at") else None
-        if expires is not None and expires <= observed:
-            skipped["expired"] += 1
-            continue
-        add(_resource(
-            kind="operation", cls=_identifier(row.get("metadata", {}).get("kind", "proc"), "proc"),
-            address=address, owner=row.get("system") or "oqllm", source="generated", source_ref=SOURCE_POA,
-            observed_us=observed, expires_us=expires, effects=effects,
-            invocable=expires is None or expires > now, detail=[DETAIL_REF], revision_basis=row,
-        ))
-
-    if uribus is not None:
-        raw_handlers = list((uribus.status() or {}).get("handlers") or ())
-        # Export core UriBus routes ahead of extended observability probes when a tight catalog limit applies.
-        core_priority = {
-            "proc://uribus/system/ping": 0,
-            "proc://uribus/profile/conformance": 1,
-            "proc://uribus/decision/d1": 2,
-            "proc://uribus/device/discover": 3,
-        }
-        handlers = sorted(raw_handlers, key=lambda item: (core_priority.get(str(item), 10), str(item)))
-        for pattern in handlers:
-            address = str(pattern or "").strip()
-            if "*" in address or not _safe_locator(address):
-                if address:
-                    skipped["unsafe_address"] += 1
-                continue
-            handler_effect = _URIBUS_HANDLER_EFFECTS.get(address)
-            if handler_effect is None:
-                skipped["mutating"] += 1
-                continue
-            add(_resource(
-                kind="operation", cls="proc", address=address, owner="uritime/urtlog",
-                source="declared", source_ref=SOURCE_URIBUS, observed_us=now, expires_us=None,
-                effects=[handler_effect], invocable=True, detail=[DETAIL_REF],
-                revision_basis={"handler": address, "effect": handler_effect},
-            ))
-
-    search_limit = max(1, min(1023, limit))
-    rows = _collect_registry_rows(registry, ctx, search_limit)
-    updated = {
-        r["address"]: int(r["updated_at_us"])
-        for r in registry.conn.execute("SELECT address, updated_at_us FROM registry_entries").fetchall()
-    }
-    for item in rows:
-        address = str(item.get("address") or "")
-        if not _safe_locator(address):
-            skipped["unsafe_address"] += 1
-            continue
-        observed = min(updated.get(address, now), now)
-        observed -= observed % 1_000_000
-        expires = None
-        if item.get("expires_at"):
-            try:
-                expires = parse_utc_us(item["expires_at"])
-            except (ValueError, TypeError, AttributeError):
-                skipped["expired"] += 1
-                continue
-            if expires <= observed:
-                skipped["expired"] += 1
-                continue
-        reg_kind = item.get("kind")
-        sensitivity = str(item.get("sensitivity") or "internal")
-        meta = item.get("metadata") or {}
-        if reg_kind == "urn" and sensitivity == "secret":
-            add(_resource(
-                kind="credential-ref", cls="vault-ref", address=f"vault://uritime.urtlog/{address}",
-                owner=item.get("owner"), source="generated", observed_us=observed,
-                expires_us=expires, effects=[], invocable=False, detail=[], revision_basis=item,
-            ))
-            continue
-        effects = _effects(item.get("effects"))
-        if effects is None:
-            skipped["mutating"] += 1
-            continue
-        observed_only = item.get("revision") == "observed" or str(item.get("entry_id", "")).startswith("observed:")
-        if reg_kind == "uri":
-            kind, cls = "operation", _identifier(meta.get("kind", "proc"), "proc")
-            invocable = False  # same fail-closed rule as UnifiedRegistry.search()
-        elif reg_kind == "url":
-            kind, cls = "service", _identifier(address.partition(":")[0] + "-endpoint", "endpoint")
-            invocable = bool(item.get("available")) and bool(effects)
-        else:
-            is_device = bool(meta.get("device_id")) or str(item.get("description", "")).startswith("Device ")
-            kind = "device" if is_device else "data-source"
-            cls = "tellmesh-device" if is_device else _identifier(item.get("system", "") + "-urn", "urn")
-            invocable = bool(item.get("available")) and bool(effects)
-        source = "discovered" if observed_only else "generated"
-        if source == "discovered":
-            invocable = False
-            expires = expires or observed + int(DISCOVERED_TTL.total_seconds() * 1_000_000)
-        if invocable and expires is not None and expires <= now:
-            invocable = False
-        detail = [DETAIL_REF] + ([MCP_DETAIL_REF] if "inputSchema" in meta else [])
-        add(_resource(
-            kind=kind, cls=cls, address=address, owner=item.get("owner"), source=source,
-            observed_us=observed, expires_us=expires, effects=effects, invocable=invocable,
-            detail=detail, revision_basis=item,
-        ))
+    _export_poa_operations(
+        registry,
+        ctx,
+        catalog,
+        allowed_effects=allowed_effects,
+        now=now,
+        limit=limit,
+        resources=resources,
+        skipped=skipped,
+    )
+    _export_uribus_handlers(uribus, now=now, limit=limit, resources=resources, skipped=skipped)
+    _export_registry_rows(registry, ctx, now=now, limit=limit, resources=resources, skipped=skipped)
 
     # The registry itself is always a readable data source, so the catalog is never empty.
     resources.setdefault(("data-source", SELF_ADDRESS), _resource(

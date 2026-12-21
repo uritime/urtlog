@@ -521,6 +521,71 @@ def _collect_history_signals(
     return signals, breakers, conflicting_plans, scorecard
 
 
+def _apply_string_property_constraint(
+    props: dict[str, Any],
+    name: str,
+    constraint_key: str,
+    value: Any,
+) -> None:
+    """Apply a constant or enum string constraint onto `props[name]` when present."""
+    if value and name in props and isinstance(props[name], dict):
+        bound = list(value) if constraint_key == "enum" else value
+        props[name] = {**props[name], "type": "string", constraint_key: bound}
+
+
+def _apply_numeric_limit_to_property(prop: dict[str, Any], limit: Any) -> dict[str, Any]:
+    """Intersect an existing JSON Schema numeric property with a capability grant's bounds."""
+    updated = dict(prop)
+    if limit.min_value is not None:
+        prev_min = updated.get("minimum")
+        updated["minimum"] = max(prev_min, limit.min_value) if isinstance(prev_min, (int, float)) else limit.min_value
+    if limit.max_value is not None:
+        prev_max = updated.get("maximum")
+        updated["maximum"] = min(prev_max, limit.max_value) if isinstance(prev_max, (int, float)) else limit.max_value
+    return updated
+
+
+def _apply_shell_policy_to_command(props: dict[str, Any], shell_policy: Any) -> None:
+    """Annotate `command` property description with allowed shell command prefixes."""
+    if shell_policy is None or "command" not in props or not isinstance(props["command"], dict):
+        return
+    prefixes = [p for p in shell_policy.allow_prefixes if p]
+    if not prefixes:
+        return
+    desc = str(props["command"].get("description") or "").strip()
+    note = f"Allowed prefixes: {', '.join(prefixes)}"
+    props["command"] = {
+        **props["command"],
+        "description": f"{desc} ({note})" if desc else note,
+    }
+
+
+def _apply_grant_schema_constraints(props: dict[str, Any], matched_grant: Any | None) -> None:
+    """Apply numeric bounds and shell prefix policy from a matched grant to schema properties."""
+    if matched_grant is None:
+        return
+    for param_name, limit in matched_grant.numeric_limits:
+        if param_name in props and isinstance(props[param_name], dict):
+            props[param_name] = _apply_numeric_limit_to_property(props[param_name], limit)
+    _apply_shell_policy_to_command(props, matched_grant.shell_policy)
+
+
+def _finalize_narrowed_schema(
+    cleaned: dict[str, Any],
+    props: dict[str, Any],
+    raw_schema: Any,
+) -> dict[str, Any]:
+    """Attach narrowed properties and closed `additionalProperties` policy to the schema."""
+    if props:
+        cleaned["properties"] = props
+        cleaned["additionalProperties"] = False
+    elif isinstance(raw_schema, Mapping):
+        cleaned["additionalProperties"] = (
+            bool(raw_schema["additionalProperties"]) if "additionalProperties" in raw_schema else False
+        )
+    return cleaned
+
+
 def _narrow_input_schema(
     raw_schema: Any,
     *,
@@ -538,46 +603,13 @@ def _narrow_input_schema(
     props_raw = cleaned.get("properties")
     props: dict[str, Any] = dict(props_raw) if isinstance(props_raw, Mapping) else {}
 
-    if task.repository and "repository" in props and isinstance(props["repository"], dict):
-        props["repository"] = {**props["repository"], "type": "string", "const": task.repository}
-    if all_paths and "path" in props and isinstance(props["path"], dict):
-        props["path"] = {**props["path"], "type": "string", "enum": list(all_paths)}
-    if online_device_ids and "device_id" in props and isinstance(props["device_id"], dict):
-        props["device_id"] = {**props["device_id"], "type": "string", "enum": list(online_device_ids)}
-    if all_cred_refs and "credential_ref" in props and isinstance(props["credential_ref"], dict):
-        props["credential_ref"] = {**props["credential_ref"], "type": "string", "enum": list(all_cred_refs)}
-    if effective_lease_ref and "lease_ref" in props and isinstance(props["lease_ref"], dict):
-        props["lease_ref"] = {**props["lease_ref"], "type": "string", "const": effective_lease_ref}
-
-    if matched_grant is not None:
-        for param_name, limit in matched_grant.numeric_limits:
-            if param_name in props and isinstance(props[param_name], dict):
-                updated = dict(props[param_name])
-                if limit.min_value is not None:
-                    prev_min = updated.get("minimum")
-                    updated["minimum"] = max(prev_min, limit.min_value) if isinstance(prev_min, (int, float)) else limit.min_value
-                if limit.max_value is not None:
-                    prev_max = updated.get("maximum")
-                    updated["maximum"] = min(prev_max, limit.max_value) if isinstance(prev_max, (int, float)) else limit.max_value
-                props[param_name] = updated
-        if matched_grant.shell_policy is not None and "command" in props and isinstance(props["command"], dict):
-            prefixes = [p for p in matched_grant.shell_policy.allow_prefixes if p]
-            if prefixes:
-                desc = str(props["command"].get("description") or "").strip()
-                note = f"Allowed prefixes: {', '.join(prefixes)}"
-                props["command"] = {
-                    **props["command"],
-                    "description": f"{desc} ({note})" if desc else note,
-                }
-
-    if props:
-        cleaned["properties"] = props
-        cleaned["additionalProperties"] = False
-    elif isinstance(raw_schema, Mapping):
-        cleaned["additionalProperties"] = (
-            bool(raw_schema["additionalProperties"]) if "additionalProperties" in raw_schema else False
-        )
-    return cleaned
+    _apply_string_property_constraint(props, "repository", "const", task.repository)
+    _apply_string_property_constraint(props, "path", "enum", all_paths)
+    _apply_string_property_constraint(props, "device_id", "enum", online_device_ids)
+    _apply_string_property_constraint(props, "credential_ref", "enum", all_cred_refs)
+    _apply_string_property_constraint(props, "lease_ref", "const", effective_lease_ref)
+    _apply_grant_schema_constraints(props, matched_grant)
+    return _finalize_narrowed_schema(cleaned, props, raw_schema)
 
 
 def _sanitize_output_schema(raw_schema: Any) -> dict[str, Any]:

@@ -505,6 +505,172 @@ def verify_receipt_signature(
     return False, "approval_receipt_invalid_signature", "receipt HMAC signature mismatch"
 
 
+def _is_missing_raw_receipt(raw_receipt: Any) -> bool:
+    return raw_receipt is None or (isinstance(raw_receipt, str) and not raw_receipt.strip())
+
+
+def _normalize_contract_digest(digest: str | None) -> str | None:
+    if digest is None:
+        return None
+    return "sha256:" + digest.strip().lower().removeprefix("sha256:")
+
+
+def _optional_field_mismatch(actual: str | None, expected: str | None, *, lower: bool = False) -> bool:
+    if not actual or not expected:
+        return False
+    return (actual.lower() != expected.lower()) if lower else (actual != expected)
+
+
+def _verify_receipt_time_window(
+    receipt: ApprovalReceipt,
+    *,
+    cur_us: int,
+    exp_us: int,
+    is_subactor: bool,
+) -> ReceiptVerificationResult | None:
+    if is_subactor:
+        if cur_us > exp_us + SUBACTOR_CLOCK_SKEW_US:
+            return ReceiptVerificationResult(
+                False, "approval_receipt_expired", f"receipt {receipt.receipt_id!r} expired at {receipt.expires_at}", receipt
+            )
+        return None
+    if exp_us <= cur_us:
+        return ReceiptVerificationResult(
+            False, "approval_receipt_expired", f"receipt {receipt.receipt_id!r} expired at {receipt.expires_at}", receipt
+        )
+    if parse_utc_us(receipt.issued_at) > cur_us + MAX_ISSUED_SKEW_US:
+        return ReceiptVerificationResult(
+            False, "approval_receipt_not_yet_valid", f"receipt {receipt.receipt_id!r} issued_at is in the future", receipt
+        )
+    return None
+
+
+def _verify_receipt_not_self_approved(
+    receipt: ApprovalReceipt,
+    principal: str,
+) -> ReceiptVerificationResult | None:
+    self_approved = bool(receipt.approved_by and receipt.approved_by == principal)
+    single_use_self_issued = (
+        receipt.risk_class in SINGLE_USE_RISK_CLASSES and receipt.issuer == principal
+    )
+    if self_approved or single_use_self_issued:
+        return ReceiptVerificationResult(
+            False,
+            "approval_self_approval_denied",
+            f"principal {principal!r} cannot self-approve receipt {receipt.receipt_id!r}",
+            receipt,
+        )
+    return None
+
+
+def _verify_receipt_core_bindings(
+    receipt: ApprovalReceipt,
+    *,
+    principal: str,
+    uri: str,
+    effect: str,
+    tenant: str,
+    subject_kind: str | None,
+) -> ReceiptVerificationResult | None:
+    effect_ok = (
+        bool(set(receipt.effects) & _MUTATING_CHECK_EFFECTS)
+        if effect == "mutating"
+        else (effect in receipt.effects)
+    )
+    checks = (
+        (
+            receipt.principal != principal,
+            "approval_receipt_principal_mismatch",
+            f"receipt principal {receipt.principal!r} != {principal!r}",
+        ),
+        (
+            not fnmatch.fnmatchcase(uri, receipt.uri_pattern),
+            "approval_receipt_scope_mismatch",
+            f"uri {uri!r} outside pattern {receipt.uri_pattern!r}",
+        ),
+        (
+            not effect_ok,
+            "approval_receipt_effect_mismatch",
+            f"effect {effect!r} not in receipt effects",
+        ),
+        (
+            _optional_field_mismatch(receipt.tenant, tenant),
+            "approval_receipt_tenant_mismatch",
+            f"receipt tenant {receipt.tenant!r} != {tenant!r}",
+        ),
+        (
+            _optional_field_mismatch(receipt.subject_kind, subject_kind),
+            "approval_receipt_subject_kind_mismatch",
+            f"receipt subject_kind {receipt.subject_kind!r} != {subject_kind!r}",
+        ),
+    )
+    for failed, err_code, err_reason in checks:
+        if failed:
+            return ReceiptVerificationResult(False, err_code, err_reason, receipt)
+    return None
+
+
+def _verify_receipt_contract_bindings(
+    receipt: ApprovalReceipt,
+    *,
+    grant_id: str | None,
+    plan_hash: str | None,
+    contract_id: str | None,
+    contract_digest: str | None,
+    scope_uri: str | None,
+) -> ReceiptVerificationResult | None:
+    norm_req_digest = _normalize_contract_digest(contract_digest)
+    norm_rcpt_digest = _normalize_contract_digest(receipt.contract_digest)
+    checks = (
+        (
+            _optional_field_mismatch(receipt.grant_id, grant_id),
+            "approval_receipt_grant_mismatch",
+            f"receipt grant_id {receipt.grant_id!r} != {grant_id!r}",
+        ),
+        (
+            _optional_field_mismatch(receipt.plan_hash, plan_hash, lower=True),
+            "approval_receipt_plan_hash_mismatch",
+            "plan_hash mismatch",
+        ),
+        (
+            contract_id is not None and (receipt.contract_id or "") != contract_id,
+            "approval_receipt_contract_mismatch",
+            f"receipt contract_id {receipt.contract_id!r} != {contract_id!r}",
+        ),
+        (
+            norm_req_digest is not None and norm_rcpt_digest != norm_req_digest,
+            "approval_receipt_contract_digest_mismatch",
+            "contract_digest mismatch",
+        ),
+        (
+            bool(scope_uri is not None and receipt.scope_uri and receipt.scope_uri != scope_uri),
+            "approval_receipt_scope_uri_mismatch",
+            f"receipt scope_uri {receipt.scope_uri!r} != {scope_uri!r}",
+        ),
+    )
+    for failed, err_code, err_reason in checks:
+        if failed:
+            return ReceiptVerificationResult(False, err_code, err_reason, receipt)
+    return None
+
+
+def _verify_receipt_payload_hash(
+    receipt: ApprovalReceipt,
+    payload: Mapping[str, Any] | None,
+) -> ReceiptVerificationResult | None:
+    if not (receipt.command_payload_sha256 and payload is not None):
+        return None
+    try:
+        computed_hash = hash_command_payload(payload)
+    except ValueError as exc:
+        return ReceiptVerificationResult(False, "approval_receipt_secret_exposed", str(exc), receipt)
+    if computed_hash.lower() != receipt.command_payload_sha256.lower():
+        return ReceiptVerificationResult(
+            False, "approval_receipt_payload_mismatch", "command_payload_sha256 mismatch", receipt
+        )
+    return None
+
+
 class ApprovalReceiptRegistry:
     """Stateful verifier, key-rotation, anti-replay (`jti`), and revocation registry."""
 
@@ -859,6 +1025,91 @@ class ApprovalReceiptRegistry:
             remaining_us = parse_utc_us(receipt.expires_at) - cur_us
             return max(0, int(remaining_us // 1_000_000))
 
+    def _verify_or_consume_single_use(
+        self,
+        receipt: ApprovalReceipt,
+        *,
+        principal: str,
+        uri: str,
+        effect: str,
+        exp_us: int,
+        cur_us: int,
+        consume: bool,
+    ) -> ReceiptVerificationResult | None:
+        if not receipt.effective_single_use:
+            return None
+        jti = receipt.effective_jti
+        if consume:
+            ok, replay_code = self.replay_store.consume(jti, exp_us, now_us=cur_us)
+            if not ok:
+                return ReceiptVerificationResult(
+                    False, replay_code, f"single-use receipt {receipt.receipt_id!r} already consumed", receipt
+                )
+            self._emit_store_event(
+                "consume",
+                receipt_id=receipt.receipt_id,
+                actor=principal,
+                owner_principal=receipt.approved_by or receipt.issuer,
+                summary=f"consumed single-use approval receipt {receipt.receipt_id} for {uri}",
+                metadata={"receipt_id": receipt.receipt_id, "jti": jti, "uri": uri, "effect": effect},
+                ts_us=cur_us,
+            )
+            return None
+        if self.replay_store.has(jti, now_us=cur_us):
+            return ReceiptVerificationResult(
+                False, "approval_receipt_replay", f"single-use receipt {receipt.receipt_id!r} already consumed", receipt
+            )
+        return None
+
+    def _verify_decoded_receipt(
+        self,
+        receipt: ApprovalReceipt,
+        *,
+        is_subactor: bool,
+        cur_us: int,
+        principal: str,
+        uri: str,
+        effect: str,
+        tenant: str,
+        subject_kind: str | None,
+        grant_id: str | None,
+        plan_hash: str | None,
+        payload: Mapping[str, Any] | None,
+        contract_id: str | None,
+        contract_digest: str | None,
+        scope_uri: str | None,
+        consume: bool,
+    ) -> ReceiptVerificationResult:
+        if receipt.receipt_id in self._revocations:
+            return ReceiptVerificationResult(
+                False, "approval_receipt_revoked", f"receipt {receipt.receipt_id!r} has been revoked", receipt
+            )
+        exp_us = parse_utc_us(receipt.expires_at)
+        for failure in (
+            _verify_receipt_time_window(receipt, cur_us=cur_us, exp_us=exp_us, is_subactor=is_subactor),
+            _verify_receipt_not_self_approved(receipt, principal),
+            _verify_receipt_core_bindings(
+                receipt, principal=principal, uri=uri, effect=effect, tenant=tenant, subject_kind=subject_kind
+            ),
+            _verify_receipt_contract_bindings(
+                receipt,
+                grant_id=grant_id,
+                plan_hash=plan_hash,
+                contract_id=contract_id,
+                contract_digest=contract_digest,
+                scope_uri=scope_uri,
+            ),
+            _verify_receipt_payload_hash(receipt, payload),
+        ):
+            if failure is not None:
+                return failure
+        replay_failure = self._verify_or_consume_single_use(
+            receipt, principal=principal, uri=uri, effect=effect, exp_us=exp_us, cur_us=cur_us, consume=consume
+        )
+        if replay_failure is not None:
+            return replay_failure
+        return ReceiptVerificationResult(True, "allowed", f"verified approval receipt {receipt.receipt_id}", receipt)
+
     def verify_for_request(
         self,
         raw_receipt: ApprovalReceipt | Mapping[str, Any] | str | None,
@@ -878,7 +1129,7 @@ class ApprovalReceiptRegistry:
         now_us: int | None = None,
     ) -> ReceiptVerificationResult:
         """Verify receipt signature, revocation, TTL, scope, `SELF_APPROVAL`, payload binding, and single-use `jti`."""
-        if raw_receipt is None or (isinstance(raw_receipt, str) and not raw_receipt.strip()):
+        if _is_missing_raw_receipt(raw_receipt):
             return ReceiptVerificationResult(False, "approval_receipt_required", "signed approval receipt is required")
         cur_us = self._clock() if now_us is None else int(now_us)
         with self._lock:
@@ -887,95 +1138,23 @@ class ApprovalReceiptRegistry:
                 return ReceiptVerificationResult(False, sig_code, sig_reason)
             if sig_code != "allowed":
                 return ReceiptVerificationResult(False, sig_code, sig_reason, receipt)
-            if receipt.receipt_id in self._revocations:
-                return ReceiptVerificationResult(
-                    False, "approval_receipt_revoked", f"receipt {receipt.receipt_id!r} has been revoked", receipt
-                )
-            exp_us = parse_utc_us(receipt.expires_at)
-            if is_subactor:
-                if cur_us > exp_us + SUBACTOR_CLOCK_SKEW_US:
-                    return ReceiptVerificationResult(
-                        False, "approval_receipt_expired", f"receipt {receipt.receipt_id!r} expired at {receipt.expires_at}", receipt
-                    )
-            else:
-                if exp_us <= cur_us:
-                    return ReceiptVerificationResult(
-                        False, "approval_receipt_expired", f"receipt {receipt.receipt_id!r} expired at {receipt.expires_at}", receipt
-                    )
-                if parse_utc_us(receipt.issued_at) > cur_us + MAX_ISSUED_SKEW_US:
-                    return ReceiptVerificationResult(
-                        False, "approval_receipt_not_yet_valid", f"receipt {receipt.receipt_id!r} issued_at is in the future", receipt
-                    )
-            if (receipt.approved_by and receipt.approved_by == principal) or (
-                receipt.risk_class in SINGLE_USE_RISK_CLASSES and receipt.issuer == principal
-            ):
-                return ReceiptVerificationResult(
-                    False,
-                    "approval_self_approval_denied",
-                    f"principal {principal!r} cannot self-approve receipt {receipt.receipt_id!r}",
-                    receipt,
-                )
-            effect_ok = (
-                bool(set(receipt.effects) & _MUTATING_CHECK_EFFECTS)
-                if effect == "mutating"
-                else (effect in receipt.effects)
+            return self._verify_decoded_receipt(
+                receipt,
+                is_subactor=is_subactor,
+                cur_us=cur_us,
+                principal=principal,
+                uri=uri,
+                effect=effect,
+                tenant=tenant,
+                subject_kind=subject_kind,
+                grant_id=grant_id,
+                plan_hash=plan_hash,
+                payload=payload,
+                contract_id=contract_id,
+                contract_digest=contract_digest,
+                scope_uri=scope_uri,
+                consume=consume,
             )
-            norm_req_digest = (
-                ("sha256:" + contract_digest.strip().lower().removeprefix("sha256:"))
-                if contract_digest is not None
-                else None
-            )
-            norm_rcpt_digest = (
-                ("sha256:" + receipt.contract_digest.strip().lower().removeprefix("sha256:"))
-                if receipt.contract_digest is not None
-                else None
-            )
-            checks = (
-                (receipt.principal != principal, "approval_receipt_principal_mismatch", f"receipt principal {receipt.principal!r} != {principal!r}"),
-                (not fnmatch.fnmatchcase(uri, receipt.uri_pattern), "approval_receipt_scope_mismatch", f"uri {uri!r} outside pattern {receipt.uri_pattern!r}"),
-                (not effect_ok, "approval_receipt_effect_mismatch", f"effect {effect!r} not in receipt effects"),
-                (bool(receipt.tenant and receipt.tenant != tenant), "approval_receipt_tenant_mismatch", f"receipt tenant {receipt.tenant!r} != {tenant!r}"),
-                (bool(receipt.subject_kind and subject_kind and receipt.subject_kind != subject_kind), "approval_receipt_subject_kind_mismatch", f"receipt subject_kind {receipt.subject_kind!r} != {subject_kind!r}"),
-                (bool(receipt.grant_id and grant_id and receipt.grant_id != grant_id), "approval_receipt_grant_mismatch", f"receipt grant_id {receipt.grant_id!r} != {grant_id!r}"),
-                (bool(receipt.plan_hash and plan_hash and receipt.plan_hash.lower() != plan_hash.lower()), "approval_receipt_plan_hash_mismatch", "plan_hash mismatch"),
-                (contract_id is not None and (receipt.contract_id or "") != contract_id, "approval_receipt_contract_mismatch", f"receipt contract_id {receipt.contract_id!r} != {contract_id!r}"),
-                (norm_req_digest is not None and norm_rcpt_digest != norm_req_digest, "approval_receipt_contract_digest_mismatch", "contract_digest mismatch"),
-                (bool(scope_uri is not None and receipt.scope_uri and receipt.scope_uri != scope_uri), "approval_receipt_scope_uri_mismatch", f"receipt scope_uri {receipt.scope_uri!r} != {scope_uri!r}"),
-            )
-            for failed, err_code, err_reason in checks:
-                if failed:
-                    return ReceiptVerificationResult(False, err_code, err_reason, receipt)
-            if receipt.command_payload_sha256 and payload is not None:
-                try:
-                    computed_hash = hash_command_payload(payload)
-                except ValueError as exc:
-                    return ReceiptVerificationResult(False, "approval_receipt_secret_exposed", str(exc), receipt)
-                if computed_hash.lower() != receipt.command_payload_sha256.lower():
-                    return ReceiptVerificationResult(
-                        False, "approval_receipt_payload_mismatch", "command_payload_sha256 mismatch", receipt
-                    )
-            if receipt.effective_single_use:
-                jti = receipt.effective_jti
-                if consume:
-                    ok, replay_code = self.replay_store.consume(jti, exp_us, now_us=cur_us)
-                    if not ok:
-                        return ReceiptVerificationResult(
-                            False, replay_code, f"single-use receipt {receipt.receipt_id!r} already consumed", receipt
-                        )
-                    self._emit_store_event(
-                        "consume",
-                        receipt_id=receipt.receipt_id,
-                        actor=principal,
-                        owner_principal=receipt.approved_by or receipt.issuer,
-                        summary=f"consumed single-use approval receipt {receipt.receipt_id} for {uri}",
-                        metadata={"receipt_id": receipt.receipt_id, "jti": jti, "uri": uri, "effect": effect},
-                        ts_us=cur_us,
-                    )
-                elif self.replay_store.has(jti, now_us=cur_us):
-                    return ReceiptVerificationResult(
-                        False, "approval_receipt_replay", f"single-use receipt {receipt.receipt_id!r} already consumed", receipt
-                    )
-            return ReceiptVerificationResult(True, "allowed", f"verified approval receipt {receipt.receipt_id}", receipt)
 
     def verify_and_consume_for_request(
         self,

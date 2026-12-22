@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-321",
+  "summary": "refactor(scope_standards): decompose propose_scope_standard_adaptation helpers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-321/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/uribus_scope_standards.py",
+    "tests/test_uribus_scope_proposal_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "bc7210c4bfeb3dec82db5a15b246c2e9dae02e77",
+    "outcome": "Decompose propose_scope_standard_adaptation in src/urtlog/uribus_scope_standards.py into authority/floor validation, patch extraction/normalization, conformal gate, counter, auto-apply, and persistence helpers (propose_scope_standard_adaptation AST CC <= 4, every new helper AST CC <= 6) with unit tests in tests/test_uribus_scope_proposal_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to scope proposal ratification, auto-apply threshold, or authority rejection.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _FORBIDDEN_PROPOSAL_AUTHORITY_FLAGS, _validate_proposal_authority_and_floor, _extract_raw_proposal_patch, _normalize_proposal_patch, _resolve_proposal_d1_singleton, _parse_supplied_occurrences, _resolve_proposal_counters, _maybe_auto_apply_proposal, and _persist_scope_proposal above propose_scope_standard_adaptation.",
+      "components": [
+        {
+          "name": "urtlog-scope-proposals",
+          "paths": [
+            "src/urtlog/uribus_scope_standards.py",
+            "tests/test_uribus_scope_proposal_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-321 commit; changes are confined to src/urtlog/uribus_scope_standards.py and tests/test_uribus_scope_proposal_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_uribus_scope_proposal_helpers.py tests/test_uribus_scope_proposals.py tests/test_uribus_scope_preprocessing.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of propose_scope_standard_adaptation <= 4 and all helpers <= 6; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base bc7210c4bfeb3dec82db5a15b246c2e9dae02e77",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

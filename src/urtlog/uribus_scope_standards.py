@@ -686,25 +686,25 @@ def _merge_scope_patch(existing: Mapping[str, Any] | None, patch: Mapping[str, A
     return merged
 
 
-def propose_scope_standard_adaptation(
-    conn: sqlite3.Connection,
-    raw: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Record a scope adaptation proposal; auto-apply only on workspace/user with >=5 hits & D1 singleton."""
-    from .approval_receipts import assert_secret_free
+_FORBIDDEN_PROPOSAL_AUTHORITY_FLAGS = (
+    "bus_grants_authority",
+    "grants_merge_authority",
+    "grants_lease_authority",
+)
 
-    if not isinstance(raw, Mapping):
-        raise ValueError("scope standard proposal must be a mapping")
-    assert_secret_free(dict(raw), "scope_standard_proposal")
 
-    scope_uri = str(raw.get("scope_uri") or "").strip()
-    tier = scope_tier(scope_uri)
-
-    if any(raw.get(flag) is True for flag in ("bus_grants_authority", "grants_merge_authority", "grants_lease_authority")):
+def _validate_proposal_authority_and_floor(raw: Mapping[str, Any], scope_uri: str) -> None:
+    """Reject authority-granting flags and validate optional `safety_floor` updates."""
+    if any(raw.get(flag) is True for flag in _FORBIDDEN_PROPOSAL_AUTHORITY_FLAGS):
         raise ValueError("scope standard proposals cannot grant bus, merge, or lease authority")
     if "safety_floor" in raw and raw["safety_floor"] is not None:
-        validate_scope_standards_profile({"schema": SCOPE_STANDARDS_SCHEMA, "scope_uri": scope_uri, "safety_floor": raw["safety_floor"]})
+        validate_scope_standards_profile(
+            {"schema": SCOPE_STANDARDS_SCHEMA, "scope_uri": scope_uri, "safety_floor": raw["safety_floor"]}
+        )
 
+
+def _extract_raw_proposal_patch(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract a non-empty standards patch dict from `raw['patch']` or top-level `_PATCH_KEYS`."""
     raw_patch = raw.get("patch")
     if raw_patch is not None:
         if not isinstance(raw_patch, Mapping):
@@ -712,16 +712,17 @@ def propose_scope_standard_adaptation(
         candidate_patch = dict(raw_patch)
     else:
         candidate_patch = {k: raw[k] for k in _PATCH_KEYS if k in raw and raw[k] is not None}
-
     if not candidate_patch:
         raise ValueError("proposal must contain a non-empty standards patch")
+    return candidate_patch
 
-    candidate_profile: dict[str, Any] = {
-        **candidate_patch,
-        "schema": SCOPE_STANDARDS_SCHEMA,
-        "scope_uri": scope_uri,
-    }
-    normalized_profile = validate_scope_standards_profile(candidate_profile)
+
+def _normalize_proposal_patch(raw: Mapping[str, Any], scope_uri: str) -> dict[str, Any]:
+    """Extract, validate, and normalize supported standards keys for `scope_uri`."""
+    candidate_patch = _extract_raw_proposal_patch(raw)
+    normalized_profile = validate_scope_standards_profile(
+        {**candidate_patch, "schema": SCOPE_STANDARDS_SCHEMA, "scope_uri": scope_uri}
+    )
     normalized_patch = {
         k: normalized_profile[k]
         for k in _PATCH_KEYS
@@ -729,24 +730,31 @@ def propose_scope_standard_adaptation(
     }
     if not normalized_patch:
         raise ValueError("proposal patch contains no supported standards keys")
+    return normalized_patch
 
+
+def _resolve_proposal_d1_singleton(raw: Mapping[str, Any]) -> bool:
+    """Resolve whether a proposal is backed by a non-escalating singleton D1 conformal set."""
     conformal_set = raw.get("conformal_set")
     if isinstance(conformal_set, Mapping):
-        d1_singleton = int(conformal_set.get("set_size") or 0) == 1 and not bool(conformal_set.get("escalate", True))
-    else:
-        d1_singleton = bool(raw.get("d1_singleton", False))
+        return int(conformal_set.get("set_size") or 0) == 1 and not bool(conformal_set.get("escalate", True))
+    return bool(raw.get("d1_singleton", False))
 
-    supplied_occ: int | None = None
-    if "occurrences" in raw and raw["occurrences"] is not None:
-        raw_occ = raw["occurrences"]
-        if isinstance(raw_occ, bool) or not isinstance(raw_occ, int) or raw_occ < 1:
-            raise ValueError("occurrences must be a positive integer")
-        supplied_occ = raw_occ
 
-    rationale = str(raw.get("rationale") or "").strip()[:500]
-    proposal_id = f"prop-{_canonical_sha256({'scope_uri': scope_uri, 'patch': normalized_patch})[:24]}"
-    now_us = int(time.time() * 1_000_000)
+def _parse_supplied_occurrences(raw: Mapping[str, Any]) -> int | None:
+    """Validate optional caller-supplied positive integer `occurrences` floor."""
+    if "occurrences" not in raw or raw["occurrences"] is None:
+        return None
+    raw_occ = raw["occurrences"]
+    if isinstance(raw_occ, bool) or not isinstance(raw_occ, int) or raw_occ < 1:
+        raise ValueError("occurrences must be a positive integer")
+    return raw_occ
 
+
+def _resolve_proposal_counters(
+    conn: sqlite3.Connection, proposal_id: str, supplied_occ: int | None, now_us: int
+) -> tuple[int, int]:
+    """Compute `(occurrences, created_at_us)` from existing DB state and optional `supplied_occ`."""
     existing_row = conn.execute(
         "SELECT occurrences, created_at_us FROM scope_standard_proposals WHERE proposal_id = ?",
         (proposal_id,),
@@ -754,26 +762,48 @@ def propose_scope_standard_adaptation(
     prev_occurrences = int(existing_row[0]) if existing_row is not None else 0
     created_at_us = int(existing_row[1]) if existing_row is not None else now_us
     occurrences = max(prev_occurrences + 1, supplied_occ) if supplied_occ is not None else (prev_occurrences + 1)
+    return occurrences, created_at_us
 
-    auto_applied = (
-        tier in _AUTO_APPLY_TIERS
-        and occurrences >= _AUTO_APPLY_MIN_OCCURRENCES
-        and d1_singleton
-    )
-    applied_sha256 = ""
-    if auto_applied:
-        stored_layer_row = conn.execute(
-            "SELECT profile_json FROM scope_standards_profiles WHERE scope_uri = ?",
-            (scope_uri,),
-        ).fetchone()
-        existing_layer = json.loads(stored_layer_row[0]) if stored_layer_row is not None else None
-        merged_layer = _merge_scope_patch(existing_layer, normalized_patch, scope_uri)
-        effective_after = upsert_scope_standards(conn, merged_layer)
-        applied_sha256 = str(effective_after.get("content_sha256") or "")
-        status = "auto_applied"
-    else:
-        status = "pending_ratification"
 
+def _maybe_auto_apply_proposal(
+    conn: sqlite3.Connection,
+    *,
+    tier: str,
+    occurrences: int,
+    d1_singleton: bool,
+    scope_uri: str,
+    normalized_patch: dict[str, Any],
+) -> tuple[bool, str, str]:
+    """Auto-apply eligible workspace/user singleton proposals and return `(auto_applied, status, applied_sha256)`."""
+    auto_applied = tier in _AUTO_APPLY_TIERS and occurrences >= _AUTO_APPLY_MIN_OCCURRENCES and d1_singleton
+    if not auto_applied:
+        return False, "pending_ratification", ""
+    stored_layer_row = conn.execute(
+        "SELECT profile_json FROM scope_standards_profiles WHERE scope_uri = ?",
+        (scope_uri,),
+    ).fetchone()
+    existing_layer = json.loads(stored_layer_row[0]) if stored_layer_row is not None else None
+    merged_layer = _merge_scope_patch(existing_layer, normalized_patch, scope_uri)
+    effective_after = upsert_scope_standards(conn, merged_layer)
+    return True, "auto_applied", str(effective_after.get("content_sha256") or "")
+
+
+def _persist_scope_proposal(
+    conn: sqlite3.Connection,
+    *,
+    proposal_id: str,
+    scope_uri: str,
+    tier: str,
+    status: str,
+    occurrences: int,
+    d1_singleton: bool,
+    normalized_patch: dict[str, Any],
+    rationale: str,
+    applied_sha256: str,
+    created_at_us: int,
+    now_us: int,
+) -> None:
+    """Upsert a scope standard adaptation proposal record into `scope_standard_proposals`."""
     patch_json = json.dumps(normalized_patch, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     with conn:
         conn.execute(
@@ -805,6 +835,53 @@ def propose_scope_standard_adaptation(
                 now_us,
             ),
         )
+
+
+def propose_scope_standard_adaptation(
+    conn: sqlite3.Connection,
+    raw: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Record a scope adaptation proposal; auto-apply only on workspace/user with >=5 hits & D1 singleton."""
+    from .approval_receipts import assert_secret_free
+
+    if not isinstance(raw, Mapping):
+        raise ValueError("scope standard proposal must be a mapping")
+    assert_secret_free(dict(raw), "scope_standard_proposal")
+
+    scope_uri = str(raw.get("scope_uri") or "").strip()
+    tier = scope_tier(scope_uri)
+    _validate_proposal_authority_and_floor(raw, scope_uri)
+    normalized_patch = _normalize_proposal_patch(raw, scope_uri)
+    d1_singleton = _resolve_proposal_d1_singleton(raw)
+    supplied_occ = _parse_supplied_occurrences(raw)
+
+    rationale = str(raw.get("rationale") or "").strip()[:500]
+    proposal_id = f"prop-{_canonical_sha256({'scope_uri': scope_uri, 'patch': normalized_patch})[:24]}"
+    now_us = int(time.time() * 1_000_000)
+
+    occurrences, created_at_us = _resolve_proposal_counters(conn, proposal_id, supplied_occ, now_us)
+    auto_applied, status, applied_sha256 = _maybe_auto_apply_proposal(
+        conn,
+        tier=tier,
+        occurrences=occurrences,
+        d1_singleton=d1_singleton,
+        scope_uri=scope_uri,
+        normalized_patch=normalized_patch,
+    )
+    _persist_scope_proposal(
+        conn,
+        proposal_id=proposal_id,
+        scope_uri=scope_uri,
+        tier=tier,
+        status=status,
+        occurrences=occurrences,
+        d1_singleton=d1_singleton,
+        normalized_patch=normalized_patch,
+        rationale=rationale,
+        applied_sha256=applied_sha256,
+        created_at_us=created_at_us,
+        now_us=now_us,
+    )
 
     return {
         "schema": SCOPE_STANDARDS_PROPOSAL_SCHEMA,

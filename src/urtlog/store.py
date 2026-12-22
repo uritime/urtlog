@@ -844,6 +844,116 @@ class UrtLogStore:
         next_cursor = encode_cursor("urtlog.events", bound, ctx, list(last)) if last is not None else None
         return {"schema": "urtlog.events.page/v1", "count": len(items), "items": items, "next_cursor": next_cursor}
 
+    _QUERY_EXACT_FILTERS: tuple[tuple[str, str, bool], ...] = (
+        ("kind", "e.kind", False),
+        ("source", "e.source", False),
+        ("repository", "e.repository", False),
+        ("uri_scheme", "e.uri_scheme", True),
+        ("uri_service", "e.uri_service", True),
+        ("uri_process", "e.uri_process", False),
+        ("uri_action", "e.uri_action", False),
+        ("stage", "e.stage", False),
+        ("log_type", "e.log_type", False),
+        ("run_id", "e.run_id", False),
+        ("commissioned_by", "e.commissioned_by", False),
+        ("status", "e.status", False),
+    )
+    _QUERY_PREFIX_FILTERS: tuple[tuple[str, str], ...] = (
+        ("op_prefix", "e.op_path"),
+        ("time_prefix", "e.time_path"),
+        ("call_prefix", "e.call_path"),
+    )
+
+    def _append_scalar_query_filters(
+        self, filters: dict[str, Any], clauses: list[str], params: list[Any],
+    ) -> None:
+        for key, col, lower_case in self._QUERY_EXACT_FILTERS:
+            if (val := filters.get(key)):
+                clauses.append(f"{col} = ?")
+                params.append(val.lower() if lower_case else val)
+        for key, col in self._QUERY_PREFIX_FILTERS:
+            if (prefix := filters.get(key)):
+                clauses.append(f"{col} >= ? AND {col} < ?")
+                params.extend([prefix, prefix_upper_bound(prefix)])
+        if filters.get("outcomes_only"):
+            clauses.append("e.status IN ('succeeded', 'failed', 'unknown', 'canceled')")
+        if (since_us := filters.get("since_us")) is not None:
+            clauses.append("e.range_end_us >= ?")
+            params.append(int(since_us))
+        if (until_us := filters.get("until_us")) is not None:
+            clauses.append("e.range_start_us <= ?")
+            params.append(int(until_us))
+
+    def _append_join_query_filters(
+        self, filters: dict[str, Any], joins: list[str], clauses: list[str], params: list[Any],
+    ) -> None:
+        if (res_prefix := filters.get("res_prefix")):
+            joins.append("JOIN event_urns u_res ON u_res.event_id = e.event_id")
+            clauses.append("u_res.res_path >= ? AND u_res.res_path < ?")
+            params.extend([res_prefix, prefix_upper_bound(res_prefix)])
+        if (input_urn := filters.get("input_urn")):
+            joins.append("JOIN event_urns u_in ON u_in.event_id = e.event_id AND u_in.direction = 'in'")
+            clauses.append("u_in.urn = ?")
+            params.append(input_urn)
+        if (output_urn := filters.get("output_urn")):
+            joins.append("JOIN event_urns u_out ON u_out.event_id = e.event_id AND u_out.direction = 'out'")
+            clauses.append("u_out.urn = ?")
+            params.append(output_urn)
+        if (text_query := filters.get("text_query")):
+            joins.append("JOIN events_fts f ON f.event_id = e.event_id")
+            clauses.append("events_fts MATCH ?")
+            params.append(fts_query_expression(self.conn, text_query))
+
+    def _compile_query_sql(self, filters: dict[str, Any]) -> tuple[str, list[str], list[Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        joins: list[str] = []
+        self._append_scalar_query_filters(filters, clauses, params)
+        self._append_join_query_filters(filters, joins, clauses, params)
+        select_prefix = "SELECT DISTINCT" if joins else "SELECT"
+        base_sql = f"{select_prefix} e.record_json, e.at_us, e.seq FROM events e " + " ".join(joins)
+        return base_sql, clauses, params
+
+    def _fetch_query_batch(
+        self, base_sql: str, clauses: list[str], params: list[Any], *,
+        position: tuple[int, int] | None, order_asc: bool, batch: int,
+    ) -> list[Any]:
+        order_dir = "ASC" if order_asc else "DESC"
+        cmp = ">" if order_asc else "<"
+        page_clauses, page_params = list(clauses), list(params)
+        if position is not None:
+            page_clauses.append(f"(e.at_us, e.seq) {cmp} (?, ?)")
+            page_params.extend(position)
+        sql = base_sql
+        if page_clauses:
+            sql += " WHERE " + " AND ".join(page_clauses)
+        sql += f" ORDER BY e.at_us {order_dir}, e.seq {order_dir} LIMIT ?"
+        page_params.append(batch)
+        return self.conn.execute(sql, page_params).fetchall()
+
+    def _consume_query_batch(
+        self, rows: list[Any], ctx: AccessContext, filters: dict[str, Any], results: list[dict[str, Any]], *,
+        want: int, batch: int, position: tuple[int, int] | None, last_returned: tuple[int, int] | None,
+    ) -> tuple[tuple[int, int] | None, tuple[int, int] | None, bool]:
+        text_query = filters.get("text_query")
+        op_prefix = filters.get("op_prefix")
+        input_urn = filters.get("input_urn")
+        output_urn = filters.get("output_urn")
+        res_prefix = filters.get("res_prefix")
+        for index, row in enumerate(rows):
+            position = (int(row["at_us"]), int(row["seq"]))
+            projected = self._visible_projection(
+                row, ctx, text_query=text_query, op_prefix=op_prefix,
+                input_urn=input_urn, output_urn=output_urn, res_prefix=res_prefix,
+            )
+            if projected is None:
+                continue
+            results.append(projected)
+            last_returned = position
+            if len(results) >= want:
+                return position, last_returned, (index == len(rows) - 1 and len(rows) < batch)
+        return position, last_returned, (len(rows) < batch)
+
     def _query_scan(
         self, ctx: AccessContext, filters: dict[str, Any], *, limit: int, order_asc: bool,
         after: tuple[int, int] | None,
@@ -853,106 +963,7 @@ class UrtLogStore:
         The resume key is the position of the last *returned* record, and only when more rows
         may follow, so it never points at a record the caller cannot see.
         """
-        kind = filters.get("kind")
-        source = filters.get("source")
-        repository = filters.get("repository")
-        uri_scheme = filters.get("uri_scheme")
-        uri_service = filters.get("uri_service")
-        uri_process = filters.get("uri_process")
-        uri_action = filters.get("uri_action")
-        op_prefix = filters.get("op_prefix")
-        res_prefix = filters.get("res_prefix")
-        time_prefix = filters.get("time_prefix")
-        call_prefix = filters.get("call_prefix")
-        stage = filters.get("stage")
-        log_type = filters.get("log_type")
-        run_id = filters.get("run_id")
-        commissioned_by = filters.get("commissioned_by")
-        status = filters.get("status")
-        outcomes_only = filters.get("outcomes_only")
-        input_urn = filters.get("input_urn")
-        output_urn = filters.get("output_urn")
-        since_us = filters.get("since_us")
-        until_us = filters.get("until_us")
-        text_query = filters.get("text_query")
-        clauses: list[str] = []
-        params: list[Any] = []
-        joins: list[str] = []
-
-        if kind:
-            clauses.append("e.kind = ?")
-            params.append(kind)
-        if source:
-            clauses.append("e.source = ?")
-            params.append(source)
-        if repository:
-            clauses.append("e.repository = ?")
-            params.append(repository)
-        if uri_scheme:
-            clauses.append("e.uri_scheme = ?")
-            params.append(uri_scheme.lower())
-        if uri_service:
-            clauses.append("e.uri_service = ?")
-            params.append(uri_service.lower())
-        if uri_process:
-            clauses.append("e.uri_process = ?")
-            params.append(uri_process)
-        if uri_action:
-            clauses.append("e.uri_action = ?")
-            params.append(uri_action)
-        if op_prefix:
-            clauses.append("e.op_path >= ? AND e.op_path < ?")
-            params.extend([op_prefix, prefix_upper_bound(op_prefix)])
-        if time_prefix:
-            clauses.append("e.time_path >= ? AND e.time_path < ?")
-            params.extend([time_prefix, prefix_upper_bound(time_prefix)])
-        if call_prefix:
-            clauses.append("e.call_path >= ? AND e.call_path < ?")
-            params.extend([call_prefix, prefix_upper_bound(call_prefix)])
-        if stage:
-            clauses.append("e.stage = ?")
-            params.append(stage)
-        if log_type:
-            clauses.append("e.log_type = ?")
-            params.append(log_type)
-        if run_id:
-            clauses.append("e.run_id = ?")
-            params.append(run_id)
-        if commissioned_by:
-            clauses.append("e.commissioned_by = ?")
-            params.append(commissioned_by)
-        if status:
-            clauses.append("e.status = ?")
-            params.append(status)
-        if outcomes_only:
-            clauses.append("e.status IN ('succeeded', 'failed', 'unknown', 'canceled')")
-        if since_us is not None:
-            clauses.append("e.range_end_us >= ?")
-            params.append(int(since_us))
-        if until_us is not None:
-            clauses.append("e.range_start_us <= ?")
-            params.append(int(until_us))
-        if res_prefix:
-            joins.append("JOIN event_urns u_res ON u_res.event_id = e.event_id")
-            clauses.append("u_res.res_path >= ? AND u_res.res_path < ?")
-            params.extend([res_prefix, prefix_upper_bound(res_prefix)])
-        if input_urn:
-            joins.append("JOIN event_urns u_in ON u_in.event_id = e.event_id AND u_in.direction = 'in'")
-            clauses.append("u_in.urn = ?")
-            params.append(input_urn)
-        if output_urn:
-            joins.append("JOIN event_urns u_out ON u_out.event_id = e.event_id AND u_out.direction = 'out'")
-            clauses.append("u_out.urn = ?")
-            params.append(output_urn)
-        if text_query:
-            joins.append("JOIN events_fts f ON f.event_id = e.event_id")
-            clauses.append("events_fts MATCH ?")
-            params.append(fts_query_expression(self.conn, text_query))
-
-        order_dir = "ASC" if order_asc else "DESC"
-        cmp = ">" if order_asc else "<"
-        select_prefix = "SELECT DISTINCT" if joins else "SELECT"
-        base_sql = f"{select_prefix} e.record_json, e.at_us, e.seq FROM events e " + " ".join(joins)
+        base_sql, clauses, params = self._compile_query_sql(filters)
         want = max(1, min(2000, int(limit)))
         batch = max(64, min(2000, want * 4))
         position = after
@@ -960,32 +971,15 @@ class UrtLogStore:
         last_returned: tuple[int, int] | None = None
         exhausted = False
         while len(results) < want:
-            page_clauses, page_params = list(clauses), list(params)
-            if position is not None:
-                page_clauses.append(f"(e.at_us, e.seq) {cmp} (?, ?)")
-                page_params.extend(position)
-            sql = base_sql
-            if page_clauses:
-                sql += " WHERE " + " AND ".join(page_clauses)
-            sql += f" ORDER BY e.at_us {order_dir}, e.seq {order_dir} LIMIT ?"
-            page_params.append(batch)
-            rows = self.conn.execute(sql, page_params).fetchall()
-            for index, row in enumerate(rows):
-                position = (int(row["at_us"]), int(row["seq"]))
-                projected = self._visible_projection(row, ctx, text_query=text_query, op_prefix=op_prefix,
-                                                     input_urn=input_urn, output_urn=output_urn,
-                                                     res_prefix=res_prefix)
-                if projected is None:
-                    continue
-                results.append(projected)
-                last_returned = position
-                if len(results) >= want:
-                    exhausted = index == len(rows) - 1 and len(rows) < batch
-                    break
-            else:
-                if len(rows) < batch:
-                    exhausted = True
-                    break
+            rows = self._fetch_query_batch(
+                base_sql, clauses, params, position=position, order_asc=order_asc, batch=batch,
+            )
+            position, last_returned, exhausted = self._consume_query_batch(
+                rows, ctx, filters, results, want=want, batch=batch,
+                position=position, last_returned=last_returned,
+            )
+            if exhausted:
+                break
         return results, (None if exhausted or len(results) < want else last_returned)
 
     def _visible_projection(

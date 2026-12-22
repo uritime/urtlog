@@ -91,32 +91,46 @@ def _redact_target(target: str) -> str:
     return target.partition("?")[0].partition("#")[0]
 
 
-def _normalize_shs_incident(
+def _require_non_empty_str(mapping: dict[str, Any], key: str, message: str) -> str:
+    value = mapping.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(message)
+    return value
+
+
+def _build_incident_urt(opened_us: int, closed_us: int | None) -> UrtTime:
+    if closed_us is not None and closed_us > opened_us:
+        return UrtTime(at_us=closed_us, start_us=opened_us, end_us=closed_us)
+    return UrtTime(at_us=opened_us)
+
+
+def _parse_shs_incident_header(
     inc: dict[str, Any],
-    *,
-    principal: str,
-    sensitivity: str,
-) -> list[UrtEventRecord]:
-    inc_id = inc.get("id")
-    target = inc.get("target")
-    if not isinstance(inc_id, str) or not inc_id.strip():
-        raise ValueError("SHS incident requires non-empty string id")
-    if not isinstance(target, str) or not target.strip():
-        raise ValueError("SHS incident requires non-empty string target")
+) -> tuple[str, str, int, int | None, UrtTime, list[Any]]:
+    inc_id = _require_non_empty_str(inc, "id", "SHS incident requires non-empty string id")
+    target = _require_non_empty_str(inc, "target", "SHS incident requires non-empty string target")
     opened_us = _parse_timestamp_us(inc.get("opened"), field_name="incident.opened")
     closed_raw = inc.get("closed")
     closed_us = _parse_timestamp_us(closed_raw, field_name="incident.closed") if closed_raw is not None else None
-    if closed_us is not None and closed_us > opened_us:
-        urt = UrtTime(at_us=closed_us, start_us=opened_us, end_us=closed_us)
-    else:
-        urt = UrtTime(at_us=opened_us)
-
+    urt = _build_incident_urt(opened_us, closed_us)
     attempts = inc.get("attempts")
     if attempts is None:
         attempts = []
     if not isinstance(attempts, list):
         raise ValueError("SHS incident attempts must be a list")
+    return inc_id, target, opened_us, closed_us, urt, attempts
 
+
+def _build_shs_incident_parent(
+    inc: dict[str, Any],
+    *,
+    inc_id: str,
+    target: str,
+    urt: UrtTime,
+    attempt_count: int,
+    principal: str,
+    sensitivity: str,
+) -> tuple[UrtEventRecord, str, str, str, str, Any]:
     inc_slug = _slug(inc_id)
     target_slug = _slug(target)
     sig_raw = inc.get("signature") or inc.get("symptom") or "incident"
@@ -146,7 +160,7 @@ def _normalize_shs_incident(
         call_path=f"/{parent_id}/incident",
         stage="started" if status == "started" else "completed",
         log_type="error" if status == "failed" else "lifecycle",
-        summary=f"{target}: {sig_raw} ({raw_status}, attempts={len(attempts)})",
+        summary=f"{target}: {sig_raw} ({raw_status}, attempts={attempt_count})",
         metadata={
             "incident_id": inc_id,
             "target": target,
@@ -155,7 +169,7 @@ def _normalize_shs_incident(
             "signature": inc.get("signature"),
             "fixed_by_tier": inc.get("fixed_by_tier"),
             "start_tier": inc.get("start_tier"),
-            "attempt_count": len(attempts),
+            "attempt_count": attempt_count,
             "order_id": inc.get("order_id"),
             "last_event": inc.get("last_event"),
         },
@@ -165,91 +179,131 @@ def _normalize_shs_incident(
             recipients=("group:ops", "agent:heyasa"),
         ),
     )
+    return parent_rec, parent_id, inc_slug, inc_urn, reporter_slug, sig_raw
 
+
+def _resolve_shs_attempt_refs(
+    attempt: dict[str, Any],
+    *,
+    idx: int,
+    inc_slug: str,
+    svc_slug: str,
+    tier_str: str,
+) -> tuple[OperationUri, str, str | None]:
+    raw_source = str(attempt.get("source") or "").strip()
+    if _PROC_URI_RE.fullmatch(raw_source):
+        att_uri = OperationUri.parse(raw_source)
+    else:
+        att_uri = OperationUri.parse(f"proc://shs/repairs/{svc_slug}/tier-{_slug(tier_str, '0')}")
+    release = str(attempt.get("release") or "").strip()
+    out_urn = release if _VALID_URN_RE.fullmatch(release) else f"urn:uritime:shs:repair:{inc_slug}:a{idx}"
+    applied = attempt.get("applied_version")
+    digest = f"ni:///sha-256;{applied}" if isinstance(applied, str) and _SHA256_HEX_RE.fullmatch(applied) else None
+    return att_uri, out_urn, digest
+
+
+def _build_shs_attempt_record(
+    attempt: Any,
+    *,
+    idx: int,
+    parent_id: str,
+    inc_slug: str,
+    inc_urn: str,
+    reporter_slug: str,
+    sig_raw: Any,
+    base_attempt_us: int,
+    principal: str,
+    sensitivity: str,
+) -> UrtEventRecord:
+    if not isinstance(attempt, dict):
+        raise ValueError("SHS repair attempt must be a dict")
+    tier = attempt.get("tier")
+    tier_str = str(tier) if isinstance(tier, int) and not isinstance(tier, bool) else "0"
+    service = str(attempt.get("service") or "executor")
+    svc_slug = _slug(service, "executor")
+    att_uri, out_urn, digest = _resolve_shs_attempt_refs(
+        attempt, idx=idx, inc_slug=inc_slug, svc_slug=svc_slug, tier_str=tier_str
+    )
+    raw_outcome = str(attempt.get("outcome") or "unknown").strip().lower()
+    att_status = _ATTEMPT_STATUS_MAP.get(raw_outcome, "unknown")
+    diagnosis = str(attempt.get("diagnosis") or sig_raw)
+    return UrtEventRecord(
+        event_id=f"{parent_id}-a{idx}",
+        kind="log",
+        source="shs",
+        urt=UrtTime(at_us=base_attempt_us + idx),
+        uri=att_uri,
+        inputs=(DataRef(urn=inc_urn, role="incident", sensitivity=sensitivity),),
+        outputs=(DataRef(urn=out_urn, role="repair", digest=digest, sensitivity=sensitivity),),
+        status=att_status,
+        repository="heyasa/self-healing-sandboxes",
+        actor=f"shs:{svc_slug}",
+        sensitivity=sensitivity,
+        owner_principal=principal,
+        causation_id=parent_id,
+        run_id=parent_id,
+        parent_run_id=parent_id,
+        call_path=f"/{parent_id}/tier-{_slug(tier_str, '0')}/a{idx}",
+        stage="started" if att_status == "started" else "completed",
+        log_type="error" if att_status == "failed" else "lifecycle",
+        summary=f"tier-{tier_str} {service}: {diagnosis} ({raw_outcome})",
+        metadata={
+            "tier": tier,
+            "service": service,
+            "outcome": raw_outcome,
+            "elapsed_ms": attempt.get("elapsed_ms"),
+            "cost_units": attempt.get("cost_units"),
+            "diagnosis": diagnosis,
+        },
+        custody=Custody(
+            commissioned_by="shs:router",
+            delegation_chain=(f"shs:{reporter_slug}", "shs:router"),
+            executed_by=f"shs:{svc_slug}",
+            recipients=("group:ops", "agent:heyasa"),
+        ),
+    )
+
+
+def _normalize_shs_incident(
+    inc: dict[str, Any],
+    *,
+    principal: str,
+    sensitivity: str,
+) -> list[UrtEventRecord]:
+    inc_id, target, opened_us, closed_us, urt, attempts = _parse_shs_incident_header(inc)
+    parent_rec, parent_id, inc_slug, inc_urn, reporter_slug, sig_raw = _build_shs_incident_parent(
+        inc, inc_id=inc_id, target=target, urt=urt, attempt_count=len(attempts),
+        principal=principal, sensitivity=sensitivity,
+    )
     records = [parent_rec]
     base_attempt_us = closed_us or opened_us
     for idx, attempt in enumerate(attempts):
-        if not isinstance(attempt, dict):
-            raise ValueError("SHS repair attempt must be a dict")
-        tier = attempt.get("tier")
-        tier_str = str(tier) if isinstance(tier, int) and not isinstance(tier, bool) else "0"
-        service = str(attempt.get("service") or "executor")
-        svc_slug = _slug(service, "executor")
-        raw_source = str(attempt.get("source") or "").strip()
-        if _PROC_URI_RE.fullmatch(raw_source):
-            att_uri = OperationUri.parse(raw_source)
-        else:
-            att_uri = OperationUri.parse(f"proc://shs/repairs/{svc_slug}/tier-{_slug(tier_str, '0')}")
-        raw_outcome = str(attempt.get("outcome") or "unknown").strip().lower()
-        att_status = _ATTEMPT_STATUS_MAP.get(raw_outcome, "unknown")
-        release = str(attempt.get("release") or "").strip()
-        out_urn = release if _VALID_URN_RE.fullmatch(release) else f"urn:uritime:shs:repair:{inc_slug}:a{idx}"
-        applied = attempt.get("applied_version")
-        digest = f"ni:///sha-256;{applied}" if isinstance(applied, str) and _SHA256_HEX_RE.fullmatch(applied) else None
-        diagnosis = str(attempt.get("diagnosis") or sig_raw)
         records.append(
-            UrtEventRecord(
-                event_id=f"{parent_id}-a{idx}",
-                kind="log",
-                source="shs",
-                urt=UrtTime(at_us=base_attempt_us + idx),
-                uri=att_uri,
-                inputs=(DataRef(urn=inc_urn, role="incident", sensitivity=sensitivity),),
-                outputs=(DataRef(urn=out_urn, role="repair", digest=digest, sensitivity=sensitivity),),
-                status=att_status,
-                repository="heyasa/self-healing-sandboxes",
-                actor=f"shs:{svc_slug}",
-                sensitivity=sensitivity,
-                owner_principal=principal,
-                causation_id=parent_id,
-                run_id=parent_id,
-                parent_run_id=parent_id,
-                call_path=f"/{parent_id}/tier-{_slug(tier_str, '0')}/a{idx}",
-                stage="started" if att_status == "started" else "completed",
-                log_type="error" if att_status == "failed" else "lifecycle",
-                summary=f"tier-{tier_str} {service}: {diagnosis} ({raw_outcome})",
-                metadata={
-                    "tier": tier,
-                    "service": service,
-                    "outcome": raw_outcome,
-                    "elapsed_ms": attempt.get("elapsed_ms"),
-                    "cost_units": attempt.get("cost_units"),
-                    "diagnosis": diagnosis,
-                },
-                custody=Custody(
-                    commissioned_by="shs:router",
-                    delegation_chain=(f"shs:{reporter_slug}", "shs:router"),
-                    executed_by=f"shs:{svc_slug}",
-                    recipients=("group:ops", "agent:heyasa"),
-                ),
+            _build_shs_attempt_record(
+                attempt, idx=idx, parent_id=parent_id, inc_slug=inc_slug, inc_urn=inc_urn,
+                reporter_slug=reporter_slug, sig_raw=sig_raw, base_attempt_us=base_attempt_us,
+                principal=principal, sensitivity=sensitivity,
             )
         )
     return records
 
 
-def _normalize_shs_watchdog(
-    payload: dict[str, Any],
-    *,
-    principal: str,
-    sensitivity: str,
-) -> list[UrtEventRecord]:
+def _parse_watchdog_unresolved(payload: dict[str, Any]) -> tuple[bool, list[str]]:
     healthy = payload.get("healthy")
     unresolved = payload.get("unresolved")
-    checked_us = _parse_timestamp_us(payload.get("checked_at"), field_name="checked_at")
     if type(healthy) is not bool or not isinstance(unresolved, list):
         raise ValueError("SHS watchdog report requires bool healthy and list unresolved")
     for item in unresolved:
         if not isinstance(item, str) or not item.strip():
             raise ValueError("SHS watchdog unresolved entries must be non-empty strings")
+    return healthy, unresolved
 
-    process_healthy = payload.get("process_healthy")
-    if process_healthy is not None and type(process_healthy) is not bool:
-        raise ValueError("SHS watchdog process_healthy must be a bool")
 
+def _parse_watchdog_blocked(payload: dict[str, Any]) -> dict[str, int]:
     blocked_raw = payload.get("blocked")
     if blocked_raw is None:
-        blocked_raw = {}
-    elif not isinstance(blocked_raw, dict):
+        return {}
+    if not isinstance(blocked_raw, dict):
         raise ValueError("SHS watchdog blocked must be an object")
     active_blocked: dict[str, int] = {}
     for key, count in sorted(blocked_raw.items()):
@@ -257,38 +311,78 @@ def _normalize_shs_watchdog(
             raise ValueError(f"invalid SHS watchdog blocked entry: {key!r}={count!r}")
         if count > 0:
             active_blocked[key.strip()] = count
+    return active_blocked
 
+
+def _parse_watchdog_delivery(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
     delivery_raw = payload.get("delivery")
     if delivery_raw is not None and not isinstance(delivery_raw, dict):
         raise ValueError("SHS watchdog delivery must be an object")
     delivery_status = str((delivery_raw or {}).get("status") or "").strip().lower()
-    delivery_failed = bool(active_blocked) or delivery_status in ("blocked", "stalled")
+    return delivery_raw, delivery_status
 
+
+def _resolve_watchdog_run_id(payload: dict[str, Any]) -> str:
     raw_run = payload.get("run_id")
-    run_id = f"shs-watch-{_slug(raw_run)}" if isinstance(raw_run, str) and raw_run.strip() else "shs-watch-" + _canonical_digest(payload)[:16]
-    jobs = payload.get("jobs") if isinstance(payload.get("jobs"), dict) else {}
-    status = "succeeded" if healthy and not unresolved and not delivery_failed else "failed"
+    if isinstance(raw_run, str) and raw_run.strip():
+        return f"shs-watch-{_slug(raw_run)}"
+    return "shs-watch-" + _canonical_digest(payload)[:16]
 
-    blocked_total = sum(active_blocked.values())
-    summary = f"SHS watchdog cycle: healthy={healthy}, unresolved={len(unresolved)}"
+
+def _format_watchdog_summary(healthy: bool, unresolved_count: int, blocked_total: int, delivery_status: str) -> str:
+    summary = f"SHS watchdog cycle: healthy={healthy}, unresolved={unresolved_count}"
     if blocked_total:
-        summary += f", blocked={blocked_total}"
-    elif delivery_status in ("blocked", "stalled"):
-        summary += f", delivery={delivery_status}"
+        return summary + f", blocked={blocked_total}"
+    if delivery_status in ("blocked", "stalled"):
+        return summary + f", delivery={delivery_status}"
+    return summary
 
+
+def _build_watchdog_summary_meta(
+    healthy: bool,
+    unresolved_count: int,
+    process_healthy: bool | None,
+    active_blocked: dict[str, int],
+    jobs: dict[str, Any],
+    delivery_raw: dict[str, Any] | None,
+    delivery_status: str,
+) -> dict[str, Any]:
     meta: dict[str, Any] = {
         "healthy": healthy,
-        "process_healthy": bool(healthy and not unresolved) if process_healthy is None else process_healthy,
-        "unresolved_count": len(unresolved),
+        "process_healthy": bool(healthy and unresolved_count == 0) if process_healthy is None else process_healthy,
+        "unresolved_count": unresolved_count,
         "blocked": dict(active_blocked),
-        "blocked_count": blocked_total,
+        "blocked_count": sum(active_blocked.values()),
         "jobs": dict(jobs),
     }
     if isinstance(delivery_raw, dict):
         meta["delivery_status"] = delivery_status
         meta["making_progress"] = delivery_raw.get("making_progress")
+    return meta
 
-    summary_rec = UrtEventRecord(
+
+def _build_watchdog_summary_record(
+    payload: dict[str, Any],
+    *,
+    run_id: str,
+    checked_us: int,
+    healthy: bool,
+    unresolved: list[str],
+    process_healthy: bool | None,
+    active_blocked: dict[str, int],
+    delivery_raw: dict[str, Any] | None,
+    delivery_status: str,
+    principal: str,
+    sensitivity: str,
+) -> UrtEventRecord:
+    delivery_failed = bool(active_blocked) or delivery_status in ("blocked", "stalled")
+    status = "succeeded" if healthy and not unresolved and not delivery_failed else "failed"
+    jobs = payload.get("jobs") if isinstance(payload.get("jobs"), dict) else {}
+    summary = _format_watchdog_summary(healthy, len(unresolved), sum(active_blocked.values()), delivery_status)
+    meta = _build_watchdog_summary_meta(
+        healthy, len(unresolved), process_healthy, active_blocked, jobs, delivery_raw, delivery_status
+    )
+    return UrtEventRecord(
         event_id=run_id,
         kind="log",
         source="shs",
@@ -314,101 +408,137 @@ def _normalize_shs_watchdog(
         ),
     )
 
-    records = [summary_rec]
+
+def _watchdog_finding_record(
+    *,
+    event_id: str,
+    at_us: int,
+    uri: str,
+    run_id: str,
+    out_urn: str,
+    call_path: str,
+    summary: str,
+    metadata: dict[str, Any],
+    principal: str,
+    sensitivity: str,
+) -> UrtEventRecord:
+    return UrtEventRecord(
+        event_id=event_id,
+        kind="log",
+        source="shs",
+        urt=UrtTime(at_us=at_us),
+        uri=OperationUri.parse(uri),
+        inputs=(DataRef(urn=f"urn:uritime:shs:watchdog:{run_id}", role="snapshot", sensitivity=sensitivity),),
+        outputs=(DataRef(urn=out_urn, role="finding", sensitivity=sensitivity),),
+        status="failed",
+        repository="heyasa/self-healing-sandboxes",
+        actor="shs:watchdog",
+        sensitivity=sensitivity,
+        owner_principal=principal,
+        causation_id=run_id,
+        run_id=run_id,
+        parent_run_id=run_id,
+        call_path=call_path,
+        stage="completed",
+        log_type="error",
+        summary=summary,
+        metadata=metadata,
+        custody=Custody(
+            commissioned_by="shs:watchdog",
+            executed_by="shs:watchdog",
+            recipients=("group:ops", "agent:heyasa"),
+        ),
+    )
+
+
+def _build_watchdog_finding_records(
+    run_id: str,
+    checked_us: int,
+    unresolved: list[str],
+    active_blocked: dict[str, int],
+    delivery_status: str,
+    *,
+    principal: str,
+    sensitivity: str,
+) -> list[UrtEventRecord]:
+    records: list[UrtEventRecord] = []
     for idx, issue in enumerate(unresolved):
         issue_slug = _slug(issue)
-        records.append(
-            UrtEventRecord(
-                event_id=f"{run_id}-u{idx}",
-                kind="log",
-                source="shs",
-                urt=UrtTime(at_us=checked_us + idx),
-                uri=OperationUri.parse(f"proc://shs/watchdog/issue/{issue_slug}"),
-                inputs=(DataRef(urn=f"urn:uritime:shs:watchdog:{run_id}", role="snapshot", sensitivity=sensitivity),),
-                outputs=(DataRef(urn=f"urn:uritime:shs:issue:{issue_slug}", role="finding", sensitivity=sensitivity),),
-                status="failed",
-                repository="heyasa/self-healing-sandboxes",
-                actor="shs:watchdog",
-                sensitivity=sensitivity,
-                owner_principal=principal,
-                causation_id=run_id,
-                run_id=run_id,
-                parent_run_id=run_id,
-                call_path=f"/{run_id}/unresolved/{issue_slug}",
-                stage="completed",
-                log_type="error",
-                summary=f"SHS watchdog unresolved: {issue}",
-                metadata={"issue": issue},
-                custody=Custody(
-                    commissioned_by="shs:watchdog",
-                    executed_by="shs:watchdog",
-                    recipients=("group:ops", "agent:heyasa"),
-                ),
-            )
-        )
+        records.append(_watchdog_finding_record(
+            event_id=f"{run_id}-u{idx}",
+            at_us=checked_us + idx,
+            uri=f"proc://shs/watchdog/issue/{issue_slug}",
+            run_id=run_id,
+            out_urn=f"urn:uritime:shs:issue:{issue_slug}",
+            call_path=f"/{run_id}/unresolved/{issue_slug}",
+            summary=f"SHS watchdog unresolved: {issue}",
+            metadata={"issue": issue},
+            principal=principal,
+            sensitivity=sensitivity,
+        ))
     for b_idx, (blocker_key, count) in enumerate(active_blocked.items()):
         blocker_slug = _slug(blocker_key)
-        records.append(
-            UrtEventRecord(
-                event_id=f"{run_id}-b{b_idx}",
-                kind="log",
-                source="shs",
-                urt=UrtTime(at_us=checked_us + len(unresolved) + b_idx),
-                uri=OperationUri.parse(f"proc://shs/watchdog/blocker/{blocker_slug}"),
-                inputs=(DataRef(urn=f"urn:uritime:shs:watchdog:{run_id}", role="snapshot", sensitivity=sensitivity),),
-                outputs=(DataRef(urn=f"urn:uritime:shs:blocker:{blocker_slug}", role="finding", sensitivity=sensitivity),),
-                status="failed",
-                repository="heyasa/self-healing-sandboxes",
-                actor="shs:watchdog",
-                sensitivity=sensitivity,
-                owner_principal=principal,
-                causation_id=run_id,
-                run_id=run_id,
-                parent_run_id=run_id,
-                call_path=f"/{run_id}/blocked/{blocker_slug}",
-                stage="completed",
-                log_type="error",
-                summary=f"SHS watchdog backlog blocker: {blocker_key} (count={count})",
-                metadata={"blocker": blocker_key, "count": count, "reason_code": f"shs_blocked:{blocker_slug}"},
-                custody=Custody(
-                    commissioned_by="shs:watchdog",
-                    executed_by="shs:watchdog",
-                    recipients=("group:ops", "agent:heyasa"),
-                ),
-            )
-        )
+        records.append(_watchdog_finding_record(
+            event_id=f"{run_id}-b{b_idx}",
+            at_us=checked_us + len(unresolved) + b_idx,
+            uri=f"proc://shs/watchdog/blocker/{blocker_slug}",
+            run_id=run_id,
+            out_urn=f"urn:uritime:shs:blocker:{blocker_slug}",
+            call_path=f"/{run_id}/blocked/{blocker_slug}",
+            summary=f"SHS watchdog backlog blocker: {blocker_key} (count={count})",
+            metadata={"blocker": blocker_key, "count": count, "reason_code": f"shs_blocked:{blocker_slug}"},
+            principal=principal,
+            sensitivity=sensitivity,
+        ))
     if not active_blocked and delivery_status in ("blocked", "stalled"):
         d_slug = _slug(delivery_status)
-        records.append(
-            UrtEventRecord(
-                event_id=f"{run_id}-d0",
-                kind="log",
-                source="shs",
-                urt=UrtTime(at_us=checked_us + len(unresolved)),
-                uri=OperationUri.parse(f"proc://shs/watchdog/blocker/delivery-{d_slug}"),
-                inputs=(DataRef(urn=f"urn:uritime:shs:watchdog:{run_id}", role="snapshot", sensitivity=sensitivity),),
-                outputs=(DataRef(urn=f"urn:uritime:shs:blocker:delivery-{d_slug}", role="finding", sensitivity=sensitivity),),
-                status="failed",
-                repository="heyasa/self-healing-sandboxes",
-                actor="shs:watchdog",
-                sensitivity=sensitivity,
-                owner_principal=principal,
-                causation_id=run_id,
-                run_id=run_id,
-                parent_run_id=run_id,
-                call_path=f"/{run_id}/blocked/delivery-{d_slug}",
-                stage="completed",
-                log_type="error",
-                summary=f"SHS watchdog delivery {delivery_status}",
-                metadata={"delivery_status": delivery_status, "reason_code": f"shs_delivery:{d_slug}"},
-                custody=Custody(
-                    commissioned_by="shs:watchdog",
-                    executed_by="shs:watchdog",
-                    recipients=("group:ops", "agent:heyasa"),
-                ),
-            )
-        )
+        records.append(_watchdog_finding_record(
+            event_id=f"{run_id}-d0",
+            at_us=checked_us + len(unresolved),
+            uri=f"proc://shs/watchdog/blocker/delivery-{d_slug}",
+            run_id=run_id,
+            out_urn=f"urn:uritime:shs:blocker:delivery-{d_slug}",
+            call_path=f"/{run_id}/blocked/delivery-{d_slug}",
+            summary=f"SHS watchdog delivery {delivery_status}",
+            metadata={"delivery_status": delivery_status, "reason_code": f"shs_delivery:{d_slug}"},
+            principal=principal,
+            sensitivity=sensitivity,
+        ))
     return records
+
+
+def _normalize_shs_watchdog(
+    payload: dict[str, Any],
+    *,
+    principal: str,
+    sensitivity: str,
+) -> list[UrtEventRecord]:
+    checked_us = _parse_timestamp_us(payload.get("checked_at"), field_name="checked_at")
+    healthy, unresolved = _parse_watchdog_unresolved(payload)
+    process_healthy = payload.get("process_healthy")
+    if process_healthy is not None and type(process_healthy) is not bool:
+        raise ValueError("SHS watchdog process_healthy must be a bool")
+    active_blocked = _parse_watchdog_blocked(payload)
+    delivery_raw, delivery_status = _parse_watchdog_delivery(payload)
+    run_id = _resolve_watchdog_run_id(payload)
+    summary_rec = _build_watchdog_summary_record(
+        payload,
+        run_id=run_id,
+        checked_us=checked_us,
+        healthy=healthy,
+        unresolved=unresolved,
+        process_healthy=process_healthy,
+        active_blocked=active_blocked,
+        delivery_raw=delivery_raw,
+        delivery_status=delivery_status,
+        principal=principal,
+        sensitivity=sensitivity,
+    )
+    findings = _build_watchdog_finding_records(
+        run_id, checked_us, unresolved, active_blocked, delivery_status,
+        principal=principal, sensitivity=sensitivity,
+    )
+    return [summary_rec, *findings]
 
 
 def adapt_shs_incidents(

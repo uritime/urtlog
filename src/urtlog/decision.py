@@ -382,36 +382,8 @@ class UrtDecisionAdvisor:
             "uri_by_option": uri_by_option,
         }
 
-    def decide_next_operation(
-        self,
-        ctx: AccessContext,
-        goal: str,
-        *,
-        now_us: int | None = None,
-        window_seconds: int = 7200,
-        repository: str | None = None,
-        op_prefix: str | None = None,
-        max_candidates: int = 24,
-        timeout_seconds: float = 35.0,
-        store_lock: Any = None,
-    ) -> dict[str, Any]:
-        """Ask local Liquid AI D1 to rank registered operations and log the advisory verdict into `UrtLogStore`."""
-        lock_ctx = store_lock if store_lock is not None else nullcontext()
-        with lock_ctx:
-            packet = self.build_decision_context(
-                ctx,
-                goal,
-                now_us=now_us,
-                window_seconds=window_seconds,
-                repository=repository,
-                op_prefix=op_prefix,
-                max_candidates=max_candidates,
-            )
-        criteria = packet["criteria"]
-        expected_opts = set(criteria)
-        t0 = time.monotonic()
-
-        base_result: dict[str, Any] = {
+    def _empty_decision_result(self, candidate_count: int) -> dict[str, Any]:
+        return {
             "schema": "uritime.urtlog.decision/v1",
             "status": "blocked",
             "advisory_only": True,
@@ -431,112 +403,101 @@ class UrtDecisionAdvisor:
             "requires_owner_admission": False,
             "confidence": 0.0,
             "probabilities": {},
-            "candidates_considered": len(packet["uri_by_option"]),
+            "candidates_considered": candidate_count,
         }
 
-        if not packet["uri_by_option"]:
-            return {**base_result, "reason": "empty_registry_candidates"}
+    @staticmethod
+    def _extract_systemone_probabilities(reply: dict[str, Any]) -> Any:
+        # Ollama System One returns either {"answers":..., "probabilities":...} or {"results":{"selected_operation":{"probabilities":...}}}
+        if isinstance(reply.get("probabilities"), dict):
+            if (raw_probs := reply["probabilities"].get("selected_operation")) is not None:
+                return raw_probs
+        for container_key, fallback_key in (("results", "scores"), ("questions", "distribution")):
+            container = reply.get(container_key)
+            if isinstance(container, dict) and isinstance(qres := container.get("selected_operation"), dict):
+                if (raw_probs := qres.get("probabilities") or qres.get(fallback_key)) is not None:
+                    return raw_probs
+        return None
 
-        try:
-            if self.transport == "oqllm" or self.model == "d1:2b":
-                payload = {
-                    "model": self.model,
-                    "offline": True,
-                    "timeout": timeout_seconds,
-                    "state": packet["state"],
-                    "questions": [
-                        {
-                            "id": "selected_operation",
-                            "type": "choice",
-                            "question": (
-                                "Choose the single best registered URI operation for the goal based on live URTLog "
-                                "failure hotspots, pending plans, and available resources. Abstain with NO_MATCH, "
-                                "CLARIFY, or PLAN_REQUIRED when appropriate. Selection never grants execution authority."
-                            ),
-                            "options": criteria,
-                        }
-                    ],
+    def _score_decision_candidates(
+        self, packet: dict[str, Any], expected_opts: set[str], timeout_seconds: float,
+    ) -> dict[str, float]:
+        criteria = packet["criteria"]
+        if self.transport == "oqllm" or self.model == "d1:2b":
+            payload = {
+                "model": self.model,
+                "offline": True,
+                "timeout": timeout_seconds,
+                "state": packet["state"],
+                "questions": [
+                    {
+                        "id": "selected_operation",
+                        "type": "choice",
+                        "question": (
+                            "Choose the single best registered URI operation for the goal based on live URTLog "
+                            "failure hotspots, pending plans, and available resources. Abstain with NO_MATCH, "
+                            "CLARIFY, or PLAN_REQUIRED when appropriate. Selection never grants execution authority."
+                        ),
+                        "options": criteria,
+                    }
+                ],
+            }
+            reply = self._request_decision(payload, timeout_seconds)
+            raw_probs = (reply.get("probabilities") or {}).get("selected_operation")
+            return _validate_probabilities(raw_probs, expected_opts)
+        payload = {
+            "model": self.model,
+            "context": json.dumps(packet["state"], sort_keys=True, ensure_ascii=False),
+            "questions": {
+                "selected_operation": {
+                    "type": "choice",
+                    "instructions": (
+                        "Select the best registered URI operation for the goal given the URTLog hotspots, "
+                        "active plans, and resources. Choose NO_MATCH, CLARIFY, or PLAN_REQUIRED if no single "
+                        "operation fits safely."
+                    ),
+                    "criteria": criteria,
                 }
-                reply = self._request_decision(payload, timeout_seconds)
-                raw_probs = (reply.get("probabilities") or {}).get("selected_operation")
-                scores = _validate_probabilities(raw_probs, expected_opts)
-            else:
-                payload = {
-                    "model": self.model,
-                    "context": json.dumps(packet["state"], sort_keys=True, ensure_ascii=False),
-                    "questions": {
-                        "selected_operation": {
-                            "type": "choice",
-                            "instructions": (
-                                "Select the best registered URI operation for the goal given the URTLog hotspots, "
-                                "active plans, and resources. Choose NO_MATCH, CLARIFY, or PLAN_REQUIRED if no single "
-                                "operation fits safely."
-                            ),
-                            "criteria": criteria,
-                        }
-                    },
-                }
-                reply = self._post_json(self.origin, "/v1/systemone", payload, timeout_seconds)
-                # Ollama System One returns either {"answers":..., "probabilities":...} or {"results":{"selected_operation":{"probabilities":...}}}
-                raw_probs = None
-                if isinstance(reply.get("probabilities"), dict):
-                    raw_probs = reply["probabilities"].get("selected_operation")
-                if raw_probs is None and isinstance(reply.get("results"), dict):
-                    qres = reply["results"].get("selected_operation")
-                    if isinstance(qres, dict):
-                        raw_probs = qres.get("probabilities") or qres.get("scores")
-                if raw_probs is None and isinstance(reply.get("questions"), dict):
-                    qres = reply["questions"].get("selected_operation")
-                    if isinstance(qres, dict):
-                        raw_probs = qres.get("probabilities") or qres.get("distribution")
-                scores = _validate_probabilities(raw_probs, expected_opts)
-        except (HTTPError, URLError, OSError, TimeoutError, ValueError, KeyError, TypeError) as exc:
-            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
-            return {**base_result, "elapsed_ms": elapsed_ms, "reason": f"decision_unavailable:{type(exc).__name__}", "error": str(exc)}
+            },
+        }
+        reply = self._post_json(self.origin, "/v1/systemone", payload, timeout_seconds)
+        return _validate_probabilities(self._extract_systemone_probabilities(reply), expected_opts)
 
-        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
-        top_score = max(scores.values())
-        winners = [k for k, v in scores.items() if v == top_score]
-        if len(winners) != 1:
-            return {**base_result, "elapsed_ms": elapsed_ms, "probabilities": scores, "reason": "ambiguous_tie"}
+    def _verify_selected_candidate(
+        self, ctx: AccessContext, chosen_entry: dict[str, Any] | None, *,
+        lock_ctx: Any, op_prefix: str | None, max_candidates: int,
+    ) -> bool:
+        if chosen_entry is None:
+            return True
+        with lock_ctx:
+            available = self.registry.decision_candidates(
+                ctx, self.catalog, allowed_effects=self.allowed_effects,
+                include_mutating_proposals=self.include_mutating_proposals, prefix=op_prefix,
+                limit=max(1, min(60, int(max_candidates))),
+            )
+        return chosen_entry in available
 
-        selected = winners[0]
-        is_abstain = selected in ABSTENTION_OPTIONS
-        chosen_entry = None if is_abstain else packet["uri_by_option"].get(selected)
-        if chosen_entry is not None:
-            with lock_ctx:
-                available = self.registry.decision_candidates(
-                    ctx, self.catalog, allowed_effects=self.allowed_effects,
-                    include_mutating_proposals=self.include_mutating_proposals, prefix=op_prefix,
-                    limit=max(1, min(60, int(max_candidates))),
-                )
-            if chosen_entry not in available:
-                return {
-                    **base_result, "elapsed_ms": elapsed_ms, "probabilities": scores,
-                    "reason": "registry_candidate_changed",
-                }
-        status = selected.lower() if is_abstain else "proposed"
-        reason = "model_abstained" if is_abstain else "advisory_proposal_requires_admission"
-        chosen_meta = chosen_entry.get("metadata") or {} if chosen_entry else {}
-
-        result = {
-            **base_result,
-            "status": status,
-            "reason": reason,
-            "selected_option": selected,
-            "selected_uri": chosen_entry["address"] if chosen_entry else None,
-            "selected_urn": chosen_entry.get("linked_urn") if chosen_entry else None,
-            "selected_catalog_revision": chosen_entry["revision"] if chosen_entry else None,
-            "selected_catalog_expires_at": chosen_entry["expires_at"] if chosen_entry else None,
-            "selected_effects": chosen_entry["effects"] if chosen_entry else [],
-            "selected_candidate_class": chosen_meta.get("candidate_class") if chosen_entry else None,
-            "selected_admission_owner": chosen_meta.get("admission_owner") if chosen_entry else None,
-            "requires_owner_admission": bool(chosen_meta.get("requires_owner_admission", False)) if chosen_entry else False,
-            "confidence": round(top_score, 6),
-            "probabilities": scores,
-            "elapsed_ms": elapsed_ms,
+    @staticmethod
+    def _selected_entry_fields(chosen_entry: dict[str, Any] | None) -> dict[str, Any]:
+        if not chosen_entry:
+            return {}
+        chosen_meta = chosen_entry.get("metadata") or {}
+        return {
+            "selected_uri": chosen_entry["address"],
+            "selected_urn": chosen_entry.get("linked_urn"),
+            "selected_catalog_revision": chosen_entry["revision"],
+            "selected_catalog_expires_at": chosen_entry["expires_at"],
+            "selected_effects": chosen_entry["effects"],
+            "selected_candidate_class": chosen_meta.get("candidate_class"),
+            "selected_admission_owner": chosen_meta.get("admission_owner"),
+            "requires_owner_admission": bool(chosen_meta.get("requires_owner_admission", False)),
         }
 
+    def _record_decision_verdict(
+        self, ctx: AccessContext, *, lock_ctx: Any, packet: dict[str, Any], goal: str,
+        selected: str, top_score: float, elapsed_ms: float, repository: str | None,
+        result: dict[str, Any],
+    ) -> str:
         # Record immutable advisory LOG in UrtLogStore so Heyasa remembers why this option was ranked #1
         at_us = packet["at_us"]
         eid_basis = f"{at_us}|{ctx.principal}|{self.model}|{goal}|{selected}"
@@ -578,8 +539,86 @@ class UrtDecisionAdvisor:
                     custody=Custody(commissioned_by=ctx.principal, executed_by=f"model:{self.model}", recipients=(ctx.principal,)),
                 )
             )
-        result["decision_event_id"] = eid
+        return eid
+
+    def _finalize_decision_scores(
+        self, ctx: AccessContext, *, base_result: dict[str, Any], packet: dict[str, Any],
+        scores: dict[str, float], elapsed_ms: float, goal: str, repository: str | None,
+        op_prefix: str | None, max_candidates: int, lock_ctx: Any,
+    ) -> dict[str, Any]:
+        top_score = max(scores.values())
+        winners = [k for k, v in scores.items() if v == top_score]
+        if len(winners) != 1:
+            return {**base_result, "elapsed_ms": elapsed_ms, "probabilities": scores, "reason": "ambiguous_tie"}
+
+        selected = winners[0]
+        is_abstain = selected in ABSTENTION_OPTIONS
+        chosen_entry = None if is_abstain else packet["uri_by_option"].get(selected)
+        if not self._verify_selected_candidate(
+            ctx, chosen_entry, lock_ctx=lock_ctx, op_prefix=op_prefix, max_candidates=max_candidates,
+        ):
+            return {
+                **base_result, "elapsed_ms": elapsed_ms, "probabilities": scores,
+                "reason": "registry_candidate_changed",
+            }
+        result = {
+            **base_result,
+            **self._selected_entry_fields(chosen_entry),
+            "status": selected.lower() if is_abstain else "proposed",
+            "reason": "model_abstained" if is_abstain else "advisory_proposal_requires_admission",
+            "selected_option": selected,
+            "confidence": round(top_score, 6),
+            "probabilities": scores,
+            "elapsed_ms": elapsed_ms,
+        }
+        result["decision_event_id"] = self._record_decision_verdict(
+            ctx, lock_ctx=lock_ctx, packet=packet, goal=goal, selected=selected,
+            top_score=top_score, elapsed_ms=elapsed_ms, repository=repository, result=result,
+        )
         return result
+
+    def decide_next_operation(
+        self,
+        ctx: AccessContext,
+        goal: str,
+        *,
+        now_us: int | None = None,
+        window_seconds: int = 7200,
+        repository: str | None = None,
+        op_prefix: str | None = None,
+        max_candidates: int = 24,
+        timeout_seconds: float = 35.0,
+        store_lock: Any = None,
+    ) -> dict[str, Any]:
+        """Ask local Liquid AI D1 to rank registered operations and log the advisory verdict into `UrtLogStore`."""
+        lock_ctx = store_lock if store_lock is not None else nullcontext()
+        with lock_ctx:
+            packet = self.build_decision_context(
+                ctx,
+                goal,
+                now_us=now_us,
+                window_seconds=window_seconds,
+                repository=repository,
+                op_prefix=op_prefix,
+                max_candidates=max_candidates,
+            )
+        base_result = self._empty_decision_result(len(packet["uri_by_option"]))
+        if not packet["uri_by_option"]:
+            return {**base_result, "reason": "empty_registry_candidates"}
+
+        t0 = time.monotonic()
+        try:
+            scores = self._score_decision_candidates(packet, set(packet["criteria"]), timeout_seconds)
+        except (HTTPError, URLError, OSError, TimeoutError, ValueError, KeyError, TypeError) as exc:
+            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            return {**base_result, "elapsed_ms": elapsed_ms, "reason": f"decision_unavailable:{type(exc).__name__}", "error": str(exc)}
+
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        return self._finalize_decision_scores(
+            ctx, base_result=base_result, packet=packet, scores=scores, elapsed_ms=elapsed_ms,
+            goal=goal, repository=repository, op_prefix=op_prefix,
+            max_candidates=max_candidates, lock_ctx=lock_ctx,
+        )
 
     def decide_choice_questions(self, ctx: AccessContext, params: Mapping[str, Any]) -> dict[str, Any]:
         """Run advisory D1 selection over caller-supplied bounded `choice`, `score`, and `noul` questions."""

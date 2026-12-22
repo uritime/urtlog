@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-326",
+  "summary": "Decompose decide_next_operation into scoring and verdict helpers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-326/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/decision.py",
+    "tests/test_decision_next_op_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "21b3d8cdbd6775b8e3d5d0a603831a6f343c8373",
+    "outcome": "Decompose UrtDecisionAdvisor.decide_next_operation in src/urtlog/decision.py into empty-result, SystemOne probability extractor, candidate scorer, candidate re-verifier, verdict logger, and finalizer helpers (decide_next_operation AST CC <= 4, every helper AST CC <= 8) with unit tests in tests/test_decision_next_op_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to decision verdicts, abstention semantics, registry re-check, or store event logging.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _empty_decision_result, _extract_systemone_probabilities, _score_decision_candidates, _verify_selected_candidate, _selected_entry_fields, _record_decision_verdict, and _finalize_decision_scores on UrtDecisionAdvisor.",
+      "components": [
+        {
+          "name": "urtlog-decision-advisor",
+          "paths": [
+            "src/urtlog/decision.py",
+            "tests/test_decision_next_op_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-326 commit; changes are confined to src/urtlog/decision.py and tests/test_decision_next_op_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_decision_next_op_helpers.py tests/test_decision_question_helpers.py tests/test_bridge_decision_slice_context.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of decide_next_operation <= 4 and all new helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 21b3d8cdbd6775b8e3d5d0a603831a6f343c8373",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

@@ -217,3 +217,57 @@ def test_deployment_drift_and_registry_list_and_resource_access_export(tmp_path:
         exported = {entry["address"]: entry["effects"] for entry in catalog.get("resources", []) if entry.get("address", "").startswith("proc://")}
         for uri in FLEET_OBSERVABILITY_HANDLERS:
             assert exported[uri] == ["observe"]
+
+
+def test_deployment_drift_edge_cases_and_repo_drift(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    from urtlog.uribus_fleet_observability import _handle_deployment_drift
+
+    _CACHE._data.clear()
+    prod_cfg = tmp_path / "production.json"
+    prod_cfg.write_text("{}")
+    prod_cfg.chmod(0o644)
+    prod_status = tmp_path / "production.json.status.json"
+    prod_status.write_text("{not-json")
+
+    val_env = tmp_path / "local-validator.env"
+    val_env.write_text("VALIDATOR_ROOT=/tmp/releases/oldrel\n")
+    rel_dir = tmp_path / "releases"
+    old_d = rel_dir / "oldrel"
+    new_d = rel_dir / "newrel"
+    old_d.mkdir(parents=True)
+    new_d.mkdir(parents=True)
+    os.utime(old_d, (1000.0, 1000.0))
+    os.utime(new_d, (2000.0, 2000.0))
+
+    ws = tmp_path / "ws"
+    repo_dir = ws / "semcod" / "demo"
+    repo_dir.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo_dir), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "t@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "Test"], check=True)
+    (repo_dir / "deployment.json").write_text(json.dumps({"source": {"revision": "0" * 40}}))
+    subprocess.run(["git", "-C", str(repo_dir), "add", "deployment.json"], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-q", "-m", "init"], check=True)
+
+    res = _handle_deployment_drift({
+        "production_config": str(prod_cfg),
+        "production_status": str(prod_status),
+        "validator_env": str(val_env),
+        "validator_releases_dir": str(rel_dir),
+        "workspace_root": str(ws),
+        "repositories": ["../bad", "noslash", "semcod/missing", "semcod/demo"],
+        "bypass_cache": True,
+    })
+    assert res["production_update"]["unsafe_permissions"] is True
+    assert res["production_update"]["status"] == {"phase": "unreadable"}
+    assert res["validator"]["active_release"] == "oldrel"
+    assert res["validator"]["newest_release"] == "newrel"
+    assert res["validator"]["release_drift"] is True
+    assert res["repository_drift_count"] == 1
+    assert res["repositories"][0]["repository"] == "semcod/demo"
+    assert res["repositories"][0]["drifted"] is True
+
+    with pytest.raises(ValueError, match="at most 20"):
+        _handle_deployment_drift({"repositories": [f"semcod/r{i}" for i in range(21)]})

@@ -380,7 +380,9 @@ def _handle_wellman_fleet_conformance(args: dict[str, Any]) -> dict[str, Any]:
     return _CACHE.set(cache_key, out, 15.0)
 
 
-def _handle_deployment_drift(args: dict[str, Any]) -> dict[str, Any]:
+def _parse_deployment_drift_args(
+    args: dict[str, Any],
+) -> tuple[bool, Path, Path, Path, Path, Path, list[Any]]:
     bypass = bool(args.get("bypass_cache", False))
     prod_cfg = _resolve_bounded_path(
         args.get("production_config"), Path.home() / ".config/heyasa-lab/production-20261116/production.json"
@@ -398,11 +400,10 @@ def _handle_deployment_drift(args: dict[str, Any]) -> dict[str, Any]:
     raw_repos = args.get("repositories") or []
     if not isinstance(raw_repos, list) or len(raw_repos) > 20:
         raise ValueError("repositories must be a list of at most 20 owner/repo names")
+    return bypass, prod_cfg, prod_status, val_env, val_releases_dir, workspace_root, raw_repos
 
-    cache_key = ("deployment_drift", str(prod_cfg), str(val_env), str(val_releases_dir), tuple(str(r) for r in raw_repos))
-    if (cached := _CACHE.get(cache_key, bypass=bypass)) is not None:
-        return cached
 
+def _inspect_production_update(prod_cfg: Path, prod_status: Path) -> dict[str, Any]:
     prod_mode: str | None = None
     unsafe_perms = False
     if prod_cfg.exists():
@@ -420,7 +421,15 @@ def _handle_deployment_drift(args: dict[str, Any]) -> dict[str, Any]:
                 }
         except (OSError, json.JSONDecodeError):
             status_payload = {"phase": "unreadable"}
+    return {
+        "config_exists": prod_cfg.exists(),
+        "config_mode": prod_mode,
+        "unsafe_permissions": unsafe_perms,
+        "status": status_payload,
+    }
 
+
+def _inspect_validator_release_drift(val_env: Path, val_releases_dir: Path) -> dict[str, Any]:
     cfg = _parse_env_allowlist(val_env, frozenset({"VALIDATOR_ROOT"}))
     active_rel = Path(cfg["VALIDATOR_ROOT"]).name if cfg.get("VALIDATOR_ROOT") else None
     newest_rel: str | None = None
@@ -429,51 +438,73 @@ def _handle_deployment_drift(args: dict[str, Any]) -> dict[str, Any]:
         if dirs:
             dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
             newest_rel = dirs[0].name
+    return {
+        "active_release": active_rel,
+        "newest_release": newest_rel,
+        "release_drift": bool(active_rel and newest_rel and active_rel != newest_rel),
+    }
 
+
+def _parse_repo_drift_dir(entry: Any, workspace_root: Path) -> tuple[str, Path, Path] | None:
+    slug = str(entry or "").strip()
+    if "/" not in slug or ".." in slug:
+        return None
+    org, name = slug.split("/", 1)
+    if not (_ORG_RE.fullmatch(org) and _ORG_RE.fullmatch(name)):
+        return None
+    rdir = workspace_root / org / name
+    dep_path = rdir / "deployment.json"
+    if not rdir.is_dir() or not dep_path.is_file():
+        return None
+    return slug, rdir, dep_path
+
+
+def _read_declared_deployment_revision(dep_path: Path) -> str | None:
+    try:
+        return (json.loads(dep_path.read_text(encoding="utf-8")).get("source") or {}).get("revision")
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _inspect_single_repo_drift(entry: Any, workspace_root: Path) -> dict[str, Any] | None:
+    parsed = _parse_repo_drift_dir(entry, workspace_root)
+    if parsed is None:
+        return None
+    slug, rdir, dep_path = parsed
+    declared_rev = _read_declared_deployment_revision(dep_path)
+    head_proc = subprocess.run(
+        ["git", "-C", str(rdir), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=2, check=False
+    )
+    head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else None
+    return {
+        "repository": slug,
+        "declared_revision": declared_rev,
+        "head_revision": head_sha,
+        "drifted": bool(declared_rev and head_sha and declared_rev != head_sha),
+    }
+
+
+def _collect_repo_drift(raw_repos: list[Any], workspace_root: Path) -> list[dict[str, Any]]:
     repo_drift: list[dict[str, Any]] = []
     for entry in raw_repos:
-        slug = str(entry or "").strip()
-        if "/" not in slug or ".." in slug:
-            continue
-        org, name = slug.split("/", 1)
-        if not (_ORG_RE.fullmatch(org) and _ORG_RE.fullmatch(name)):
-            continue
-        rdir = workspace_root / org / name
-        dep_path = rdir / "deployment.json"
-        if not rdir.is_dir() or not dep_path.is_file():
-            continue
-        try:
-            declared_rev = (json.loads(dep_path.read_text(encoding="utf-8")).get("source") or {}).get("revision")
-        except (OSError, json.JSONDecodeError):
-            declared_rev = None
-        head_proc = subprocess.run(
-            ["git", "-C", str(rdir), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=2, check=False
-        )
-        head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else None
-        repo_drift.append(
-            {
-                "repository": slug,
-                "declared_revision": declared_rev,
-                "head_revision": head_sha,
-                "drifted": bool(declared_rev and head_sha and declared_rev != head_sha),
-            }
-        )
+        if (item := _inspect_single_repo_drift(entry, workspace_root)) is not None:
+            repo_drift.append(item)
+    return repo_drift
 
+
+def _handle_deployment_drift(args: dict[str, Any]) -> dict[str, Any]:
+    bypass, prod_cfg, prod_status, val_env, val_releases_dir, workspace_root, raw_repos = _parse_deployment_drift_args(args)
+    cache_key = ("deployment_drift", str(prod_cfg), str(val_env), str(val_releases_dir), tuple(map(str, raw_repos)))
+    if (cached := _CACHE.get(cache_key, bypass=bypass)) is not None:
+        return cached
+
+    repo_drift = _collect_repo_drift(raw_repos, workspace_root)
     out = {
         "schema": "uritime.uribus.deployment-drift/v1",
-        "production_update": {
-            "config_exists": prod_cfg.exists(),
-            "config_mode": prod_mode,
-            "unsafe_permissions": unsafe_perms,
-            "status": status_payload,
-        },
-        "validator": {
-            "active_release": active_rel,
-            "newest_release": newest_rel,
-            "release_drift": bool(active_rel and newest_rel and active_rel != newest_rel),
-        },
+        "production_update": _inspect_production_update(prod_cfg, prod_status),
+        "validator": _inspect_validator_release_drift(val_env, val_releases_dir),
         "repositories": repo_drift,
-        "repository_drift_count": sum(1 for item in repo_drift if item["drifted"]),
+        "repository_drift_count": sum(item["drifted"] for item in repo_drift),
     }
     return _CACHE.set(cache_key, out, 15.0)
 

@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-324",
+  "summary": "Decompose shs_adapter incident and watchdog normalizers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-324/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/shs_adapter.py",
+    "tests/test_shs_adapter_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "33b8a2c5d221f21d2f463413a29c09e156d46196",
+    "outcome": "Decompose _normalize_shs_incident and _normalize_shs_watchdog in src/urtlog/shs_adapter.py into parsing, parent/attempt record builders, and watchdog finding helpers (targets AST CC <= 4, every helper AST CC <= 10) with unit tests in tests/test_shs_adapter_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to SHS incident/watchdog normalization, URN construction, or validation errors.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _require_non_empty_str, _build_incident_urt, _parse_shs_incident_header, _build_shs_incident_parent, _resolve_shs_attempt_refs, _build_shs_attempt_record, _parse_watchdog_unresolved, _parse_watchdog_blocked, _parse_watchdog_delivery, _resolve_watchdog_run_id, _format_watchdog_summary, _build_watchdog_summary_meta, _build_watchdog_summary_record, _watchdog_finding_record, and _build_watchdog_finding_records.",
+      "components": [
+        {
+          "name": "urtlog-shs-adapter",
+          "paths": [
+            "src/urtlog/shs_adapter.py",
+            "tests/test_shs_adapter_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-324 commit; changes are confined to src/urtlog/shs_adapter.py and tests/test_shs_adapter_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_shs_adapter_helpers.py tests/test_shs_twinpilot.py tests/test_shs_twinpilot_split.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of _normalize_shs_incident <= 4 and _normalize_shs_watchdog <= 4, all helpers <= 10; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 33b8a2c5d221f21d2f463413a29c09e156d46196",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

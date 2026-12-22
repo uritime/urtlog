@@ -596,17 +596,29 @@ class UriBus:
                 requires_explicit_execution=requires_explicit_execution,
             )
 
-    def _dispatch_call(
-        self, op_uri: OperationUri, args: dict[str, Any], *, handler: dict[str, Any] | None,
-        actor: str, roles: Iterable[str], eff_tenant: str, eff_sens: str, eff_place: str,
-        idempotency_key: str | None, idem_id: str | None, input_digest: str,
-        sensitivity: str | None, placement_mode: str | None, causation_id: str | None,
-        parent_run_id: str | None, plan_only: bool, _remote_hop: bool,
-        requires_explicit_execution: bool = False,
+    def _can_forward_remote(
+        self, handler: dict[str, Any] | None, *, _remote_hop: bool, plan_only: bool,
+    ) -> bool:
+        return handler is None and not _remote_hop and self.transport is not None and not plan_only
+
+    def _forward_remote_call(
+        self, op_uri: OperationUri, args: dict[str, Any], *, actor: str, roles: Iterable[str],
+        eff_tenant: str, idempotency_key: str | None, sensitivity: str | None,
+        placement_mode: str | None, causation_id: str | None, parent_run_id: str | None,
     ) -> dict[str, Any]:
-        if handler is None and not _remote_hop and self.transport is not None and not plan_only:
-            fwd = {"uri": op_uri.raw, "arguments": args, "actor": actor, "roles": list(roles), "tenant": eff_tenant, "idempotency_key": idempotency_key, "sensitivity": sensitivity, "placement_mode": placement_mode, "causation_id": causation_id, "parent_run_id": parent_run_id}
-            return self.transport.request(poa_bus_subject(op_uri, eff_tenant), self.signer.sign(fwd) if self.signer else fwd)
+        fwd = {
+            "uri": op_uri.raw, "arguments": args, "actor": actor, "roles": list(roles),
+            "tenant": eff_tenant, "idempotency_key": idempotency_key,
+            "sensitivity": sensitivity, "placement_mode": placement_mode,
+            "causation_id": causation_id, "parent_run_id": parent_run_id,
+        }
+        return self.transport.request(poa_bus_subject(op_uri, eff_tenant), self.signer.sign(fwd) if self.signer else fwd)
+
+    def _authorize_or_record_refusal(
+        self, op_uri: OperationUri, handler: dict[str, Any] | None, *, actor: str, roles: Iterable[str],
+        eff_tenant: str, eff_sens: str, eff_place: str, input_digest: str,
+        causation_id: str | None, parent_run_id: str | None,
+    ) -> None:
         try:
             # Re-authorize before any replay (BUS-02): a settled receipt is not a standing grant.
             self._authorize_local(op_uri, handler, roles)
@@ -624,8 +636,18 @@ class UriBus:
                 parent_run_id=parent_run_id,
             )
             raise
-        if idem_id is not None and (replayed := self._existing_settled_receipt(idem_id, input_digest)) is not None:
-            return replayed
+
+    def _replay_settled_receipt(self, idem_id: str | None, input_digest: str) -> dict[str, Any] | None:
+        if idem_id is None:
+            return None
+        return self._existing_settled_receipt(idem_id, input_digest)
+
+    def _build_plan_record(
+        self, op_uri: OperationUri, args: dict[str, Any], *, actor: str, roles: Iterable[str],
+        eff_tenant: str, eff_sens: str, eff_place: str, idempotency_key: str | None,
+        idem_id: str | None, input_digest: str, causation_id: str | None,
+        parent_run_id: str | None, requires_explicit_execution: bool,
+    ) -> tuple[UrtEventRecord, CommandEnvelope]:
         command_id = uuid.uuid4().hex
         plan_id = f"uribus-plan-{command_id[:16]}"
         metadata = {
@@ -635,64 +657,150 @@ class UriBus:
         }
         if requires_explicit_execution:
             metadata["requires_explicit_execution"] = True
-        plan_rec = UrtEventRecord(event_id=plan_id, kind="intent", source="uribus", urt=UrtTime(at_us=_now_us()), uri=op_uri, status="planned", stage="commissioned", actor=actor, sensitivity=eff_sens, owner_principal=actor, causation_id=causation_id, run_id=command_id, parent_run_id=parent_run_id or command_id, summary=f"PLAN {op_uri.raw}", metadata=metadata, custody=Custody(commissioned_by=actor, executed_by=f"uribus:{self.node_id}"))
-        cmd_env = self._command_for_plan(plan_rec, eff_tenant)
-        ephemeral_if = handler.get("ephemeral_if") if handler is not None else None
-        if ephemeral_if is not None and idem_id is None and not plan_only and not _remote_hop:
-            try:
-                result = self._execute_local(op_uri, args, cmd_env, roles=roles)
-            except UriBusError as exc:
-                self.store.append(plan_rec)
-                return self._finish_execution(
-                    plan_rec, cmd_env, roles=roles, idem_id=idem_id, input_digest=input_digest,
-                    precomputed_error=({**exc.as_dict(), "status_http": exc.status_http}, exc),
-                )
-            except Exception as exc:  # noqa: BLE001
-                self.store.append(plan_rec)
-                return self._finish_execution(
-                    plan_rec, cmd_env, roles=roles, idem_id=idem_id, input_digest=input_digest,
-                    precomputed_error=({"code": "EXECUTION_ERROR", "message": str(exc)[:240], "retryable": False}, None),
-                )
-            if bool(ephemeral_if(result)):
-                subj = urt_bus_subject(
-                    op_uri, eff_tenant, mode="log",
-                    cloud_allowed=(eff_sens not in {"restricted", "secret"} and eff_place != "local-only"),
-                )
-                return {
-                    "schema": URIBUS_SCHEMA, "ok": True, "status": "succeeded",
-                    "uri": op_uri.raw, "tenant": eff_tenant, "actor": actor,
-                    "command_id": command_id, "plan_event_id": None, "log_event_id": None,
-                    "node": self.node_id, "subject": subj, "replayed": False,
-                    "ephemeral": True, "result": result,
-                }
+        plan_rec = UrtEventRecord(
+            event_id=plan_id, kind="intent", source="uribus", urt=UrtTime(at_us=_now_us()),
+            uri=op_uri, status="planned", stage="commissioned", actor=actor,
+            sensitivity=eff_sens, owner_principal=actor, causation_id=causation_id,
+            run_id=command_id, parent_run_id=parent_run_id or command_id,
+            summary=f"PLAN {op_uri.raw}", metadata=metadata,
+            custody=Custody(commissioned_by=actor, executed_by=f"uribus:{self.node_id}"),
+        )
+        return plan_rec, self._command_for_plan(plan_rec, eff_tenant)
+
+    def _ephemeral_predicate(
+        self, handler: dict[str, Any] | None, *, idem_id: str | None, plan_only: bool, _remote_hop: bool,
+    ) -> Any:
+        if handler is None or idem_id is not None or plan_only or _remote_hop:
+            return None
+        return handler.get("ephemeral_if")
+
+    def _dispatch_ephemeral_call(
+        self, op_uri: OperationUri, args: dict[str, Any], plan_rec: UrtEventRecord,
+        cmd_env: CommandEnvelope, ephemeral_if: Any, *, actor: str, roles: Iterable[str],
+        eff_tenant: str, eff_sens: str, eff_place: str, idem_id: str | None, input_digest: str,
+    ) -> dict[str, Any]:
+        try:
+            result = self._execute_local(op_uri, args, cmd_env, roles=roles)
+        except UriBusError as exc:
             self.store.append(plan_rec)
             return self._finish_execution(
                 plan_rec, cmd_env, roles=roles, idem_id=idem_id, input_digest=input_digest,
-                preobserved_result=(True, result), mark_reconciled=False,
+                precomputed_error=({**exc.as_dict(), "status_http": exc.status_http}, exc),
             )
+        except Exception as exc:  # noqa: BLE001
+            self.store.append(plan_rec)
+            return self._finish_execution(
+                plan_rec, cmd_env, roles=roles, idem_id=idem_id, input_digest=input_digest,
+                precomputed_error=({"code": "EXECUTION_ERROR", "message": str(exc)[:240], "retryable": False}, None),
+            )
+        if bool(ephemeral_if(result)):
+            subj = urt_bus_subject(
+                op_uri, eff_tenant, mode="log",
+                cloud_allowed=(eff_sens not in {"restricted", "secret"} and eff_place != "local-only"),
+            )
+            return {
+                "schema": URIBUS_SCHEMA, "ok": True, "status": "succeeded",
+                "uri": op_uri.raw, "tenant": eff_tenant, "actor": actor,
+                "command_id": plan_rec.run_id, "plan_event_id": None, "log_event_id": None,
+                "node": self.node_id, "subject": subj, "replayed": False,
+                "ephemeral": True, "result": result,
+            }
+        self.store.append(plan_rec)
+        return self._finish_execution(
+            plan_rec, cmd_env, roles=roles, idem_id=idem_id, input_digest=input_digest,
+            preobserved_result=(True, result), mark_reconciled=False,
+        )
+
+    def _load_claimed_plan(
+        self, claim_plan_event_id: str, *, eff_tenant: str, requires_explicit_execution: bool,
+    ) -> tuple[UrtEventRecord, CommandEnvelope]:
+        with self._db_lock():
+            saved = self.store.get_record(claim_plan_event_id)
+        if saved is None:
+            raise UriBusConflictError("IDEMPOTENCY_EXPIRED", "idempotency key refers to a retained reservation without its event")
+        if requires_explicit_execution and saved.metadata.get("requires_explicit_execution") is not True:
+            raise UriBusConflictError(
+                "EXPLICIT_EXECUTION_POLICY_MISMATCH",
+                "the existing plan uses a different execution policy",
+            )
+        return saved, self._command_for_plan(saved, eff_tenant)
+
+    def _claim_or_persist_plan(
+        self, plan_rec: UrtEventRecord, cmd_env: CommandEnvelope, *, eff_tenant: str,
+        idem_id: str | None, plan_only: bool, requires_explicit_execution: bool,
+    ) -> tuple[UrtEventRecord, CommandEnvelope, dict[str, Any] | None]:
         if idem_id is None:
             self.store.append(plan_rec)
-        else:
-            claim = self._idempotency.claim(plan_rec, plan_only=plan_only)
-            if claim.status == "conflict": raise UriBusConflictError("IDEMPOTENCY_CONFLICT", "idempotency key reused with different arguments")
-            if claim.status == "in_progress": raise UriBusConflictError("IDEMPOTENCY_IN_PROGRESS", f"plan {claim.plan_event_id} is unsettled", retryable=True)
-            if claim.receipt is not None:
-                if failure := _replayed_typed_error(claim.receipt): raise failure
-                return {**claim.receipt, "replayed": True}
-            if claim.status == "expired": raise UriBusConflictError("IDEMPOTENCY_EXPIRED", "idempotency key refers to a retained reservation without its event")
-            if claim.plan_event_id != plan_id:
-                with self._db_lock():
-                    saved = self.store.get_record(claim.plan_event_id)
-                if saved is None:
-                    raise UriBusConflictError("IDEMPOTENCY_EXPIRED", "idempotency key refers to a retained reservation without its event")
-                if requires_explicit_execution and saved.metadata.get("requires_explicit_execution") is not True:
-                    raise UriBusConflictError(
-                        "EXPLICIT_EXECUTION_POLICY_MISMATCH",
-                        "the existing plan uses a different execution policy",
-                    )
-                plan_rec, cmd_env = saved, self._command_for_plan(saved, eff_tenant)
+            return plan_rec, cmd_env, None
+        claim = self._idempotency.claim(plan_rec, plan_only=plan_only)
+        if claim.status == "conflict":
+            raise UriBusConflictError("IDEMPOTENCY_CONFLICT", "idempotency key reused with different arguments")
+        if claim.status == "in_progress":
+            raise UriBusConflictError("IDEMPOTENCY_IN_PROGRESS", f"plan {claim.plan_event_id} is unsettled", retryable=True)
+        if claim.receipt is not None:
+            if failure := _replayed_typed_error(claim.receipt):
+                raise failure
+            return plan_rec, cmd_env, {**claim.receipt, "replayed": True}
+        if claim.status == "expired":
+            raise UriBusConflictError("IDEMPOTENCY_EXPIRED", "idempotency key refers to a retained reservation without its event")
+        if claim.plan_event_id != plan_rec.event_id:
+            plan_rec, cmd_env = self._load_claimed_plan(
+                claim.plan_event_id, eff_tenant=eff_tenant, requires_explicit_execution=requires_explicit_execution,
+            )
+        return plan_rec, cmd_env, None
+
+    def _planned_receipt(
+        self, plan_rec: UrtEventRecord, *, eff_tenant: str, original_plan_id: str,
+    ) -> dict[str, Any]:
+        return {
+            "schema": URIBUS_SCHEMA, "ok": True, "status": "planned",
+            "uri": plan_rec.uri.raw, "tenant": eff_tenant, "command_id": plan_rec.run_id,
+            "plan_event_id": plan_rec.event_id, "node": self.node_id,
+            "replayed": plan_rec.event_id != original_plan_id,
+        }
+
+    def _dispatch_call(
+        self, op_uri: OperationUri, args: dict[str, Any], *, handler: dict[str, Any] | None,
+        actor: str, roles: Iterable[str], eff_tenant: str, eff_sens: str, eff_place: str,
+        idempotency_key: str | None, idem_id: str | None, input_digest: str,
+        sensitivity: str | None, placement_mode: str | None, causation_id: str | None,
+        parent_run_id: str | None, plan_only: bool, _remote_hop: bool,
+        requires_explicit_execution: bool = False,
+    ) -> dict[str, Any]:
+        if self._can_forward_remote(handler, _remote_hop=_remote_hop, plan_only=plan_only):
+            return self._forward_remote_call(
+                op_uri, args, actor=actor, roles=roles, eff_tenant=eff_tenant,
+                idempotency_key=idempotency_key, sensitivity=sensitivity, placement_mode=placement_mode,
+                causation_id=causation_id, parent_run_id=parent_run_id,
+            )
+        self._authorize_or_record_refusal(
+            op_uri, handler, actor=actor, roles=roles, eff_tenant=eff_tenant,
+            eff_sens=eff_sens, eff_place=eff_place, input_digest=input_digest,
+            causation_id=causation_id, parent_run_id=parent_run_id,
+        )
+        if (replayed := self._replay_settled_receipt(idem_id, input_digest)) is not None:
+            return replayed
+        plan_rec, cmd_env = self._build_plan_record(
+            op_uri, args, actor=actor, roles=roles, eff_tenant=eff_tenant,
+            eff_sens=eff_sens, eff_place=eff_place, idempotency_key=idempotency_key,
+            idem_id=idem_id, input_digest=input_digest, causation_id=causation_id,
+            parent_run_id=parent_run_id, requires_explicit_execution=requires_explicit_execution,
+        )
+        original_plan_id = plan_rec.event_id
+        if (ephemeral_if := self._ephemeral_predicate(handler, idem_id=idem_id, plan_only=plan_only, _remote_hop=_remote_hop)) is not None:
+            return self._dispatch_ephemeral_call(
+                op_uri, args, plan_rec, cmd_env, ephemeral_if,
+                actor=actor, roles=roles, eff_tenant=eff_tenant,
+                eff_sens=eff_sens, eff_place=eff_place, idem_id=idem_id, input_digest=input_digest,
+            )
+        plan_rec, cmd_env, claimed_receipt = self._claim_or_persist_plan(
+            plan_rec, cmd_env, eff_tenant=eff_tenant, idem_id=idem_id,
+            plan_only=plan_only, requires_explicit_execution=requires_explicit_execution,
+        )
+        if claimed_receipt is not None:
+            return claimed_receipt
         if plan_only:
-            return {"schema": URIBUS_SCHEMA, "ok": True, "status": "planned", "uri": op_uri.raw, "tenant": eff_tenant, "command_id": plan_rec.run_id, "plan_event_id": plan_rec.event_id, "node": self.node_id, "replayed": plan_rec.event_id != plan_id}
+            return self._planned_receipt(plan_rec, eff_tenant=eff_tenant, original_plan_id=original_plan_id)
         return self._finish_execution(plan_rec, cmd_env, roles=roles, idem_id=idem_id, input_digest=input_digest)
     def _command_for_plan(self, plan: UrtEventRecord, tenant: str) -> CommandEnvelope:
         meta = plan.metadata

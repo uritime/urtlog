@@ -1,0 +1,84 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-320",
+  "summary": "refactor(delegation): decompose collect_change_leases helpers",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-320/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/delegation_runtime.py",
+    "tests/test_delegation_runtime_lease_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "8f9563aaf572978f1ea314389303576d9ca8b27d",
+    "outcome": "Decompose collect_change_leases in src/urtlog/delegation_runtime.py into active-lease reading, expiry checking, intent allowedPaths extraction, and binding builder helpers (collect_change_leases AST CC <= 4, every new helper AST CC <= 9) with helper unit tests in tests/test_delegation_runtime_lease_helpers.py.",
+    "nonGoals": [
+      "No behavioral change to active lease collection, expiration filtering, or governance path exclusion.",
+      "No runtime dependency additions to pyproject.toml.",
+      "No SemVer bump or package release."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Extract _read_active_change_lease, _is_lease_expired, _extract_allowed_paths_from_intent, _resolve_lease_allowed_paths, _build_lease_resource_binding, and _collect_root_change_leases above collect_change_leases.",
+      "components": [
+        {
+          "name": "urtlog-lease-collector",
+          "paths": [
+            "src/urtlog/delegation_runtime.py",
+            "tests/test_delegation_runtime_lease_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert ticket-320 commit; changes are confined to src/urtlog/delegation_runtime.py and tests/test_delegation_runtime_lease_helpers.py."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_delegation_runtime_lease_helpers.py tests/test_delegation_runtime.py",
+          "PYTHONPATH=src .venv/bin/python -m pytest -q"
+        ],
+        "evidence": "AST CC of collect_change_leases <= 4 and all helpers <= 9; full suite passes."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "./project/governance-check.sh --base 8f9563aaf572978f1ea314389303576d9ca8b27d",
+          "wellman check"
+        ],
+        "evidence": "Governance and Wellman checks pass with 0 errors."
+      }
+    ]
+  }
+}

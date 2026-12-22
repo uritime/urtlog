@@ -130,6 +130,140 @@ def _normalize_sens(raw: Any, default: str = "internal") -> str:
     return val
 
 
+def _read_active_change_lease(lease_file: Path) -> Mapping[str, Any] | None:
+    """Load one lease JSON file and return it only if active under `wellmanifest.change-lease/v1`."""
+    try:
+        lease = json.loads(lease_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(lease, Mapping):
+        return None
+    if lease.get("schema") != "wellmanifest.change-lease/v1" or lease.get("phase") != "claimed":
+        return None
+    return lease
+
+
+def _is_lease_expired(expires_at: Any, ts_us: int) -> bool:
+    """Return True when `expires_at` is missing, unparseable, or `<= ts_us`."""
+    if not isinstance(expires_at, str) or not expires_at.strip():
+        return True
+    try:
+        return parse_utc_us(expires_at) <= ts_us
+    except (ValueError, TypeError):
+        return True
+
+
+def _extract_allowed_paths_from_intent(intent_path: Path, *, include_governance_paths: bool) -> list[str]:
+    """Read deduplicated `allowedPaths` from `intent_path`, optionally skipping governance paths."""
+    try:
+        intent_data = json.loads(intent_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        intent_data = {}
+    raw_paths = intent_data.get("allowedPaths") if isinstance(intent_data, Mapping) else ()
+    allowed_paths: list[str] = []
+    for raw in raw_paths or ():
+        path_str = str(raw).strip()
+        if not path_str:
+            continue
+        if not include_governance_paths and path_str.startswith(_GOVERNANCE_PATH_PREFIXES):
+            continue
+        if path_str not in allowed_paths:
+            allowed_paths.append(path_str)
+    return allowed_paths
+
+
+def _resolve_lease_allowed_paths(
+    root: Path, worktree_id: str, ticket_id: str, *, include_governance_paths: bool,
+) -> list[str]:
+    """Return allowed paths from the worktree or primary `intent.json` for `ticket_id`."""
+    candidates = (
+        root / ".worktrees" / worktree_id / "project" / ticket_id / "intent.json" if worktree_id else None,
+        root / "project" / ticket_id / "intent.json",
+    )
+    for candidate in candidates:
+        if candidate is not None and candidate.is_file():
+            return _extract_allowed_paths_from_intent(
+                candidate, include_governance_paths=include_governance_paths
+            )
+    return []
+
+
+def _build_lease_resource_binding(
+    root: Path,
+    lease: Mapping[str, Any],
+    *,
+    include_expired: bool,
+    include_governance_paths: bool,
+    ts_us: int,
+) -> dict[str, Any] | None:
+    """Convert an active lease mapping into a TellMesh `ResourceBinding` dict, or `None` if skipped."""
+    expires_at = lease.get("expiresAt")
+    expired = _is_lease_expired(expires_at, ts_us)
+    if expired and not include_expired:
+        return None
+
+    ticket_id = str(lease.get("ticketId") or "").strip()
+    if not ticket_id:
+        return None
+    repo_ref = _nonempty_text(lease.get("repositoryRef"), root.name)
+    worktree_id = str(lease.get("worktreeId") or "").strip()
+    allowed_paths = _resolve_lease_allowed_paths(
+        root, worktree_id, ticket_id, include_governance_paths=include_governance_paths
+    )
+    lease_urn = f"urn:wellmanifest:lease:{_sanitize_urn_segment(repo_ref.replace('/', '-'))}:{_sanitize_urn_segment(ticket_id)}"
+    DataRef(urn=lease_urn)
+    return {
+        "urn": lease_urn,
+        "kind": "repository",
+        "repository": repo_ref,
+        "paths": allowed_paths,
+        "online": not expired,
+        "lease_ref": lease_urn,
+        "lease_owner": str(lease.get("ownerActor") or "").strip() or None,
+        "credential_refs": [],
+        "sensitivity": "internal",
+        "metadata": {
+            "ticket_id": ticket_id,
+            "lease_id": lease.get("leaseId"),
+            "owner_session": lease.get("ownerSession"),
+            "lease_revision": lease.get("leaseRevision"),
+            "fencing_token": lease.get("fencingToken"),
+            "branch_ref": lease.get("branchRef"),
+            "worktree_id": worktree_id or None,
+            "expires_at": expires_at,
+            "expired": expired,
+        },
+    }
+
+
+def _collect_root_change_leases(
+    root: Path,
+    *,
+    include_expired: bool,
+    include_governance_paths: bool,
+    ts_us: int,
+) -> list[dict[str, Any]]:
+    """Collect active lease resource bindings under a single repository `root`."""
+    leases_dir = root / ".subactor" / "leases"
+    if not leases_dir.is_dir():
+        return []
+    bindings: list[dict[str, Any]] = []
+    for lease_file in sorted(leases_dir.glob("*.json")):
+        lease = _read_active_change_lease(lease_file)
+        if lease is None:
+            continue
+        binding = _build_lease_resource_binding(
+            root,
+            lease,
+            include_expired=include_expired,
+            include_governance_paths=include_governance_paths,
+            ts_us=ts_us,
+        )
+        if binding is not None:
+            bindings.append(binding)
+    return bindings
+
+
 def collect_change_leases(
     repo_roots: Iterable[Path | str],
     *,
@@ -141,85 +275,14 @@ def collect_change_leases(
     ts_us = _now_us() if now_us is None else int(now_us)
     out: list[dict[str, Any]] = []
     for raw_root in repo_roots:
-        root = Path(raw_root)
-        leases_dir = root / ".subactor" / "leases"
-        if not leases_dir.is_dir():
-            continue
-        for lease_file in sorted(leases_dir.glob("*.json")):
-            try:
-                lease = json.loads(lease_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            if not isinstance(lease, Mapping):
-                continue
-            if lease.get("schema") != "wellmanifest.change-lease/v1" or lease.get("phase") != "claimed":
-                continue
-
-            expires_at = lease.get("expiresAt")
-            expired = True
-            if isinstance(expires_at, str) and expires_at.strip():
-                try:
-                    expired = parse_utc_us(expires_at) <= ts_us
-                except (ValueError, TypeError):
-                    expired = True
-            if expired and not include_expired:
-                continue
-
-            ticket_id = str(lease.get("ticketId") or "").strip()
-            repo_ref = str(lease.get("repositoryRef") or root.name).strip() or root.name
-            worktree_id = str(lease.get("worktreeId") or "").strip()
-            if not ticket_id:
-                continue
-
-            allowed_paths: list[str] = []
-            for candidate in (
-                root / ".worktrees" / worktree_id / "project" / ticket_id / "intent.json" if worktree_id else None,
-                root / "project" / ticket_id / "intent.json",
-            ):
-                if candidate is not None and candidate.is_file():
-                    try:
-                        intent_data = json.loads(candidate.read_text(encoding="utf-8"))
-                    except (OSError, json.JSONDecodeError):
-                        intent_data = {}
-                    raw_paths = intent_data.get("allowedPaths") if isinstance(intent_data, Mapping) else ()
-                    for p in raw_paths or ():
-                        path_str = str(p).strip()
-                        if not path_str:
-                            continue
-                        if not include_governance_paths and path_str.startswith(_GOVERNANCE_PATH_PREFIXES):
-                            continue
-                        if path_str not in allowed_paths:
-                            allowed_paths.append(path_str)
-                    break
-
-            repo_slug = _sanitize_urn_segment(repo_ref.replace("/", "-"))
-            ticket_slug = _sanitize_urn_segment(ticket_id)
-            lease_urn = f"urn:wellmanifest:lease:{repo_slug}:{ticket_slug}"
-            DataRef(urn=lease_urn)
-            out.append(
-                {
-                    "urn": lease_urn,
-                    "kind": "repository",
-                    "repository": repo_ref,
-                    "paths": allowed_paths,
-                    "online": not expired,
-                    "lease_ref": lease_urn,
-                    "lease_owner": str(lease.get("ownerActor") or "").strip() or None,
-                    "credential_refs": [],
-                    "sensitivity": "internal",
-                    "metadata": {
-                        "ticket_id": ticket_id,
-                        "lease_id": lease.get("leaseId"),
-                        "owner_session": lease.get("ownerSession"),
-                        "lease_revision": lease.get("leaseRevision"),
-                        "fencing_token": lease.get("fencingToken"),
-                        "branch_ref": lease.get("branchRef"),
-                        "worktree_id": worktree_id or None,
-                        "expires_at": expires_at,
-                        "expired": expired,
-                    },
-                }
+        out.extend(
+            _collect_root_change_leases(
+                Path(raw_root),
+                include_expired=include_expired,
+                include_governance_paths=include_governance_paths,
+                ts_us=ts_us,
             )
+        )
     return out
 
 

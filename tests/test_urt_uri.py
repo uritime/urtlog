@@ -18,6 +18,10 @@ def test_instant_and_interval_exact_format_and_roundtrip() -> None:
     assert interval.to_urt_uri() == "urt:v1:interval:2026-12-23T14:29:55Z/2026-12-23T14:30:00Z"
     assert UrtTime.from_urt_uri(interval.to_urt_uri()) == interval
 
+    zero_interval = UrtTime(BASE_US, start_us=BASE_US, end_us=BASE_US)
+    assert zero_interval.to_urt_uri() == "urt:v1:interval:2026-12-23T14:30:00Z/2026-12-23T14:30:00Z"
+    assert UrtTime.from_urt_uri(zero_interval.to_urt_uri()) == zero_interval
+
 
 def test_interval_preserves_distinct_at_us_microseconds_and_tzid() -> None:
     interval = UrtTime(

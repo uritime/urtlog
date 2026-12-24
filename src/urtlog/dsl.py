@@ -275,8 +275,8 @@ def _parse_urt_range_param(raw_range: str) -> tuple[int, int]:
         raise ValueError(f"URT interval must be start/end: {raw_range}")
     start_us = parse_utc_us(parts[0])
     end_us = parse_utc_us(parts[1])
-    if start_us >= end_us:
-        raise ValueError("URT interval requires start < end")
+    if start_us > end_us:
+        raise ValueError("URT interval requires start <= end")
     return start_us, end_us
 
 
@@ -330,8 +330,8 @@ class UrtTime:
         if (self.start_us is None) != (self.end_us is None):
             raise ValueError("URT interval requires both start_us and end_us")
         if self.start_us is not None and self.end_us is not None:
-            if self.start_us >= self.end_us:
-                raise ValueError("URT interval requires start < end")
+            if self.start_us > self.end_us:
+                raise ValueError("URT interval requires start <= end")
             return True
         return False
 
@@ -1162,8 +1162,8 @@ def _parse_dsl_urt_range(urt_kv: dict[str, str]) -> tuple[int | None, int | None
     s_raw, e_raw = urt_kv["range"].split("/", 1)
     start_us = parse_utc_us(s_raw)
     end_us = parse_utc_us(e_raw)
-    if start_us >= end_us:
-        raise ValueError("URT interval requires start < end")
+    if start_us > end_us:
+        raise ValueError("URT interval requires start <= end")
     return start_us, end_us
 
 

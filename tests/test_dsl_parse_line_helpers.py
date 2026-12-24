@@ -51,7 +51,7 @@ def test_parse_dsl_urt_range_and_block() -> None:
 
     with pytest.raises(ValueError, match="start/end"):
         _parse_dsl_urt_range({"range": "bad"})
-    with pytest.raises(ValueError, match="start < end"):
+    with pytest.raises(ValueError, match="start <= end"):
         _parse_dsl_urt_range({"range": "2026-01-01T00:01:00Z/2026-01-01T00:00:00Z"})
 
     proactive_default = _parse_dsl_urt_block({}, kind="trigger", proactive=True)

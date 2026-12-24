@@ -1,0 +1,71 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-331",
+  "summary": "Align URT range error assertion with zero-duration intervals",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P0",
+    "origin": "regression"
+  },
+  "allowedPaths": [
+    "project/ticket-331/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "tests/test_dsl_parse_line_helpers.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "0cb084d4c1e54355336df84c01f93c531a7b8397",
+    "targetBranch": "main",
+    "outcome": "Align test_parse_dsl_urt_range_and_block regex with zero-duration interval message 'URT interval requires start <= end' introduced by ticket-327.",
+    "nonGoals": [
+      "No live LLM calls, secret logging, or mutating production deployment."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 25,
+    "budgets": {
+      "maxImplementationFiles": 1,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Align test_parse_dsl_urt_range_and_block regex with zero-duration interval message 'URT interval requires start <= end' introduced by ticket-327.",
+      "components": [
+        {
+          "name": "tests",
+          "paths": [
+            "tests/test_dsl_parse_line_helpers.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the ticket commit."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "pytest -q tests/test_dsl_parse_line_helpers.py tests/test_urt_uri.py tests/test_facts.py"
+        ],
+        "evidence": "tests/test_dsl_parse_line_helpers.py"
+      }
+    ]
+  }
+}

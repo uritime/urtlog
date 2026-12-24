@@ -1,0 +1,75 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-330",
+  "summary": "Add benchmark allowed-metadata schema and file-state event fixture (UL-01)",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P0",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-330/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/benchmark_log_schema.py",
+    "tests/test_benchmark_metadata_schema.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "f6fa6db83da72637ed3e8fc706cf36743c92c922",
+    "targetBranch": "main",
+    "outcome": "Add closed benchmark allowed-metadata schema and file-state event fixture rejecting prompts, code, delegated links, recordings, and secrets (UL-01).",
+    "nonGoals": [
+      "No live LLM calls, network dispatch, runtime deployment, or authority escalation."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 30,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 1,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Add closed benchmark allowed-metadata schema and file-state event fixture rejecting prompts, code, delegated links, recordings, and secrets (UL-01).",
+      "components": [
+        {
+          "name": "benchmark_schema",
+          "paths": [
+            "src/urtlog/benchmark_log_schema.py",
+            "tests/test_benchmark_metadata_schema.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "Add src/urtlog/benchmark_log_schema.py (validate_benchmark_metadata, build_file_state_event)."
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the ticket commit."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "pytest -q tests/test_benchmark_metadata_schema.py"
+        ],
+        "evidence": "tests/test_benchmark_metadata_schema.py"
+      }
+    ]
+  }
+}

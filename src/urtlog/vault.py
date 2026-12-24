@@ -14,9 +14,24 @@ from .security_acl import (
     AccessContext,
     AccessDeniedError,
     SecurityPolicy,
+    _now_us,
     _redacted_token,
     compute_ni_sha256,
 )
+
+
+class ImmutableRevisionError(ValueError):
+    """Raised when attempting to rebind or overwrite an immutable or tombstoned revision URN."""
+
+
+class TombstoneError(KeyError):
+    """Raised when an authorized caller reads a tombstoned URN."""
+
+
+def is_revision_urn(urn: str) -> bool:
+    """Return True if `urn` carries a non-empty `@<revision>` suffix."""
+    _, sep, rev = urn.partition("@")
+    return bool(sep and rev.strip())
 
 
 def _extract_vault_acl(meta: dict[str, Any]) -> tuple[set[str], set[str], set[str], set[str]]:
@@ -117,14 +132,15 @@ def _emit_vault_read_audit(
     commissioned_by: Any,
     run_id: str | None,
     at_us: int | None,
+    action: str = "read",
 ) -> None:
-    """Emit a standardized URN read audit event via the backing `SecurityPolicy`."""
+    """Emit a standardized URN vault audit event via the backing `SecurityPolicy`."""
     policy._emit_audit(
         ctx,
         target_kind="urn",
         target_ref=target_ref,
         target_path=res_path,
-        action="read",
+        action=action,
         decision=decision,
         matched_rule=matched_rule,
         reason=reason,
@@ -174,9 +190,14 @@ class UrnVault:
         allowed_roles: frozenset[str] = frozenset(),
         allowed_groups: frozenset[str] = frozenset(),
         media_type: str = "application/json",
+        immutable: bool | None = None,
     ) -> DataRef:
         if sensitivity not in VALID_SENSITIVITIES:
             raise ValueError(f"invalid sensitivity: {sensitivity}")
+        revision_urn = is_revision_urn(urn)
+        if immutable is False and revision_urn:
+            raise ValueError(f"revision URN '{urn}' cannot be mutable")
+        effective_immutable = bool(immutable is True or revision_urn)
         if isinstance(payload, bytes):
             raw = payload
         elif isinstance(payload, str):
@@ -188,6 +209,7 @@ class UrnVault:
         ni_digest = compute_ni_sha256(raw)
         hex_digest = hashlib.sha256(raw).hexdigest()
         blob_path = self.blobs_dir / hex_digest
+        meta_path = self._meta_path(urn)
 
         meta = {
             "urn": urn,
@@ -203,19 +225,142 @@ class UrnVault:
             "allowed_principals": sorted(allowed_principals),
             "allowed_roles": sorted(allowed_roles),
             "allowed_groups": sorted(allowed_groups),
+            "immutable": effective_immutable,
+            "tombstone": False,
         }
         meta_bytes = (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8")
         with self._write_lock:
+            if meta_path.is_file():
+                existing = json.loads(meta_path.read_text(encoding="utf-8"))
+                lock_existing = bool(existing.get("immutable") or revision_urn or effective_immutable)
+                if lock_existing:
+                    if existing.get("tombstone") is True:
+                        raise ImmutableRevisionError(f"cannot overwrite tombstoned immutable URN '{urn}'")
+                    if existing.get("digest") != ni_digest:
+                        raise ImmutableRevisionError(
+                            f"immutable revision URN '{urn}' already bound to a different digest"
+                        )
+                    return DataRef(
+                        urn=urn,
+                        digest=ni_digest,
+                        sensitivity=str(existing.get("sensitivity") or sensitivity),
+                    )
             if not blob_path.exists():
                 self._atomic_write(blob_path, raw)
-            self._atomic_write(self._meta_path(urn), meta_bytes)
+            self._atomic_write(meta_path, meta_bytes)
         return DataRef(urn=urn, digest=ni_digest, sensitivity=sensitivity)
+
+    def _is_blob_referenced(self, sha256_hex: str, *, exclude_meta: Path) -> bool:
+        for candidate in self.meta_dir.glob("*.json"):
+            if candidate == exclude_meta:
+                continue
+            try:
+                data = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return True  # Fail safe: preserve blob if metadata cannot be inspected.
+            if data.get("tombstone") is not True and data.get("sha256") == sha256_hex:
+                return True
+        return False
+
+    def delete(
+        self,
+        urn: str,
+        ctx: AccessContext,
+        *,
+        run_id: str | None = None,
+        at_us: int | None = None,
+    ) -> dict[str, Any]:
+        """Mark `urn` with a durable tombstone after fail-closed ACL and owner checks."""
+        meta_path = self._meta_path(urn)
+        with self._write_lock:
+            if not meta_path.is_file():
+                raise KeyError(f"unknown URN: {urn}")
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            owner = meta.get("owner_principal")
+            commissioned_by = meta.get("commissioned_by")
+            sensitivity = meta.get("sensitivity", "restricted")
+            res_path = meta.get("res_path") or res_prefix_path(urn)
+            acl_sets = _extract_vault_acl(meta)
+
+            explicit_deny = _find_explicit_urn_deny(self.policy, urn, res_path, ctx)
+            if explicit_deny is not None:
+                rule_label, why = explicit_deny
+                _emit_vault_read_audit(
+                    self.policy,
+                    ctx,
+                    target_ref=_redacted_token("urn", urn),
+                    res_path=res_path,
+                    decision="DENY",
+                    matched_rule=rule_label,
+                    reason=why,
+                    commissioned_by=commissioned_by,
+                    run_id=run_id,
+                    at_us=at_us,
+                    action="delete",
+                )
+                raise AccessDeniedError(f"principal '{ctx.principal}' explicitly denied delete for URN '{urn}'")
+
+            ok_policy, _, rule_reason = self.policy._evaluate(
+                target="urn",
+                raw_value=urn,
+                normalized_path=res_path,
+                sensitivity=sensitivity,
+                ctx=ctx,
+                owner_principal=owner,
+            )
+            allowed_delete = (ctx.principal == owner) if owner else (ok_policy and not any(acl_sets))
+            if not allowed_delete:
+                _emit_vault_read_audit(
+                    self.policy,
+                    ctx,
+                    target_ref=_redacted_token("urn", urn),
+                    res_path=res_path,
+                    decision="DENY",
+                    matched_rule=rule_reason.split(":", 1)[0],
+                    reason="vault_delete_denied",
+                    commissioned_by=commissioned_by,
+                    run_id=run_id,
+                    at_us=at_us,
+                    action="delete",
+                )
+                raise AccessDeniedError(f"principal '{ctx.principal}' denied delete for URN '{urn}'")
+
+            if meta.get("tombstone") is True:
+                return meta
+
+            tombstone_meta = {
+                **meta,
+                "immutable": bool(meta.get("immutable") or is_revision_urn(urn)),
+                "tombstone": True,
+                "deleted_at_us": at_us if at_us is not None else _now_us(),
+                "deleted_by": ctx.principal,
+            }
+            meta_bytes = (json.dumps(tombstone_meta, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            self._atomic_write(meta_path, meta_bytes)
+            sha256_hex = tombstone_meta.get("sha256")
+            if isinstance(sha256_hex, str) and not self._is_blob_referenced(sha256_hex, exclude_meta=meta_path):
+                (self.blobs_dir / sha256_hex).unlink(missing_ok=True)
+            _emit_vault_read_audit(
+                self.policy,
+                ctx,
+                target_ref=urn,
+                res_path=res_path,
+                decision="ALLOW",
+                matched_rule="vault:owner" if owner else rule_reason.split(":", 1)[0],
+                reason="tombstoned",
+                commissioned_by=commissioned_by,
+                run_id=run_id,
+                at_us=at_us,
+                action="delete",
+            )
+            return tombstone_meta
 
     def get(
         self,
         urn: str,
         ctx: AccessContext,
         *,
+        expected_digest: str | None = None,
         run_id: str | None = None,
         at_us: int | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
@@ -274,7 +419,11 @@ class UrnVault:
             )
             raise AccessDeniedError(f"principal '{ctx.principal}' denied access to URN '{urn}'")
 
+        if meta.get("tombstone") is True:
+            raise TombstoneError(f"tombstoned URN: {urn}")
         raw = _load_verified_blob(self.blobs_dir, urn, meta)
+        if expected_digest is not None and meta["digest"] != expected_digest:
+            raise ValueError(f"expected digest mismatch for URN '{urn}'")
         _emit_vault_read_audit(
             self.policy,
             ctx,

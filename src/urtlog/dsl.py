@@ -15,7 +15,7 @@ import hashlib
 import json
 import re
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 SCHEMA = "uritime.urtlog.record/v2"
 VALID_KINDS = frozenset({"log", "intent", "template", "trigger", "sensor", "contract"})
@@ -251,9 +251,51 @@ def format_duration_seconds(seconds: int) -> str:
     return f"{sign}PT{abs(int(seconds))}S"
 
 
+_VALID_URT_PRECISIONS = frozenset({"second", "millisecond", "microsecond", "nanosecond"})
+
+
+def _parse_urt_query(query: str, allowed_keys: frozenset[str]) -> dict[str, str]:
+    """Parse a URT URI query string, rejecting unknown or duplicate keys."""
+    if not query:
+        return {}
+    parsed: dict[str, str] = {}
+    for key, value in parse_qsl(query, keep_blank_values=True):
+        if key not in allowed_keys:
+            raise ValueError(f"unknown URT URI parameter: {key}")
+        if key in parsed:
+            raise ValueError(f"duplicate URT URI parameter: {key}")
+        parsed[key] = value
+    return parsed
+
+
+def _parse_urt_range_param(raw_range: str) -> tuple[int, int]:
+    """Parse `start/end` RFC3339 interval into ordered UTC microsecond bounds."""
+    parts = raw_range.split("/")
+    if len(parts) != 2:
+        raise ValueError(f"URT interval must be start/end: {raw_range}")
+    start_us = parse_utc_us(parts[0])
+    end_us = parse_utc_us(parts[1])
+    if start_us > end_us:
+        raise ValueError("URT interval requires start <= end")
+    return start_us, end_us
+
+
+def _resolve_urt_tzid(params: dict[str, str]) -> str:
+    """Extract and validate optional `tz` parameter, defaulting to UTC."""
+    if "tz" not in params:
+        return "UTC"
+    tzid = params["tz"]
+    if not tzid or not tzid.strip():
+        raise ValueError("URT tz parameter must be non-empty")
+    return tzid
+
+
 @dataclass(frozen=True)
 class UrtTime:
-    """URT(czas, zakres, odstep): canonical temporal descriptor with sortable prefix key."""
+    """URT(czas, zakres, odstep): canonical temporal descriptor with sortable prefix key.
+
+    Note: `urt:` is a project-local scheme, not an IANA-registered URI scheme.
+    """
 
     at_us: int
     start_us: int | None = None
@@ -266,7 +308,7 @@ class UrtTime:
     def urt_kind(self) -> str:
         if self.anchor:
             return "relative"
-        if self.step_seconds > 0:
+        if self.step_seconds != 0:
             return "rate"
         if self.start_us is not None and self.end_us is not None:
             return "interval"
@@ -284,10 +326,115 @@ class UrtTime:
     def time_path(self) -> str:
         return time_prefix_path(self.at_us)
 
+    def _validate_range_pair(self) -> bool:
+        if (self.start_us is None) != (self.end_us is None):
+            raise ValueError("URT interval requires both start_us and end_us")
+        if self.start_us is not None and self.end_us is not None:
+            if self.start_us > self.end_us:
+                raise ValueError("URT interval requires start <= end")
+            return True
+        return False
+
     def to_urt_uri(self) -> str:
-        if self.urt_kind == "interval" and self.start_us is not None and self.end_us is not None:
-            return f"urt:v1:interval:{format_utc_us(self.start_us)}/{format_utc_us(self.end_us)}"
-        return f"urt:v1:instant:{format_utc_us(self.at_us)}"
+        """Serialize all four URT kinds losslessly to a `urt:v1:...` URI."""
+        has_range = self._validate_range_pair()
+        params: list[str] = []
+        if self.urt_kind == "relative":
+            assert self.anchor is not None
+            params.append(f"at={format_utc_us(self.at_us)}")
+            if has_range:
+                assert self.start_us is not None and self.end_us is not None
+                params.append(f"range={format_utc_us(self.start_us)}/{format_utc_us(self.end_us)}")
+            if self.step_seconds != 0:
+                params.append(f"step={format_duration_seconds(self.step_seconds)}")
+            if self.tzid != "UTC":
+                params.append(f"tz={quote(self.tzid, safe='')}")
+            return f"urt:v1:relative:{quote(self.anchor, safe='')}?{'&'.join(params)}"
+
+        if self.urt_kind == "rate":
+            step = format_duration_seconds(self.step_seconds)
+            if has_range:
+                assert self.start_us is not None and self.end_us is not None
+                base = f"urt:v1:rate:{format_utc_us(self.start_us)}/{format_utc_us(self.end_us)}/{step}"
+                if self.at_us != self.end_us:
+                    params.append(f"at={format_utc_us(self.at_us)}")
+            else:
+                base = f"urt:v1:rate:{format_utc_us(self.at_us)}/{step}"
+        elif has_range:
+            assert self.start_us is not None and self.end_us is not None
+            base = f"urt:v1:interval:{format_utc_us(self.start_us)}/{format_utc_us(self.end_us)}"
+            if self.at_us != self.end_us:
+                params.append(f"at={format_utc_us(self.at_us)}")
+        else:
+            base = f"urt:v1:instant:{format_utc_us(self.at_us)}"
+
+        if self.tzid != "UTC":
+            params.append(f"tz={quote(self.tzid, safe='')}")
+        return f"{base}?{'&'.join(params)}" if params else base
+
+    @classmethod
+    def from_urt_uri(cls, uri: str) -> "UrtTime":
+        """Parse a `urt:v1:...` URI back into an exact `UrtTime` instance."""
+        if not isinstance(uri, str) or not uri.startswith("urt:v1:"):
+            raise ValueError(f"expected urt:v1 URI: {uri!r}")
+        body = uri[len("urt:v1:"):]
+        path, sep, query = body.partition("?")
+        if ":" not in path:
+            raise ValueError(f"missing URT kind payload: {uri}")
+        kind, payload = path.split(":", 1)
+        if kind == "instant":
+            params = _parse_urt_query(query if sep else "", frozenset({"tz"}))
+            return cls(at_us=parse_utc_us(payload), tzid=_resolve_urt_tzid(params))
+        if kind == "interval":
+            params = _parse_urt_query(query if sep else "", frozenset({"at", "tz"}))
+            start_us, end_us = _parse_urt_range_param(payload)
+            at_us = parse_utc_us(params["at"]) if "at" in params else end_us
+            return cls(at_us=at_us, start_us=start_us, end_us=end_us, tzid=_resolve_urt_tzid(params))
+        if kind == "rate":
+            parts = payload.split("/")
+            if len(parts) == 2:
+                params = _parse_urt_query(query if sep else "", frozenset({"tz"}))
+                at_us = parse_utc_us(parts[0])
+                start_us = end_us = None
+                step_seconds = parse_duration_seconds(parts[1])
+            elif len(parts) == 3:
+                params = _parse_urt_query(query if sep else "", frozenset({"at", "tz"}))
+                start_us, end_us = _parse_urt_range_param(f"{parts[0]}/{parts[1]}")
+                at_us = parse_utc_us(params["at"]) if "at" in params else end_us
+                step_seconds = parse_duration_seconds(parts[2])
+            else:
+                raise ValueError(f"invalid URT rate payload: {payload}")
+            if step_seconds == 0:
+                raise ValueError("URT rate URI requires non-zero step")
+            return cls(
+                at_us=at_us,
+                start_us=start_us,
+                end_us=end_us,
+                step_seconds=step_seconds,
+                tzid=_resolve_urt_tzid(params),
+            )
+        if kind == "relative":
+            anchor = unquote(payload)
+            if not anchor:
+                raise ValueError("URT relative URI requires a non-empty anchor")
+            params = _parse_urt_query(query if sep else "", frozenset({"at", "range", "step", "tz"}))
+            if "at" not in params:
+                raise ValueError("URT relative URI requires at=<RFC3339>")
+            at_us = parse_utc_us(params["at"])
+            start_us: int | None = None
+            end_us: int | None = None
+            if "range" in params:
+                start_us, end_us = _parse_urt_range_param(params["range"])
+            step_seconds = parse_duration_seconds(params["step"]) if "step" in params else 0
+            return cls(
+                at_us=at_us,
+                start_us=start_us,
+                end_us=end_us,
+                step_seconds=step_seconds,
+                anchor=anchor,
+                tzid=_resolve_urt_tzid(params),
+            )
+        raise ValueError(f"unsupported URT kind: {kind}")
 
     def to_dsl(self) -> str:
         parts = [f"at={format_utc_us(self.at_us)}"]
@@ -311,6 +458,49 @@ class UrtTime:
             "anchor": self.anchor,
             "tzid": self.tzid,
             "urt_uri": self.to_urt_uri(),
+        }
+
+    def to_portable_dict(
+        self,
+        *,
+        observed_at_us: int | None = None,
+        clock_source: str = "system_utc",
+        clock_quality: str = "unspecified",
+        precision: str = "microsecond",
+        monotonic_seq: int | None = None,
+    ) -> dict[str, Any]:
+        """Serialize URT with stringified microsecond epochs and explicit clock/observation metadata.
+
+        Stringified `*_us_str` fields prevent IEEE-754 precision loss across JS/Tauri/mobile runtimes.
+        Event time (`at_us`) stays distinct from observation time (`observed_at_us`).
+        """
+        if precision not in _VALID_URT_PRECISIONS:
+            raise ValueError(f"invalid precision: {precision}")
+        if not isinstance(clock_source, str) or not clock_source.strip():
+            raise ValueError("clock_source must be a non-empty string")
+        if not isinstance(clock_quality, str) or not clock_quality.strip():
+            raise ValueError("clock_quality must be a non-empty string")
+        if observed_at_us is not None and (isinstance(observed_at_us, bool) or not isinstance(observed_at_us, int)):
+            raise ValueError("observed_at_us must be an integer microsecond timestamp")
+        if monotonic_seq is not None and (
+            isinstance(monotonic_seq, bool) or not isinstance(monotonic_seq, int) or monotonic_seq < 0
+        ):
+            raise ValueError("monotonic_seq must be a non-negative integer")
+        base = self.to_dict()
+        return {
+            **base,
+            "at_us_str": str(self.at_us),
+            "start_us": self.start_us,
+            "start_us_str": str(self.start_us) if self.start_us is not None else None,
+            "end_us": self.end_us,
+            "end_us_str": str(self.end_us) if self.end_us is not None else None,
+            "observed_at_us": observed_at_us,
+            "observed_at_us_str": str(observed_at_us) if observed_at_us is not None else None,
+            "observed_at": format_utc_us(observed_at_us) if observed_at_us is not None else None,
+            "clock_source": clock_source,
+            "clock_quality": clock_quality,
+            "precision": precision,
+            "monotonic_seq": monotonic_seq,
         }
 
 
@@ -972,8 +1162,8 @@ def _parse_dsl_urt_range(urt_kv: dict[str, str]) -> tuple[int | None, int | None
     s_raw, e_raw = urt_kv["range"].split("/", 1)
     start_us = parse_utc_us(s_raw)
     end_us = parse_utc_us(e_raw)
-    if start_us >= end_us:
-        raise ValueError("URT interval requires start < end")
+    if start_us > end_us:
+        raise ValueError("URT interval requires start <= end")
     return start_us, end_us
 
 

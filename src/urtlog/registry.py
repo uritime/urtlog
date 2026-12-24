@@ -109,13 +109,30 @@ def _utc_now_us() -> int:
     return int(datetime.now(timezone.utc).timestamp() * 1_000_000)
 
 
+_DEFAULT_URL_PORTS: dict[str, str] = {
+    "http": "80",
+    "ws": "80",
+    "https": "443",
+    "wss": "443",
+    "ftp": "21",
+    "ftps": "990",
+    "sftp": "22",
+    "ssh": "22",
+}
+
+
 def url_prefix_path(url: str) -> str:
-    """Normalize an HTTP/HTTPS/WS service URL into a B-tree sortable prefix path (`url/<scheme>/<host>/<port>/<path>`)."""
+    """Normalize a service URL into a B-tree sortable prefix path (`url/<scheme>/<host>/<port>/<path>`).
+
+    Scheme and host are lowercased per RFC 3986, path segments preserve case,
+    known schemes resolve their default ports, and unknown schemes without an
+    explicit port use the unambiguous `"-"` port slot.
+    """
     parsed = urlsplit(url.strip())
     scheme = (parsed.scheme or "http").lower()
     host = (parsed.hostname or "localhost").lower()
-    port = str(parsed.port or (443 if scheme == "https" else 80))
-    segs = [s.lower() for s in parsed.path.split("/") if s]
+    port = str(parsed.port) if parsed.port is not None else _DEFAULT_URL_PORTS.get(scheme, "-")
+    segs = [s for s in parsed.path.split("/") if s]
     return "url/" + "/".join([scheme, host, port, *segs])
 
 

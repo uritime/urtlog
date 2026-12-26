@@ -27,6 +27,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: uritime/urt
+          # uritime/urt is private: a deploy key that can only read that repository.
+          ssh-key: ${{ secrets.URT_READ_DEPLOY_KEY }}
           path: urt
           persist-credentials: false
           ref: main
@@ -46,7 +48,7 @@ jobs:
       - name: Run shared golden contract tests
         env:
           URTIME_GOLDEN_CONTRACT: ${{ github.workspace }}/urt/models/golden-contract-v1.json
-          PYTHONPATH: ${{ github.workspace }}/urt/src:${{ github.workspace }}/urtlog/src:${{ github.workspace }}/uribus/src
+          PYTHONPATH: ${{ github.workspace }}/urt:${{ github.workspace }}/urt/src:${{ github.workspace }}/urtlog/src:${{ github.workspace }}/uribus/src
         run: |
           python -m pytest -q -p no:cacheprovider -p no:wellmanifest_governance urt/models/test_golden_contract.py
           python -m pytest -q -p no:cacheprovider -p no:wellmanifest_governance urtlog/models/test_shared_golden_contract.py

@@ -1,0 +1,79 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-332",
+  "summary": "Let the cross-repo E2E workflow read private uritime/urt",
+  "workstream": "infrastructure",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P2",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-332/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    ".github/workflows/uritime-cross-repo-e2e.yml"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "3053600ca36ca2f135c87dce8ac3f99dd1f5fcec",
+    "targetBranch": "main",
+    "outcome": "The cross-repo E2E job runs and passes.",
+    "nonGoals": [
+      "No change to Python source or tests.",
+      "No change to the visibility of uritime/urt."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 1,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Check out uritime/urt with a read-only deploy key held in the secret URT_READ_DEPLOY_KEY.",
+      "components": [
+        {
+          "name": "uritime-cross-repo-e2e-ci",
+          "paths": [
+            ".github/workflows/uritime-cross-repo-e2e.yml"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the commit, delete the secret and the deploy key."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "gh pr checks"
+        ],
+        "evidence": "The cross-repo job is green."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "python -m pytest -q -p no:wellmanifest_governance urt/models/test_golden_contract.py"
+        ],
+        "evidence": "Golden tests and the smoke pass locally."
+      }
+    ]
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-333",
+  "summary": "Support merge effect class for TellMesh PR approval receipts and UriBus permissions check",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-333/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/approval_receipts.py",
+    "src/urtlog/delegation.py",
+    "src/urtlog/service_permissions.py",
+    "src/urtlog/tellmesh_decisions.py",
+    "tests/test_approval_receipts.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

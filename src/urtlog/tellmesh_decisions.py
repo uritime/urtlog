@@ -64,7 +64,7 @@ def infer_risk_class(effect: str, subject_kind: str = "service") -> str:
     kind = str(subject_kind or "service").strip().lower()
     if eff == "read":
         return "read_only"
-    if eff in {"deploy", "actuate", "exec"} or kind in {"device", "code_service"}:
+    if eff in {"deploy", "merge", "actuate", "exec"} or kind in {"device", "code_service"}:
         return "boundary"
     return "reversible"
 

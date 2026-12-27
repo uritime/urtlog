@@ -50,8 +50,8 @@ _PROTECTED_MERGE_RE = re.compile(
     r"(^|[/:_-])(pr[_-]?merge|merge[_-]?pr|git[_-]?merge|pull[_-]?request[_-]?merge)($|[/:_-])"
 )
 _FORBIDDEN_SCHEMA_REF_KEYS = frozenset({"$ref", "$dynamicRef", "$recursiveRef"})
-_MUTATING_RAW_EFFECTS = frozenset({"mutating", "write", "exec", "actuate", "deploy"})
-_PERMISSION_RANK = {"deploy": 5, "actuate": 4, "exec": 3, "write": 2, "mutating": 2, "read": 1, "pure": 0}
+_MUTATING_RAW_EFFECTS = frozenset({"mutating", "write", "exec", "actuate", "deploy", "merge"})
+_PERMISSION_RANK = {"deploy": 5, "merge": 5, "actuate": 4, "exec": 3, "write": 2, "mutating": 2, "read": 1, "pure": 0}
 
 
 def _now_us() -> int:

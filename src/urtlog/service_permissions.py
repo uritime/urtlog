@@ -14,8 +14,8 @@ from .security_acl import AccessAuditEntry, AccessContext, SENSITIVITY_RANK, Sec
 
 SERVICE_PERMISSION_SCHEMA = "uritime.urtlog.service-permission/v1"
 VALID_SUBJECT_KINDS = frozenset({"service", "code_service", "device"})
-VALID_EFFECT_CLASSES = frozenset({"read", "write", "exec", "actuate", "deploy"})
-MUTATING_EFFECTS = frozenset({"write", "exec", "actuate", "deploy"})
+VALID_EFFECT_CLASSES = frozenset({"read", "write", "exec", "actuate", "deploy", "merge"})
+MUTATING_EFFECTS = frozenset({"write", "exec", "actuate", "deploy", "merge"})
 VALID_PLACEMENTS = frozenset({"local", "lan", "mesh", "cloud"})
 VALID_PLACEMENT_MODES = frozenset({"any", "local-only"})
 VALID_APPROVAL_MODES = frozenset({"optional", "required", "never"})

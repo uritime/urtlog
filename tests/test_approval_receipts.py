@@ -714,3 +714,105 @@ def test_register_receipt_is_idempotent_for_identical_receipt_and_still_enforces
             verifier.register_receipt(token, actor="heyasa-orchestrator")
     finally:
         store.close()
+
+
+def test_merge_effect_class_supports_tellmesh_pr_receipts_and_permission_checks(tmp_path: Path) -> None:
+    from urtlog.tellmesh_decisions import infer_risk_class
+
+    assert infer_risk_class("merge", "service") == "boundary"
+    assert infer_risk_class("merge", "code_service") == "boundary"
+
+    secret = "placeholder-tellmesh-hmac-secret"
+    store = UrtLogStore(tmp_path / "store")
+    try:
+        verifier = ApprovalReceiptRegistry({"tellmesh-permissions": secret}, store=store)
+        signed = _make_receipt(
+            receipt_id="rcpt-merge-pr2",
+            issuer="tellmesh-permissions",
+            principal="ifuri-validator-agent[bot]",
+            uri_pattern="pr://exef-pl/pay-exef-pl#2",
+            effects=("merge",),
+            subject_kind="code_service",
+            grant_id="tellmesh-pr-req1",
+            secret=secret,
+        )
+        token = signed.encode_token()
+        engine = ServicePermissionEngine(
+            grants=[
+                CapabilityGrant(
+                    grant_id="tellmesh-pr-req1",
+                    subject_kind="code_service",
+                    uri_pattern="pr://exef-pl/pay-exef-pl#2",
+                    allowed_effects=frozenset({"merge"}),
+                    allowed_principals=frozenset({"ifuri-validator-agent[bot]"}),
+                    require_approval_for_mutating=True,
+                    approval="required",
+                )
+            ],
+            receipt_verifier=verifier,
+        )
+        ctx = AccessContext(principal="ifuri-validator-agent[bot]", roles=frozenset({"ops"}))
+        # Fail-closed before the TellMesh receipt is registered or supplied.
+        denied_no_receipt = engine.evaluate(
+            ctx,
+            PermissionRequest(
+                uri="pr://exef-pl/pay-exef-pl#2",
+                subject_kind="code_service",
+                effect="merge",
+            ),
+        )
+        assert denied_no_receipt.allowed is False
+
+        registered = verifier.register_receipt(token, actor="ifuri-validator-agent[bot]")
+        assert registered.effects == ("merge",)
+
+        verified = verifier.verify_for_request(
+            token,
+            principal="ifuri-validator-agent[bot]",
+            uri="pr://exef-pl/pay-exef-pl#2",
+            effect="merge",
+            subject_kind="code_service",
+        )
+        assert verified.valid is True
+
+        # Mutating check also recognizes merge receipts, while wrong effect still fails.
+        verified_mut = verifier.verify_for_request(
+            token,
+            principal="ifuri-validator-agent[bot]",
+            uri="pr://exef-pl/pay-exef-pl#2",
+            effect="mutating",
+            subject_kind="code_service",
+        )
+        assert verified_mut.valid is True
+        wrong_eff = verifier.verify_for_request(
+            token,
+            principal="ifuri-validator-agent[bot]",
+            uri="pr://exef-pl/pay-exef-pl#2",
+            effect="deploy",
+            subject_kind="code_service",
+        )
+        assert wrong_eff.valid is False
+
+        allowed_registered = engine.evaluate(
+            ctx,
+            PermissionRequest(
+                uri="pr://exef-pl/pay-exef-pl#2",
+                subject_kind="code_service",
+                effect="merge",
+            ),
+        )
+        assert allowed_registered.allowed is True
+        assert allowed_registered.matched_grant == "receipt:rcpt-merge-pr2"
+
+        allowed_explicit = engine.evaluate(
+            ctx,
+            PermissionRequest(
+                uri="pr://exef-pl/pay-exef-pl#2",
+                subject_kind="code_service",
+                effect="merge",
+                approval_receipt=token,
+            ),
+        )
+        assert allowed_explicit.allowed is True
+    finally:
+        store.close()

@@ -38,7 +38,7 @@ SUBACTOR_CLAIM_KEYS = (
 )
 MAX_ISSUED_SKEW_US = 60_000_000
 SUBACTOR_CLOCK_SKEW_US = 60_000_000
-_MUTATING_CHECK_EFFECTS = frozenset({"write", "exec", "actuate", "deploy"})
+_MUTATING_CHECK_EFFECTS = frozenset({"write", "exec", "actuate", "deploy", "merge"})
 _SECRET_FIELD_NAMES = frozenset(
     {
         "token",

@@ -86,6 +86,8 @@ CREATE INDEX IF NOT EXISTS idx_events_op_family_time ON events(op_path, at_us, s
 CREATE INDEX IF NOT EXISTS idx_events_custody_time ON events(commissioned_by, at_us);
 CREATE INDEX IF NOT EXISTS idx_events_kind_status ON events(kind, status, at_us);
 CREATE INDEX IF NOT EXISTS idx_events_source_repo ON events(source, repository, at_us);
+CREATE INDEX IF NOT EXISTS idx_events_repo_time ON events(repository, at_us, seq)
+    WHERE repository IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_events_source_kind_time ON events(source, kind, at_us, seq);
 CREATE INDEX IF NOT EXISTS idx_events_service_kind_time ON events(uri_service, kind, at_us, seq);
 CREATE INDEX IF NOT EXISTS idx_events_kind_time ON events(kind, at_us, seq);
@@ -303,6 +305,11 @@ _REQUIRED_EVENT_INDEXES: dict[str, str] = {
     "idx_events_at_us_seq": (
         "CREATE INDEX IF NOT EXISTS idx_events_at_us_seq "
         "ON events(at_us, seq)"
+    ),
+    "idx_events_repo_time": (
+        "CREATE INDEX IF NOT EXISTS idx_events_repo_time "
+        "ON events(repository, at_us, seq) "
+        "WHERE repository IS NOT NULL"
     ),
 }
 

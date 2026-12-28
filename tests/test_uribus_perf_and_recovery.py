@@ -243,3 +243,53 @@ def test_at_us_seq_index_created_migrated_and_avoids_reuse_summary_temp_btree(tm
         ]
         assert any("idx_events_source_kind_time" in detail for detail in pilot_plan)
         assert not any("USE TEMP B-TREE FOR" in detail for detail in pilot_plan)
+
+
+def test_repo_time_index_created_migrated_and_used_for_repo_queries(tmp_path):
+    db_root = tmp_path / "idx-repo-time"
+    with UrtLogStore(db_root) as store:
+        names = {
+            row[0]
+            for row in store.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='events'"
+            ).fetchall()
+        }
+        assert "idx_events_repo_time" in names
+        store.conn.execute("DROP INDEX idx_events_repo_time")
+        store.conn.commit()
+
+    with UrtLogStore(db_root) as reopened:
+        names_after = {
+            row[0]
+            for row in reopened.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='events'"
+            ).fetchall()
+        }
+        assert "idx_events_repo_time" in names_after
+
+        repo_plan = [
+            str(row["detail"])
+            for row in reopened.conn.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT record_json, at_us, seq FROM events e "
+                "WHERE e.repository = ? AND e.stage = ? "
+                "AND e.range_end_us >= ? AND e.range_start_us <= ? "
+                "ORDER BY e.at_us DESC, e.seq DESC LIMIT 64",
+                ("uritime/urireactor", "completed", 0, 10**18),
+            ).fetchall()
+        ]
+        assert any("idx_events_repo_time" in detail for detail in repo_plan)
+        assert not any("USE TEMP B-TREE FOR" in detail for detail in repo_plan)
+
+        repo_only_plan = [
+            str(row["detail"])
+            for row in reopened.conn.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT record_json, at_us, seq FROM events e "
+                "WHERE e.repository = ? "
+                "ORDER BY e.at_us DESC, e.seq DESC LIMIT 64",
+                ("uritime/urireactor",),
+            ).fetchall()
+        ]
+        assert any("idx_events_repo_time" in detail for detail in repo_only_plan)
+        assert not any("USE TEMP B-TREE FOR" in detail for detail in repo_only_plan)

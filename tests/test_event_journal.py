@@ -316,6 +316,40 @@ def test_refuse_unverified_mixed_writer_tail(tmp_path: Path, fault: str) -> None
     assert path.read_bytes() == original
 
 
+def test_recover_mixed_writer_tail_drops_trailing_zero_fill(tmp_path: Path) -> None:
+    with UrtLogStore(tmp_path) as store:
+        assert store.append_many([_event(i) for i in (1, 2, 3)]) == 3
+        path = store.jsonl_path
+        prefix, pending, foreign = path.read_bytes().splitlines(keepends=True)
+        path.write_bytes(prefix + pending + foreign + (b"\x00" * 512))
+        store.conn.execute(
+            "UPDATE event_journal SET pending_kind='append', event_id='evt-2', byte_offset=?",
+            (len(prefix),),
+        )
+        store.conn.commit()
+    with UrtLogStore(tmp_path) as reopened:
+        assert _journal_ids(reopened.jsonl_path) == ["evt-1", "evt-2", "evt-3"]
+        assert b"\x00" not in reopened.jsonl_path.read_bytes()
+        assert reopened.verify_chain()["ok"] is True
+
+
+def test_refuse_mixed_writer_tail_with_non_nul_after_zero(tmp_path: Path) -> None:
+    with UrtLogStore(tmp_path) as store:
+        assert store.append_many([_event(i) for i in (1, 2, 3)]) == 3
+        path = store.jsonl_path
+        prefix, pending, foreign = path.read_bytes().splitlines(keepends=True)
+        original = prefix + pending + foreign + b"\x00\x00x"
+        path.write_bytes(original)
+        store.conn.execute(
+            "UPDATE event_journal SET pending_kind='append', event_id='evt-2', byte_offset=?",
+            (len(prefix),),
+        )
+        store.conn.commit()
+    with pytest.raises(ValueError, match="tail conflicts"):
+        UrtLogStore(tmp_path)
+    assert path.read_bytes() == original
+
+
 @pytest.mark.parametrize(
     "state",
     ["absent", "partial-first", "after-first", "partial-second", "present", "before-foreign"],

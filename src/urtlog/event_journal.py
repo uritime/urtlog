@@ -164,6 +164,7 @@ def _finish_mixed_append(
 
     tail_ids: set[str] = set()
     seen_pending: set[str] = set()
+    zero_tail_at: int | None = None
     with path.open("rb") as stream:
         stream.seek(offset)
         while True:
@@ -171,7 +172,9 @@ def _finish_mixed_append(
             raw = stream.readline()
             if not raw.endswith(b"\n"):
                 remaining = b"".join(line for eid, line in pending_items if eid not in seen_pending)
-                if not remaining.startswith(raw):
+                if raw and raw.count(0) == len(raw):
+                    zero_tail_at = end
+                elif not remaining.startswith(raw):
                     raise ValueError(message)
                 break
             event_id = _parse_line_event_id(raw, message)
@@ -192,6 +195,8 @@ def _finish_mixed_append(
             event_id = _parse_line_event_id(raw, message)
             if event_id in forbidden_prefix_ids or stream.tell() > offset:
                 raise ValueError(message)
+    if zero_tail_at is not None:
+        _drop_zero_fill(path, zero_tail_at)
     remaining = b"".join(line for eid, line in pending_items if eid not in seen_pending)
     _finish_append(path, end, remaining)
 

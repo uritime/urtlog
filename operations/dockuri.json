@@ -1,0 +1,134 @@
+{
+  "schema": "wellmanifest.dockuri/manifest/v1",
+  "app": "uritime-urtlog",
+  "repository": "https://github.com/uritime/urtlog",
+  "authority": "catalog_only_no_execution_grant",
+  "grants_execution_authority": false,
+  "operations": [
+    {
+      "id": "classify_evidence",
+      "name": "classify_evidence",
+      "uri": "proc://uritime-urtlog/evidence/classify/v1",
+      "desc": "Classify a single URTLog ticket evidence event read-only without mutating stores.",
+      "effects": ["pure"],
+      "runtimeRef": "src/urtlog/ticket_evidence.py:classify_evidence",
+      "tags": ["urtlog", "gap-reg-evidence-gaps-005", "evidence"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["event"],
+        "properties": {
+          "event": {"type": "object"},
+          "ticket_id": {"type": ["string", "null"]},
+          "candidate_key": {"type": ["string", "null"]},
+          "success_statuses": {"type": "array", "items": {"type": "string"}},
+          "terminal_statuses": {"type": "array", "items": {"type": "string"}}
+        }
+      },
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "id": "summarise_evidence",
+      "name": "summarise_evidence",
+      "uri": "proc://uritime-urtlog/evidence/summarise/v1",
+      "desc": "Aggregate classified ticket evidence records into a bounded summary object.",
+      "effects": ["pure"],
+      "runtimeRef": "src/urtlog/ticket_evidence.py:summarise_evidence",
+      "tags": ["urtlog", "gap-reg-evidence-gaps-005", "summary"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {
+          "items": {"type": "array", "items": {"type": "object"}}
+        }
+      },
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "id": "vocabulary_catalog",
+      "name": "vocabulary_catalog",
+      "uri": "proc://uritime-urtlog/vocabulary/catalog/v1",
+      "desc": "Return the read-only URI Bus vocabulary catalog matching the supplied filter arguments.",
+      "effects": ["pure"],
+      "runtimeRef": "src/urtlog/uribus_vocabulary.py:vocabulary_catalog",
+      "tags": ["urtlog", "vocabulary", "catalog"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["arguments"],
+        "properties": {
+          "arguments": {"type": "object"}
+        }
+      },
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "id": "classify_vocabulary",
+      "name": "classify_vocabulary",
+      "uri": "proc://uritime-urtlog/vocabulary/classify/v1",
+      "desc": "Classify supplied items against the URI Bus vocabulary read-only.",
+      "effects": ["pure"],
+      "runtimeRef": "src/urtlog/uribus_vocabulary.py:classify_vocabulary",
+      "tags": ["urtlog", "vocabulary", "classify"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["arguments"],
+        "properties": {
+          "arguments": {"type": "object"}
+        }
+      },
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "id": "infer_subject_kind",
+      "name": "infer_subject_kind",
+      "uri": "proc://uritime-urtlog/permissions/infer-subject-kind/v1",
+      "desc": "Infer the permission subject kind from a URI string without granting authority.",
+      "effects": ["pure"],
+      "runtimeRef": "src/urtlog/service_permissions.py:infer_subject_kind",
+      "tags": ["urtlog", "permissions", "subject"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["uri"],
+        "properties": {
+          "uri": {"type": "string"}
+        }
+      },
+      "outputSchema": {
+        "type": "string"
+      }
+    },
+    {
+      "id": "infer_risk_class",
+      "name": "infer_risk_class",
+      "uri": "proc://uritime-urtlog/decisions/infer-risk-class/v1",
+      "desc": "Infer the TellMesh decision risk class from an effect class and subject kind.",
+      "effects": ["pure"],
+      "runtimeRef": "src/urtlog/tellmesh_decisions.py:infer_risk_class",
+      "tags": ["urtlog", "decisions", "risk"],
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["effect"],
+        "properties": {
+          "effect": {"type": "string"},
+          "subject_kind": {"type": "string"}
+        }
+      },
+      "outputSchema": {
+        "type": "string"
+      }
+    }
+  ]
+}

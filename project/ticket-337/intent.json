@@ -1,0 +1,86 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-337",
+  "summary": "Add DockURI catalog manifest conformance tests for uritime/urtlog",
+  "workstream": "application",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-337/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "tests/test_dockuri_manifest.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "b72e7e0eaa98b6d57aeb49552b5b17fcd04022cf",
+    "targetBranch": "main",
+    "outcome": "Zero-skip unittest conformance suite tests/test_dockuri_manifest.py validating operations/dockuri.json structure, secret-freedom, runtimeRef callability, signature parity, and pure helper smoke behavior.",
+    "nonGoals": [
+      "Do not modify operations/dockuri.json or any production source modules.",
+      "Do not grant execution authority or introduce runtime dependencies."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 1,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Add standalone unittest module tests/test_dockuri_manifest.py verifying the manifest merged in ticket-336.",
+      "components": [
+        {
+          "name": "dockuri-manifest-tests",
+          "paths": [
+            "tests/test_dockuri_manifest.py"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the merge commit."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "PYTHONDONTWRITEBYTECODE=1 pytest -q tests/test_dockuri_manifest.py"
+        ],
+        "evidence": "All DockURI manifest conformance tests pass with zero skips."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "ruff check tests/test_dockuri_manifest.py"
+        ],
+        "evidence": "Zero ruff errors."
+      },
+      {
+        "criterion": "AC-03",
+        "commands": [
+          "PYTHONDONTWRITEBYTECODE=1 ./project/governance-check.sh"
+        ],
+        "evidence": "Governance gate emits GOV-PASS."
+      }
+    ]
+  }
+}

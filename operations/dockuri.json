@@ -26,7 +26,43 @@
         }
       },
       "outputSchema": {
-        "type": "object"
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schema",
+          "evidence_ref",
+          "event_id",
+          "task_id",
+          "status",
+          "ticket_id",
+          "candidate_key",
+          "terminal",
+          "attributed",
+          "counts_as_success",
+          "reason"
+        ],
+        "properties": {
+          "schema": {"type": "string", "const": "urtlog.ticket-evidence/v1"},
+          "evidence_ref": {"type": "string", "pattern": "^urtlog://event/.+"},
+          "event_id": {"type": "string", "minLength": 1},
+          "task_id": {"type": "string", "minLength": 1},
+          "status": {"type": "string", "minLength": 1},
+          "at_us": {"type": "integer"},
+          "ticket_id": {"type": ["string", "null"]},
+          "candidate_key": {"type": ["string", "null"]},
+          "terminal": {"type": "boolean"},
+          "attributed": {"type": "boolean"},
+          "counts_as_success": {"type": "boolean"},
+          "reason": {
+            "type": "string",
+            "enum": [
+              "success_with_ticket",
+              "success_without_ticket",
+              "terminal_not_success",
+              "not_terminal"
+            ]
+          }
+        }
       }
     },
     {
@@ -46,7 +82,41 @@
         }
       },
       "outputSchema": {
-        "type": "object"
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schema",
+          "evidence",
+          "terminal",
+          "attributed",
+          "counted_as_success",
+          "unattributed_success",
+          "by_ticket"
+        ],
+        "properties": {
+          "schema": {"type": "string", "const": "urtlog.ticket-evidence/v1.summary"},
+          "evidence": {"type": "integer", "minimum": 0},
+          "terminal": {"type": "integer", "minimum": 0},
+          "attributed": {"type": "integer", "minimum": 0},
+          "counted_as_success": {"type": "integer", "minimum": 0},
+          "unattributed_success": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1}
+          },
+          "by_ticket": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["evidence", "terminal", "success"],
+              "properties": {
+                "evidence": {"type": "integer", "minimum": 0},
+                "terminal": {"type": "integer", "minimum": 0},
+                "success": {"type": "integer", "minimum": 0}
+              }
+            }
+          }
+        }
       }
     },
     {
@@ -66,7 +136,43 @@
         }
       },
       "outputSchema": {
-        "type": "object"
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schema",
+          "version",
+          "digest",
+          "domains",
+          "max_batch_size",
+          "execution_authorized"
+        ],
+        "properties": {
+          "schema": {"type": "string", "const": "uritime.uribus.vocabulary-catalog/v1"},
+          "version": {"type": "string", "const": "uritime.uribus.vocabulary/v1"},
+          "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "domains": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["canonical", "aliases", "unknown", "unknown_policy"],
+              "properties": {
+                "canonical": {
+                  "type": "array",
+                  "items": {"type": "string", "minLength": 1}
+                },
+                "aliases": {
+                  "type": "object",
+                  "additionalProperties": {"type": "string", "minLength": 1}
+                },
+                "unknown": {"type": "string", "const": "unknown"},
+                "unknown_policy": {"type": "string", "const": "quarantine"}
+              }
+            }
+          },
+          "max_batch_size": {"type": "integer", "minimum": 1},
+          "execution_authorized": {"type": "boolean", "const": false}
+        }
       }
     },
     {
@@ -86,7 +192,56 @@
         }
       },
       "outputSchema": {
-        "type": "object"
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schema",
+          "catalog_version",
+          "catalog_digest",
+          "results",
+          "quarantined",
+          "unknown_count",
+          "execution_authorized"
+        ],
+        "properties": {
+          "schema": {"type": "string", "const": "uritime.uribus.vocabulary-classification/v1"},
+          "catalog_version": {"type": "string", "const": "uritime.uribus.vocabulary/v1"},
+          "catalog_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["domain", "value", "canonical", "matched_by", "quarantine"],
+              "properties": {
+                "domain": {"type": "string", "minLength": 1},
+                "value": {"type": "string", "minLength": 1},
+                "canonical": {"type": "string", "minLength": 1},
+                "matched_by": {
+                  "type": "string",
+                  "enum": ["exact", "casefold", "alias", "unknown"]
+                },
+                "quarantine": {"type": "boolean"},
+                "source": {"type": "string", "minLength": 1}
+              }
+            }
+          },
+          "quarantined": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["domain", "value"],
+              "properties": {
+                "domain": {"type": "string", "minLength": 1},
+                "value": {"type": "string", "minLength": 1},
+                "source": {"type": "string", "minLength": 1}
+              }
+            }
+          },
+          "unknown_count": {"type": "integer", "minimum": 0},
+          "execution_authorized": {"type": "boolean", "const": false}
+        }
       }
     },
     {
@@ -106,7 +261,8 @@
         }
       },
       "outputSchema": {
-        "type": "string"
+        "type": "string",
+        "minLength": 1
       }
     },
     {
@@ -127,7 +283,8 @@
         }
       },
       "outputSchema": {
-        "type": "string"
+        "type": "string",
+        "minLength": 1
       }
     }
   ]

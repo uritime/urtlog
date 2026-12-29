@@ -1,0 +1,87 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-338",
+  "summary": "Close typed outputSchema definitions in operations/dockuri.json",
+  "workstream": "integration",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-338/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "operations/dockuri.json"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "4f43e074d31a888eabc3b32bb7536105fcbf7e19",
+    "targetBranch": "main",
+    "outcome": "Closed Draft 2020-12 outputSchema definitions for all 6/6 read-only operations in operations/dockuri.json without changing production source modules or granting execution authority.",
+    "nonGoals": [
+      "Catalog declaration only; no execution authority or auto-import.",
+      "Do not modify existing URTLog Python modules or schemas.",
+      "Live closed-schema conformance tests are delivered separately in a follow-up application ticket."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 1,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Replace the 4 bare object outputSchema definitions and tighten the 2 string outputSchema definitions in operations/dockuri.json to closed Draft 2020-12 contracts matching current Python implementations.",
+      "components": [
+        {
+          "name": "dockuri-manifest",
+          "paths": [
+            "operations/dockuri.json"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the merge commit."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python3 -m json.tool operations/dockuri.json >/dev/null"
+        ],
+        "evidence": "All 6/6 operations pass Draft202012Validator.check_schema, CoTutorial _classify_output_schema == closed, and 10 live payload validations."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "PYTHONDONTWRITEBYTECODE=1 pytest -q tests/test_dockuri_manifest.py"
+        ],
+        "evidence": "Existing DockURI manifest conformance test suite passes with zero skips."
+      },
+      {
+        "criterion": "AC-03",
+        "commands": [
+          "PYTHONDONTWRITEBYTECODE=1 ./project/governance-check.sh"
+        ],
+        "evidence": "Governance gate emits GOV-PASS."
+      }
+    ]
+  }
+}

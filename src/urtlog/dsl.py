@@ -9,7 +9,7 @@ Optimized for O(log N) B-tree range queries across three hierarchical prefix fam
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 import hashlib
 import json
@@ -98,6 +98,19 @@ _BLOCK_RE = re.compile(r"\b(URT|URI|URN_IN|URN_OUT|STATUS|STAGE|CUSTODY|META|CON
 _SEG_CLEAN_RE = re.compile(r"[^a-z0-9._-]+")
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_MICROSECOND = timedelta(microseconds=1)
+
+
+def _epoch_us(dt: datetime) -> int:
+    # Float seconds can truncate a tick and collapse two different time keys.
+    return (dt.astimezone(timezone.utc) - _EPOCH) // _MICROSECOND
+
+
+def _now_us() -> int:
+    return _epoch_us(datetime.now(timezone.utc))
+
+
 def parse_utc_us(value: str) -> int:
     """Parse RFC3339 timestamp into integer UTC microseconds."""
     text = value.strip()
@@ -108,13 +121,12 @@ def parse_utc_us(value: str) -> int:
     dt = datetime.fromisoformat(text)
     if dt.tzinfo is None:
         raise ValueError(f"timestamp requires explicit UTC/offset: {value}")
-    dt_utc = dt.astimezone(timezone.utc)
-    return int(dt_utc.timestamp() * 1_000_000)
+    return _epoch_us(dt)
 
 
 @lru_cache(maxsize=2048)
 def format_utc_us(ts_us: int) -> str:
-    dt = datetime.fromtimestamp(ts_us / 1_000_000, tz=timezone.utc)
+    dt = _EPOCH + timedelta(microseconds=ts_us)
     if dt.microsecond:
         return dt.strftime("%Y-%m-%dT%H:%M:%S.%f").rstrip("0") + "Z"
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -194,7 +206,7 @@ def normalize_contract_metadata(value: object) -> dict[str, Any]:
 
 def time_prefix_path(ts_us: int) -> str:
     """Lexicographically sortable hierarchical UTC time key for B-tree prefix scans."""
-    dt = datetime.fromtimestamp(ts_us / 1_000_000, tz=timezone.utc)
+    dt = _EPOCH + timedelta(microseconds=ts_us)
     return dt.strftime("t/%Y/%m/%d/%H/%M/%S.") + f"{dt.microsecond:06d}"
 
 
@@ -699,7 +711,7 @@ def _resolve_urt_at_us(raw_urt: dict[str, Any], kind: str) -> int:
         if isinstance(at_raw, str):
             return parse_utc_us(at_raw)
         if kind in _DEFAULT_ANCHOR_BY_KIND:
-            return int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+            return _now_us()
         raise ValueError("urt.at_us or urt.at is required")
     return at_us
 
@@ -735,7 +747,7 @@ def _parse_urt_from_record_dict(data: dict[str, Any], kind: str) -> UrtTime:
         return UrtTime(at_us=parse_utc_us(at_raw))
     if kind in _DEFAULT_ANCHOR_BY_KIND:
         return UrtTime(
-            at_us=int(datetime.now(timezone.utc).timestamp() * 1_000_000),
+            at_us=_now_us(),
             anchor=_DEFAULT_ANCHOR_BY_KIND[kind],
         )
     raise ValueError("record timestamp is required")
@@ -1171,7 +1183,7 @@ def _parse_dsl_urt_block(blocks: dict[str, str], *, kind: str, proactive: bool) 
     """Resolve `UrtTime` from optional `URT(...)` clause or proactive kind default."""
     if "URT" not in blocks:
         return UrtTime(
-            at_us=int(datetime.now(timezone.utc).timestamp() * 1_000_000),
+            at_us=_now_us(),
             anchor=_DEFAULT_ANCHOR_BY_KIND[kind],
         )
     urt_kv = _parse_kv_pairs(blocks["URT"])
@@ -1179,10 +1191,10 @@ def _parse_dsl_urt_block(blocks: dict[str, str], *, kind: str, proactive: bool) 
     if at_token is None:
         if not proactive:
             raise ValueError("URT(...) requires at=<RFC3339>")
-        at_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+        at_us = _now_us()
         anchor = urt_kv.get("anchor") or _DEFAULT_ANCHOR_BY_KIND[kind]
     elif proactive and at_token.strip().lower() in _PROACTIVE_AT_TOKENS:
-        at_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+        at_us = _now_us()
         anchor = urt_kv.get("anchor") or at_token.strip().lower()
     else:
         at_us = parse_utc_us(at_token)

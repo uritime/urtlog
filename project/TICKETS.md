@@ -341,4 +341,5 @@ The native allocator maintains this ticket index.
 | **ticket-340** | [`README.md`](./ticket-340/README.md) | - | - | - | - | - |
 | **ticket-342** | [`README.md`](./ticket-342/README.md) | - | - | - | - | - |
 | **ticket-343** | [`README.md`](./ticket-343/README.md) | - | - | - | - | - |
+| **ticket-344** | [`README.md`](./ticket-344/README.md) | - | - | - | - | - |
 <!-- AUTO:TICKET_INDEX:END -->

@@ -1,0 +1,25 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-344",
+  "summary": "Reconcile a two-node delivery from recovered URI Bus acknowledgements (PLF-44700)",
+  "workstream": "application",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P2",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-344/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "src/urtlog/pilot_reconciliation.py",
+    "tests/test_pilot_2n_reconciliation.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}

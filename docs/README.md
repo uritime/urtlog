@@ -24,6 +24,7 @@ Indeks dokumentacji technicznej i analiz operacyjnych repozytorium `uritime/urtl
 
 ## Analizy (`docs/ANALYSIS/`)
 
+- [Jak URTLog potwierdza doręczenie po przerwaniu procesu nadawcy](ANALYSIS/PILOT_2N_RECONCILIATION.md) — cztery odczyty dwóch lokalnych dzienników i granice dowodu doręczenia.
 - [UriBus PLAN/LOG a praca autonomii](ANALYSIS/URIBUS_PLAN_LOG_AUTONOMY_COVERAGE.md) — magistrala rozlicza 999/999 planów (mediana 15 ms), ale kampanie willmana, `coding-agent` i Planfile ją omijają, a 15 520 pustych dzierżaw `device/queue/lease` na dobę to większość ruchu; lista poprawek (2026-12-03).
 - [Obciążenie hosta nvidia, procesy zombie i opóźnienia zaplanowanych zadań Heyasa](ANALYSIS/NVIDIA_HOST_LOAD_AND_SCHEDULED_TASK_LATENCY.md) — audyt obciążenia (`loadavg 105.04 -> 43.70` po zatrzymaniu 22 osieroconych kontenerów labu), `24` procesów `<defunct>`, pętli `safetytwin-agent` oraz porównanie szybkiej warstwy URTLog/Mesh (`<1 s`) i wolnej pętli `heyasa.service` (2026-11-30).
 - [Ewaluacja offline doradcy D1 na zapisanych decyzjach Heyasa i Willman](ANALYSIS/D1_ADVISOR_RECORDED_REPLAY_EVAL.md) — powtórka offline modelu `d1:3b` na `NVIDIA GeForce RTX 4060` (PLF-29707, 2026-11-22).
